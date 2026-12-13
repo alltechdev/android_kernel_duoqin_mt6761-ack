@@ -9,10 +9,12 @@
 #include <linux/bitfield.h>
 #include <linux/iio/iio.h>
 #include <linux/kernel.h>
+#include <linux/mfd/mt6371.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/sysfs.h>
 #include <linux/units.h>
@@ -62,22 +64,23 @@ struct mt6370_adc_data {
 	 */
 	struct mutex adc_lock;
 	unsigned int vid;
+	bool mt6371;
+	bool hidden_pending;
 };
 
-static int mt6370_adc_read_channel(struct mt6370_adc_data *priv, int chan,
+static int mt6370_adc_convert_locked(struct mt6370_adc_data *priv, int chan,
 				   unsigned long addr, int *val)
 {
 	unsigned int reg_val;
 	__be16 be_val;
 	int ret;
 
-	mutex_lock(&priv->adc_lock);
 
 	reg_val = MT6370_ADC_START_MASK |
 		  FIELD_PREP(MT6370_ADC_IN_SEL_MASK, addr);
 	ret = regmap_write(priv->regmap, MT6370_REG_CHG_ADC, reg_val);
 	if (ret)
-		goto adc_unlock;
+		goto out;
 
 	msleep(ADC_CONV_TIME_MS);
 
@@ -88,25 +91,27 @@ static int mt6370_adc_read_channel(struct mt6370_adc_data *priv, int chan,
 				       ADC_CONV_TIME_MS * MILLI * 3);
 	if (ret) {
 		dev_err(priv->dev, "Failed to read ADC register (%d)\n", ret);
-		goto adc_unlock;
+		goto out;
 	}
 
 	ret = regmap_raw_read(priv->regmap, MT6370_REG_ADC_DATA_H,
 			      &be_val, sizeof(be_val));
 	if (ret)
-		goto adc_unlock;
+		goto out;
 
 	*val = be16_to_cpu(be_val);
 	ret = IIO_VAL_INT;
 
-adc_unlock:
-	mutex_unlock(&priv->adc_lock);
-
+out:
 	return ret;
 }
 
 static int mt6370_adc_get_ibus_scale(struct mt6370_adc_data *priv)
 {
+	/* Exact F21 stock-generation correction: 50mA * 67%. */
+	if (priv->mt6371)
+		return 3350;
+
 	switch (priv->vid) {
 	case MT6370_VID_RT5081:
 	case MT6370_VID_RT5081A:
@@ -119,6 +124,10 @@ static int mt6370_adc_get_ibus_scale(struct mt6370_adc_data *priv)
 
 static int mt6370_adc_get_ibat_scale(struct mt6370_adc_data *priv)
 {
+	/* Exact F21 stock-generation correction: 50mA * 53.6%. */
+	if (priv->mt6371)
+		return 2680;
+
 	switch (priv->vid) {
 	case MT6370_VID_RT5081:
 	case MT6370_VID_RT5081A:
@@ -209,6 +218,84 @@ static int mt6370_adc_read_scale(struct mt6370_adc_data *priv,
 	}
 }
 
+/* Child ADC lock -> parent transaction lock -> shared hidden lease. */
+static int mt6371_adc_sample(struct mt6370_adc_data *priv,
+			    const struct iio_chan_spec *chan,
+			    bool processed, int *val, int *val2)
+{
+	int ret, close, raw, numerator, denominator;
+
+	mutex_lock(&priv->adc_lock);
+	if (!priv->mt6371) {
+		ret = mt6370_adc_convert_locked(priv, chan->channel,
+					       chan->address, val);
+		goto adc_unlock;
+	}
+	ret = mt6371_pmu_lock(priv->dev);
+	if (ret)
+		goto adc_unlock;
+	if (priv->hidden_pending) {
+		ret = mt6371_hidden_put(priv->dev);
+		if (ret)
+			goto pmu_unlock;
+		priv->hidden_pending = false;
+	}
+	ret = mt6371_hidden_get(priv->dev);
+	if (ret)
+		goto pmu_unlock;
+	priv->hidden_pending = true;
+	ret = mt6370_adc_convert_locked(priv, chan->channel, chan->address, &raw);
+	if (ret >= 0 && processed) {
+		/* AICR/ICHG writers hold the same transaction lock. */
+		ret = mt6370_adc_read_scale(priv, chan->channel,
+					    &numerator, &denominator);
+		if (ret == IIO_VAL_FRACTIONAL) {
+			*val = raw * numerator;
+			*val2 = denominator;
+		} else if (ret >= 0) {
+			ret = -EINVAL;
+		}
+	} else if (ret >= 0) {
+		*val = raw;
+	}
+	close = mt6371_hidden_put(priv->dev);
+	if (!close)
+		priv->hidden_pending = false;
+	else {
+		dev_err_ratelimited(priv->dev, "ADC hidden close failed: %d\n", close);
+		if (ret >= 0)
+			ret = close;
+	}
+pmu_unlock:
+	mt6371_pmu_unlock(priv->dev);
+adc_unlock:
+	mutex_unlock(&priv->adc_lock);
+	return ret;
+}
+
+static void mt6371_adc_cleanup(void *data)
+{
+	struct mt6370_adc_data *priv = data;
+	int ret;
+
+	mutex_lock(&priv->adc_lock);
+	if (!priv->hidden_pending)
+		goto out;
+	ret = mt6371_pmu_lock(priv->dev);
+	if (ret)
+		goto error;
+	ret = mt6371_hidden_put(priv->dev);
+	mt6371_pmu_unlock(priv->dev);
+	if (ret)
+		goto error;
+	priv->hidden_pending = false;
+	goto out;
+error:
+	dev_err(priv->dev, "ADC removal retains failed hidden lease: %d\n", ret);
+out:
+	mutex_unlock(&priv->adc_lock);
+}
+
 static int mt6370_adc_read_offset(struct mt6370_adc_data *priv,
 				  int chan, int *val)
 {
@@ -225,8 +312,12 @@ static int mt6370_adc_read_raw(struct iio_dev *iio_dev,
 
 	switch (mask) {
 	case IIO_CHAN_INFO_RAW:
-		return mt6370_adc_read_channel(priv, chan->channel,
-					       chan->address, val);
+		return mt6371_adc_sample(priv, chan, false, val, val2);
+	case IIO_CHAN_INFO_PROCESSED:
+		if (!priv->mt6371 || (chan->channel != MT6370_CHAN_IBUS &&
+				       chan->channel != MT6370_CHAN_IBAT))
+			return -EINVAL;
+		return mt6371_adc_sample(priv, chan, true, val, val2);
 	case IIO_CHAN_INFO_SCALE:
 		return mt6370_adc_read_scale(priv, chan->channel, val, val2);
 	case IIO_CHAN_INFO_OFFSET:
@@ -301,6 +392,7 @@ static int mt6370_adc_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct mt6370_adc_data *priv;
 	struct iio_dev *indio_dev;
+	struct iio_chan_spec *channels;
 	struct regmap *regmap;
 	int ret;
 
@@ -314,12 +406,16 @@ static int mt6370_adc_probe(struct platform_device *pdev)
 
 	priv = iio_priv(indio_dev);
 	priv->dev = dev;
+	priv->mt6371 = device_is_compatible(dev, "mediatek,mt6371-adc");
 	priv->regmap = regmap;
 	mutex_init(&priv->adc_lock);
 
 	ret = mt6370_get_vendor_info(priv);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to get vid\n");
+
+	if (priv->mt6371 && priv->vid != 0xf)
+		return dev_err_probe(dev, -ENODEV, "MT6371 vendor mismatch\n");
 
 	ret = regmap_write(priv->regmap, MT6370_REG_CHG_ADC, 0);
 	if (ret)
@@ -330,12 +426,27 @@ static int mt6370_adc_probe(struct platform_device *pdev)
 	indio_dev->modes = INDIO_DIRECT_MODE;
 	indio_dev->channels = mt6370_adc_channels;
 	indio_dev->num_channels = ARRAY_SIZE(mt6370_adc_channels);
+	if (priv->mt6371) {
+		channels = devm_kmemdup(dev, mt6370_adc_channels,
+				       sizeof(mt6370_adc_channels), GFP_KERNEL);
+		if (!channels)
+			return -ENOMEM;
+		channels[MT6370_CHAN_IBUS].info_mask_separate |=
+			BIT(IIO_CHAN_INFO_PROCESSED);
+		channels[MT6370_CHAN_IBAT].info_mask_separate |=
+			BIT(IIO_CHAN_INFO_PROCESSED);
+		indio_dev->channels = channels;
+		ret = devm_add_action_or_reset(dev, mt6371_adc_cleanup, priv);
+		if (ret)
+			return ret;
+	}
 
 	return devm_iio_device_register(dev, indio_dev);
 }
 
 static const struct of_device_id mt6370_adc_of_id[] = {
 	{ .compatible = "mediatek,mt6370-adc", },
+	{ .compatible = "mediatek,mt6371-adc", },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, mt6370_adc_of_id);

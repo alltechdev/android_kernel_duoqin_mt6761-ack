@@ -21,6 +21,11 @@
 
 #include "musb_core.h"
 #include "musb_trace.h"
+#include "mt6761-qmu.h"
+#include "mt6761-qmu-gadget.h"
+#include "mt6761-fifo.h"
+#include "mt6761-reset.h"
+#include "../gadget/udc/f21-quiesce.h"
 
 
 /* ----------------------------------------------------------------------- */
@@ -133,7 +138,7 @@ __acquires(ep->musb->lock)
 
 	req = to_musb_request(request);
 
-	list_del(&req->list);
+	list_del_init(&req->list);
 	if (req->request.status == -EINPROGRESS)
 		req->request.status = status;
 	musb = req->musb;
@@ -141,7 +146,9 @@ __acquires(ep->musb->lock)
 	ep->busy = 1;
 	spin_unlock(&musb->lock);
 
-	if (!dma_mapping_error(&musb->g.dev, request->dma))
+	if (req->f21_qmu)
+		musb_g_qmu_release(req);
+	else if (!dma_mapping_error(&musb->g.dev, request->dma))
 		unmap_dma_buffer(req, musb);
 
 	trace_musb_req_gb(req);
@@ -156,13 +163,31 @@ __acquires(ep->musb->lock)
  * Abort requests queued to an endpoint using the status. Synchronous.
  * caller locked controller and blocked irqs, and selected this ep.
  */
-static void nuke(struct musb_ep *ep, const int status)
+static int nuke(struct musb_ep *ep, const int status)
 {
 	struct musb		*musb = ep->musb;
 	struct musb_request	*req = NULL;
 	void __iomem *epio = ep->musb->endpoints[ep->current_epnum].regs;
 
 	ep->busy = 1;
+	if (musb_g_qmu_uses_ep(ep)) {
+		int ret;
+
+		ep->f21_qmu_disabling = true;
+		ret = mt6761_qmu_disable(musb->f21_qmu, ep->current_epnum,
+					!ep->is_in, status);
+#if IS_ENABLED(CONFIG_USB_MUSB_MT6761)
+		if (ret == -ETIMEDOUT && !mt6761_musb_quiesce_locked(musb))
+			ret = mt6761_qmu_disable(musb->f21_qmu, ep->current_epnum,
+						 !ep->is_in, status);
+#endif
+		if (ret) {
+			/* Isolated mode can release function storage while retaining
+			 * independent private hardware shadows for later recovery. */
+			musb_g_qmu_quarantine(ep, status);
+			return ret;
+		}
+	}
 
 	if (is_dma_capable() && ep->dma) {
 		struct dma_controller	*c = ep->musb->dma_controller;
@@ -195,6 +220,7 @@ static void nuke(struct musb_ep *ep, const int status)
 		req = list_first_entry(&ep->req_list, struct musb_request, list);
 		musb_g_giveback(ep, &req->request, status);
 	}
+	return 0;
 }
 
 /* ----------------------------------------------------------------------- */
@@ -413,6 +439,9 @@ void musb_g_tx(struct musb *musb, u8 epnum)
 	struct musb_ep		*musb_ep = &musb->endpoints[epnum].ep_in;
 	void __iomem		*epio = musb->endpoints[epnum].regs;
 	struct dma_channel	*dma;
+
+	if (musb->f21_qmu && epnum && epnum <= MT6761_QMU_ENDPOINTS)
+		return;
 
 	musb_ep_select(mbase, epnum);
 	req = next_request(musb_ep);
@@ -804,6 +833,9 @@ void musb_g_rx(struct musb *musb, u8 epnum)
 	else
 		musb_ep = &hw_ep->ep_out;
 
+	if (musb->f21_qmu && epnum && epnum <= MT6761_QMU_ENDPOINTS)
+		return;
+
 	musb_ep_select(mbase, epnum);
 
 	req = next_request(musb_ep);
@@ -919,6 +951,7 @@ static int musb_gadget_enable(struct usb_ep *ep,
 	u16		csr;
 	unsigned	tmp;
 	int		status = -EINVAL;
+	bool fifo_acquired = false;
 
 	if (!ep || !desc)
 		return -EINVAL;
@@ -932,6 +965,12 @@ static int musb_gadget_enable(struct usb_ep *ep,
 
 	spin_lock_irqsave(&musb->lock, flags);
 
+	if (musb->f21_qmu && (musb->f21_needs_reinit ||
+	    (musb->f21_fifo && (!musb->f21_irq_live || musb->f21_fifo->host ||
+				musb->f21_qmu_gadget_blocked)))) {
+		status = -ESHUTDOWN;
+		goto fail;
+	}
 	if (musb_ep->desc) {
 		status = -EBUSY;
 		goto fail;
@@ -963,6 +1002,15 @@ static int musb_gadget_enable(struct usb_ep *ep,
 
 	musb_ep->packet_sz = usb_endpoint_maxp(desc);
 	tmp = musb_ep->packet_sz * (musb_ep->hb_mult + 1);
+
+	if (musb->f21_qmu) {
+		status = mt6761_fifo_gadget_enable(musb, epnum,
+				usb_endpoint_dir_in(desc), musb_ep->type);
+		if (status)
+			goto fail;
+		fifo_acquired = true;
+	}
+	status = -EINVAL;
 
 	/* enable the interrupts for the endpoint, set the endpoint
 	 * packet size (or fail), set the mode, clear the fifo
@@ -1052,7 +1100,7 @@ static int musb_gadget_enable(struct usb_ep *ep,
 	/* NOTE:  all the I/O code _should_ work fine without DMA, in case
 	 * for some reason you run out of channels here.
 	 */
-	if (is_dma_capable() && musb->dma_controller) {
+	if (!musb->f21_qmu && is_dma_capable() && musb->dma_controller) {
 		struct dma_controller	*c = musb->dma_controller;
 
 		musb_ep->dma = c->channel_alloc(c, hw_ep,
@@ -1060,6 +1108,7 @@ static int musb_gadget_enable(struct usb_ep *ep,
 	} else
 		musb_ep->dma = NULL;
 
+	musb_ep->f21_qmu_disabling = false;
 	musb_ep->desc = desc;
 	musb_ep->busy = 0;
 	musb_ep->wedged = 0;
@@ -1075,6 +1124,8 @@ static int musb_gadget_enable(struct usb_ep *ep,
 	schedule_delayed_work(&musb->irq_work, 0);
 
 fail:
+	if (status && fifo_acquired)
+		mt6761_fifo_gadget_disable(musb, epnum, usb_endpoint_dir_in(desc));
 	spin_unlock_irqrestore(&musb->lock, flags);
 	return status;
 }
@@ -1089,6 +1140,7 @@ static int musb_gadget_disable(struct usb_ep *ep)
 	u8		epnum;
 	struct musb_ep	*musb_ep;
 	void __iomem	*epio;
+	int status;
 
 	musb_ep = to_musb_ep(ep);
 	musb = musb_ep->musb;
@@ -1097,6 +1149,15 @@ static int musb_gadget_disable(struct usb_ep *ep)
 
 	spin_lock_irqsave(&musb->lock, flags);
 	musb_ep_select(musb->mregs, epnum);
+
+	/* STOP must be established before FIFO/register teardown or unmap. */
+	status = nuke(musb_ep, -ESHUTDOWN);
+	if (status) {
+		spin_unlock_irqrestore(&musb->lock, flags);
+		return status;
+	}
+	if (musb->f21_qmu)
+		mt6761_fifo_gadget_disable(musb, epnum, musb_ep->is_in);
 
 	/* zero the endpoint sizes */
 	if (musb_ep->is_in) {
@@ -1108,9 +1169,6 @@ static int musb_gadget_disable(struct usb_ep *ep)
 		musb_writew(musb->mregs, MUSB_INTRRXE, musb->intrrxe);
 		musb_writew(epio, MUSB_RXMAXP, 0);
 	}
-
-	/* abort all pending DMA and requests */
-	nuke(musb_ep, -ESHUTDOWN);
 
 	musb_ep->desc = NULL;
 	musb_ep->end_point.desc = NULL;
@@ -1137,6 +1195,7 @@ struct usb_request *musb_alloc_request(struct usb_ep *ep, gfp_t gfp_flags)
 	if (!request)
 		return NULL;
 
+	INIT_LIST_HEAD(&request->list);
 	request->request.dma = DMA_ADDR_INVALID;
 	request->epnum = musb_ep->current_epnum;
 	request->ep = musb_ep;
@@ -1153,6 +1212,8 @@ void musb_free_request(struct usb_ep *ep, struct usb_request *req)
 {
 	struct musb_request *request = to_musb_request(req);
 
+	if (WARN_ON(request->f21_qmu || !list_empty(&request->list)))
+		return; /* A wedged queue still owns this request. */
 	trace_musb_req_free(request);
 	kfree(request);
 }
@@ -1165,6 +1226,8 @@ void musb_ep_restart(struct musb *musb, struct musb_request *req)
 	u16 csr;
 	void __iomem *epio = req->ep->hw_ep->regs;
 
+	if (musb_g_qmu_uses_ep(req->ep))
+		return; /* Already submitted through the concurrent QMU queue. */
 	trace_musb_req_start(req);
 	musb_ep_select(musb->mregs, req->epnum);
 	if (req->tx) {
@@ -1197,17 +1260,20 @@ static int musb_gadget_queue(struct usb_ep *ep, struct usb_request *req,
 
 	if (!ep || !req)
 		return -EINVAL;
-	if (!req->buf)
-		return -ENODATA;
-
 	musb_ep = to_musb_ep(ep);
 	musb = musb_ep->musb;
+	/* NULL-buffer SG and pure-ZLP support belongs to the QMU adapter. */
+	if (!req->buf && (!musb_g_qmu_uses_ep(musb_ep) ||
+	    (req->length && !req->num_sgs)))
+		return -ENODATA;
 
 	request = to_musb_request(req);
 	request->musb = musb;
 
 	if (request->ep != musb_ep)
 		return -EINVAL;
+	if (request->f21_qmu)
+		return -EBUSY;
 
 	status = pm_runtime_get(musb->controller);
 	if ((status != -EINPROGRESS) && status < 0) {
@@ -1228,21 +1294,42 @@ static int musb_gadget_queue(struct usb_ep *ep, struct usb_request *req,
 	request->epnum = musb_ep->current_epnum;
 	request->tx = musb_ep->is_in;
 
-	map_dma_buffer(request, musb, musb_ep);
+	if (musb_g_qmu_uses_ep(musb_ep)) {
+		status = musb_g_qmu_prepare(request, gfp_flags);
+		if (status)
+			goto put_pm;
+	} else {
+		map_dma_buffer(request, musb, musb_ep);
+	}
 
 	spin_lock_irqsave(&musb->lock, lockflags);
 
 	/* don't queue if the ep is down */
-	if (!musb_ep->desc) {
+	if (!musb_ep->desc || (musb_g_qmu_uses_ep(musb_ep) &&
+	    (musb_ep->f21_qmu_disabling || musb->f21_qmu_gadget_blocked ||
+	     musb->f21_needs_reinit))) {
 		musb_dbg(musb, "req %p queued to %s while ep %s",
 				req, ep->name, "disabled");
 		status = -ESHUTDOWN;
-		unmap_dma_buffer(request, musb);
+		if (request->f21_qmu)
+			musb_g_qmu_release(request);
+		else
+			unmap_dma_buffer(request, musb);
 		goto unlock;
 	}
 
 	/* add request to the list */
 	list_add_tail(&request->list, &musb_ep->req_list);
+
+	if (musb_g_qmu_uses_ep(musb_ep)) {
+		status = musb_g_qmu_submit(request);
+		if (status) {
+			list_del_init(&request->list);
+			musb_g_qmu_release(request);
+		}
+		/* Success may complete inline and free request; do not access it. */
+		goto unlock;
+	}
 
 	/* it this is the head of the queue, start i/o ... */
 	if (!musb_ep->busy && &request->list == musb_ep->req_list.next) {
@@ -1252,12 +1339,13 @@ static int musb_gadget_queue(struct usb_ep *ep, struct usb_request *req,
 		if (status < 0) {
 			dev_err(musb->controller, "%s resume work: %i\n",
 				__func__, status);
-			list_del(&request->list);
+			list_del_init(&request->list);
 		}
 	}
 
 unlock:
 	spin_unlock_irqrestore(&musb->lock, lockflags);
+put_pm:
 	pm_runtime_mark_last_busy(musb->controller);
 	pm_runtime_put_autosuspend(musb->controller);
 
@@ -1266,14 +1354,19 @@ unlock:
 
 static int musb_gadget_dequeue(struct usb_ep *ep, struct usb_request *request)
 {
-	struct musb_ep		*musb_ep = to_musb_ep(ep);
-	struct musb_request	*req = to_musb_request(request);
+	struct musb_ep		*musb_ep;
+	struct musb_request	*req;
 	struct musb_request	*r;
 	unsigned long		flags;
 	int			status = 0;
-	struct musb		*musb = musb_ep->musb;
+	struct musb		*musb;
 
-	if (!ep || !request || req->ep != musb_ep)
+	if (!ep || !request)
+		return -EINVAL;
+	musb_ep = to_musb_ep(ep);
+	req = to_musb_request(request);
+	musb = musb_ep->musb;
+	if (req->ep != musb_ep)
 		return -EINVAL;
 
 	trace_musb_req_deq(req);
@@ -1288,6 +1381,11 @@ static int musb_gadget_dequeue(struct usb_ep *ep, struct usb_request *request)
 		dev_err(musb->controller, "request %p not queued to %s\n",
 				request, ep->name);
 		status = -EINVAL;
+		goto done;
+	}
+
+	if (musb_g_qmu_uses_ep(musb_ep)) {
+		status = musb_g_qmu_cancel(req, -ECONNRESET);
 		goto done;
 	}
 
@@ -1502,6 +1600,16 @@ static const struct usb_ep_ops musb_ep_ops = {
 	.fifo_flush	= musb_gadget_fifo_flush
 };
 
+#if IS_ENABLED(CONFIG_USB_MUSB_MT6761)
+void mt6761_musb_config_ep(struct usb_ep *ep, const char *name)
+{
+	if (ep->ops == &musb_ep_ops)
+		mt6761_fifo_function(to_musb_ep(ep)->musb, ep->address, name);
+}
+EXPORT_SYMBOL_GPL(mt6761_musb_config_ep);
+#endif
+
+
 /* ----------------------------------------------------------------------- */
 
 static int musb_gadget_get_frame(struct usb_gadget *gadget)
@@ -1659,7 +1767,17 @@ static int musb_gadget_pullup(struct usb_gadget *gadget, int is_on)
 	spin_lock_irqsave(&musb->lock, flags);
 	if (is_on != musb->softconnect) {
 		musb->softconnect = is_on;
-		schedule_delayed_work(&musb->gadget_work, 0);
+		if (musb->f21_fifo) {
+			/* Session startup consumes an earlier pullup request.
+			 * The session owns PM while peripheral IRQs are live.
+			 */
+			if (musb->f21_irq_live && !musb->f21_fifo->host &&
+			    !musb->f21_needs_reinit && !musb->f21_quiescing &&
+			    (musb->gadget_driver || !is_on))
+				musb_pullup(musb, is_on);
+		} else {
+			schedule_delayed_work(&musb->gadget_work, 0);
+		}
 	}
 	spin_unlock_irqrestore(&musb->lock, flags);
 
@@ -1768,6 +1886,13 @@ static inline void musb_g_init_endpoints(struct musb *musb)
 /* called once during driver setup to initialize and link into
  * the driver model; memory is zeroed.
  */
+#if IS_ENABLED(CONFIG_USB_MUSB_MT6761)
+static int musb_f21_udc_quiesce(struct usb_gadget *gadget)
+{
+	return mt6761_musb_quiesce_sync(gadget_to_musb(gadget));
+}
+#endif
+
 int musb_gadget_setup(struct musb *musb)
 {
 	int status;
@@ -1777,9 +1902,13 @@ int musb_gadget_setup(struct musb *musb)
 	 * is probably held.
 	 */
 
+	if (musb->f21_fifo && IS_ERR_OR_NULL(musb->f21_qmu))
+		return -ENODEV;
 	musb->g.ops = &musb_gadget_operations;
 	musb->g.max_speed = USB_SPEED_HIGH;
 	musb->g.speed = USB_SPEED_UNKNOWN;
+	musb->g.sg_supported = !!musb->f21_qmu;
+	musb->g.quirk_zlp_not_supp = !musb->f21_qmu;
 
 	MUSB_DEV_MODE(musb);
 	musb_set_state(musb, OTG_STATE_B_IDLE);
@@ -1794,12 +1923,23 @@ int musb_gadget_setup(struct musb *musb)
 	musb->is_active = 0;
 	musb_platform_try_idle(musb, 0);
 
+#if IS_ENABLED(CONFIG_USB_MUSB_MT6761)
+	if (musb->f21_qmu) {
+		status = usb_gadget_f21_register_gate(&musb->g, musb_f21_udc_quiesce);
+		if (status)
+			return status;
+	}
+#endif
 	status = usb_add_gadget_udc(musb->controller, &musb->g);
 	if (status)
 		goto err;
 
 	return 0;
 err:
+#if IS_ENABLED(CONFIG_USB_MUSB_MT6761)
+	if (musb->f21_qmu)
+		usb_gadget_f21_unregister_gate(&musb->g);
+#endif
 	musb->g.dev.parent = NULL;
 	device_unregister(&musb->g.dev);
 	return status;
@@ -1812,6 +1952,10 @@ void musb_gadget_cleanup(struct musb *musb)
 
 	cancel_delayed_work_sync(&musb->gadget_work);
 	usb_del_gadget_udc(&musb->g);
+#if IS_ENABLED(CONFIG_USB_MUSB_MT6761)
+	if (musb->f21_qmu)
+		usb_gadget_f21_unregister_gate(&musb->g);
+#endif
 }
 
 /*
@@ -1835,6 +1979,15 @@ static int musb_gadget_start(struct usb_gadget *g,
 	if (driver->max_speed < USB_SPEED_HIGH) {
 		retval = -EINVAL;
 		goto err;
+	}
+
+	if (musb->f21_fifo) {
+		/* Binding a function cannot claim the shared PHY from TCPM. */
+		spin_lock_irqsave(&musb->lock, flags);
+		musb->softconnect = 0;
+		musb->gadget_driver = driver;
+		spin_unlock_irqrestore(&musb->lock, flags);
+		return 0;
 	}
 
 	pm_runtime_get_sync(musb->controller);
@@ -1881,8 +2034,32 @@ static int musb_gadget_stop(struct usb_gadget *g)
 {
 	struct musb	*musb = gadget_to_musb(g);
 	unsigned long	flags;
+	int ret;
 
-	pm_runtime_get_sync(musb->controller);
+	if (musb->f21_fifo) {
+		/* The registered UDC gate drained gadget requests before
+		 * unbind. The port still owns the PHY and any host traffic.
+		 */
+		spin_lock_irqsave(&musb->lock, flags);
+		musb->softconnect = 0;
+		musb->gadget_driver = NULL;
+		musb->g.speed = USB_SPEED_UNKNOWN;
+		musb->f21_qmu_gadget_events = 0;
+		spin_unlock_irqrestore(&musb->lock, flags);
+		usb_gadget_set_state(g, USB_STATE_NOTATTACHED);
+		return 0;
+	}
+
+	/* UDC stop is serialized by the gadget core. A failed STOP retains this
+	 * powered reference and event; a retry must balance it exactly once. */
+	if (!musb->f21_qmu || !(READ_ONCE(musb->f21_qmu_gadget_events) &
+				 MUSB_QMU_GADGET_STOP)) {
+		ret = pm_runtime_get_sync(musb->controller);
+		if (ret < 0) {
+			pm_runtime_put_noidle(musb->controller);
+			return ret;
+		}
+	}
 
 	/*
 	 * REVISIT always use otg_set_peripheral() here too;
@@ -1891,6 +2068,16 @@ static int musb_gadget_stop(struct usb_gadget *g)
 
 	spin_lock_irqsave(&musb->lock, flags);
 
+	if (musb->f21_qmu) {
+		musb->f21_qmu_gadget_events |= MUSB_QMU_GADGET_STOP;
+		ret = musb_g_qmu_quiesce(musb, -ESHUTDOWN);
+		if (ret) {
+			spin_unlock_irqrestore(&musb->lock, flags);
+			/* Fatal recovery owns this powered reference until stop retry. */
+			return ret;
+		}
+		musb->f21_qmu_gadget_events = 0; /* Detach drops every old-session event. */
+	}
 	musb_hnp_stop(musb);
 
 	(void) musb_gadget_vbus_draw(&musb->g, 0);
@@ -1983,12 +2170,57 @@ void musb_g_wakeup(struct musb *musb)
 	musb_gadget_wakeup(&musb->g);
 }
 
+/*
+ * Parent recovery must retain controller/mapping lifetimes across a fatal STOP,
+ * establish actual independent reset/inactivity, then call recover under lock.
+ * A USB bus RESET interrupt alone is not a DMA reset proof.
+ */
+int musb_g_qmu_quiesce(struct musb *musb, int status)
+{
+	if (!musb->f21_qmu)
+		return 0;
+	lockdep_assert_held(&musb->lock);
+	musb->f21_qmu_gadget_blocked = true;
+	return mt6761_qmu_quiesce(musb->f21_qmu, status);
+}
+
+int musb_g_qmu_recover(struct musb *musb)
+{
+	unsigned long events;
+	int ret;
+
+	if (!musb->f21_qmu)
+		return 0;
+	ret = musb_g_qmu_quiesce(musb, -ESHUTDOWN);
+	if (ret)
+		return ret;
+	events = musb->f21_qmu_gadget_events;
+	/* Disconnect ends the old session; its old RESET must never reopen it. */
+	if (events & MUSB_QMU_GADGET_DISCONNECT) {
+		musb->f21_qmu_gadget_events &= MUSB_QMU_GADGET_STOP;
+		musb_g_disconnect(musb);
+	} else if (events & MUSB_QMU_GADGET_RESET) {
+		if (musb->f21_needs_reinit)
+			return -EAGAIN; /* Keep RESET until actual controller reinit. */
+		musb->f21_qmu_gadget_events &= ~MUSB_QMU_GADGET_RESET;
+		musb_g_reset(musb);
+	}
+	return events & MUSB_QMU_GADGET_STOP ? -EAGAIN : 0;
+}
+
 /* called when VBUS drops below session threshold, and in other cases */
 void musb_g_disconnect(struct musb *musb)
 {
 	void __iomem	*mregs = musb->mregs;
 	u8	devctl = musb_readb(mregs, MUSB_DEVCTL);
 
+	if (musb->f21_qmu) {
+		musb->f21_qmu_gadget_events |= MUSB_QMU_GADGET_DISCONNECT;
+		if (musb_g_qmu_quiesce(musb, -ESHUTDOWN))
+			return;
+		musb->f21_qmu_gadget_events &=
+			~(MUSB_QMU_GADGET_DISCONNECT | MUSB_QMU_GADGET_RESET);
+	}
 	musb_dbg(musb, "musb_g_disconnect: devctl %02x", devctl);
 
 	/* clear HR */
@@ -2037,6 +2269,16 @@ __acquires(musb->lock)
 	u8		devctl = musb_readb(mbase, MUSB_DEVCTL);
 	u8		power;
 
+	if (musb->f21_qmu) {
+		musb->f21_qmu_gadget_events |= MUSB_QMU_GADGET_RESET;
+		musb->f21_qmu_gadget_blocked = true;
+		if (musb->f21_needs_reinit)
+			return;
+		if (musb_g_qmu_quiesce(musb, -ECONNRESET))
+			return;
+		musb->f21_qmu_gadget_events &= ~MUSB_QMU_GADGET_RESET;
+	}
+
 	musb_dbg(musb, "<== %s driver '%s'",
 			(devctl & MUSB_DEVCTL_BDEVICE)
 				? "B-Device" : "A-Device",
@@ -2056,6 +2298,19 @@ __acquires(musb->lock)
 	else if (devctl & MUSB_DEVCTL_HR)
 		musb_writeb(mbase, MUSB_DEVCTL, MUSB_DEVCTL_SESSION);
 
+	if (musb->f21_fifo) {
+		/* Restore address zero and EP0 on every MT6761 bus reset.
+		 * Non-control interrupts follow endpoint enable at configuration.
+		 */
+		musb->intrrxe = 0;
+		musb->intrtxe = BIT(0);
+		musb_writew(mbase, MUSB_INTRRXE, musb->intrrxe);
+		musb_writew(mbase, MUSB_INTRTXE, musb->intrtxe);
+		musb_writeb(mbase, MUSB_INTRUSBE, MUSB_INTR_SUSPEND |
+			    MUSB_INTR_RESUME | MUSB_INTR_RESET | MUSB_INTR_DISCONNECT);
+		musb_writeb(mbase, MUSB_FADDR, 0);
+		musb->set_address = false;
+	}
 
 	/* what speed did we negotiate? */
 	power = musb_readb(mbase, MUSB_POWER);
@@ -2073,7 +2328,7 @@ __acquires(musb->lock)
 	musb->g.b_hnp_enable = 0;
 	musb->g.a_alt_hnp_support = 0;
 	musb->g.a_hnp_support = 0;
-	musb->g.quirk_zlp_not_supp = 1;
+	musb->g.quirk_zlp_not_supp = !musb->f21_qmu;
 
 	/* Normal reset, as B-Device;
 	 * or else after HNP, as A-Device
@@ -2096,4 +2351,6 @@ __acquires(musb->lock)
 
 	/* start with default limits on VBUS power draw */
 	(void) musb_gadget_vbus_draw(&musb->g, 8);
+	if (musb->f21_qmu && !musb->f21_needs_reinit)
+		musb->f21_qmu_gadget_blocked = false;
 }

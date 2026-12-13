@@ -28,6 +28,12 @@ void musb_host_finish_resume(struct work_struct *work)
 
 	spin_lock_irqsave(&musb->lock, flags);
 
+	/* A disconnect or role change can overtake the delayed resume. */
+	if (musb->f21_fifo && (!musb->f21_irq_live || !is_host_active(musb) ||
+			      !(musb->port1_status & MUSB_PORT_STAT_RESUME))) {
+		spin_unlock_irqrestore(&musb->lock, flags);
+		return;
+	}
 	power = musb_readb(musb->mregs, MUSB_POWER);
 	power &= ~MUSB_POWER_RESUME;
 	musb_dbg(musb, "root port resume stopped, power %02x", power);
@@ -301,6 +307,8 @@ int musb_hub_control(
 		case USB_PORT_FEAT_ENABLE:
 			break;
 		case USB_PORT_FEAT_SUSPEND:
+			if (musb->f21_fifo && !musb->f21_irq_live)
+				goto error;
 			musb_port_suspend(musb, false);
 			break;
 		case USB_PORT_FEAT_POWER:
@@ -369,17 +377,22 @@ int musb_hub_control(
 			 * initialization logic, e.g. for OTG, or change any
 			 * logic relating to VBUS power-up.
 			 */
-			if (!hcd->self.is_b_host && musb_has_gadget(musb))
+			if (!musb->f21_fifo && !hcd->self.is_b_host && musb_has_gadget(musb))
 				start_musb = true;
 			break;
 		case USB_PORT_FEAT_RESET:
+			if (musb->f21_fifo && (!musb->f21_irq_live || !is_host_active(musb)))
+				goto error;
 			musb_port_reset(musb, true);
 			break;
 		case USB_PORT_FEAT_SUSPEND:
+			if (musb->f21_fifo && (!musb->f21_irq_live || !is_host_active(musb)))
+				goto error;
 			musb_port_suspend(musb, true);
 			break;
 		case USB_PORT_FEAT_TEST:
-			if (unlikely(is_host_active(musb)))
+			if (musb->f21_fifo ? (!musb->f21_irq_live || !is_host_active(musb)) :
+			    unlikely(is_host_active(musb)))
 				goto error;
 
 			wIndex >>= 8;

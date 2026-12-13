@@ -11,9 +11,18 @@
 #define _MUSB_HOST_H
 
 #include <linux/scatterlist.h>
+#include "mt6761-host-time.h"
 
 /* stored in "usb_host_endpoint.hcpriv" for scheduled endpoints */
 struct musb_qh {
+	/* F21 owners include completions awaiting safe native giveback. */
+	struct list_head f21_owners;
+	bool f21_qmu, f21_disabling;
+	unsigned int f21_giveback_depth;
+	unsigned int f21_iso_interval;
+	struct mt6761_iso_timeline f21_iso_time;
+	u64 f21_iso_publish_end;
+	bool f21_iso_publish_valid, f21_iso_mode_valid, f21_iso_timed;
 	struct usb_host_endpoint *hep;		/* usbcore info */
 	struct usb_device	*dev;
 	struct musb_hw_ep	*hw_ep;		/* current binding */

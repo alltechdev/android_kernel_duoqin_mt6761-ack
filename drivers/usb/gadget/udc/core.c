@@ -17,12 +17,16 @@
 #include <linux/dma-mapping.h>
 #include <linux/sched/task_stack.h>
 #include <linux/workqueue.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/refcount.h>
 
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
 #include <linux/usb.h>
 
 #include "trace.h"
+#include "f21-quiesce.h"
 
 static DEFINE_IDA(gadget_id_numbers);
 
@@ -69,6 +73,121 @@ static LIST_HEAD(udc_list);
 
 /* Protects udc_list, udc->driver, driver->is_bound, and related calls */
 static DEFINE_MUTEX(udc_lock);
+
+/* F21_GATE_BEGIN: controller-specific lifetime gate; no generic ABI layout change. */
+struct f21_udc_gate {
+	struct list_head node;
+	struct usb_gadget *gadget;
+	int (*quiesce)(struct usb_gadget *);
+	struct mutex execution;
+	refcount_t users;
+	struct completion drained;
+};
+static LIST_HEAD(f21_udc_gates);
+static DEFINE_MUTEX(f21_udc_gate_lock);
+
+static struct f21_udc_gate *f21_udc_gate_get(struct usb_gadget *gadget)
+{
+	struct f21_udc_gate *gate;
+
+	mutex_lock(&f21_udc_gate_lock);
+	list_for_each_entry(gate, &f21_udc_gates, node) {
+		if (gate->gadget == gadget) {
+			refcount_inc(&gate->users);
+			mutex_unlock(&f21_udc_gate_lock);
+			return gate;
+		}
+	}
+	mutex_unlock(&f21_udc_gate_lock);
+	return NULL;
+}
+
+static void f21_udc_gate_put(struct f21_udc_gate *gate)
+{
+	if (refcount_dec_and_test(&gate->users))
+		complete(&gate->drained);
+}
+
+static int f21_udc_quiesce(struct usb_gadget *gadget)
+{
+	struct f21_udc_gate *gate = f21_udc_gate_get(gadget);
+	int ret;
+
+	if (!gate)
+		return 0;
+	mutex_lock(&gate->execution);
+	ret = gate->quiesce(gadget);
+	mutex_unlock(&gate->execution);
+	f21_udc_gate_put(gate);
+	return ret > 0 ? -EPROTO : ret;
+}
+
+static void f21_udc_quiesce_wait(struct usb_gadget *gadget)
+{
+	unsigned int backoff_ms = 20;
+	int ret;
+
+	while ((ret = f21_udc_quiesce(gadget))) {
+		dev_err_ratelimited(&gadget->dev,
+			"DMA quiescence failed (%d); retaining gadget lifetimes for autonomous recovery\n",
+			ret);
+		/* Returning would allow unbind to recycle still-DMA-owned memory. */
+		msleep(backoff_ms);
+		backoff_ms = min(backoff_ms * 2, 1000U);
+	}
+}
+
+int usb_gadget_f21_register_gate(struct usb_gadget *gadget,
+			       int (*quiesce)(struct usb_gadget *))
+{
+	struct f21_udc_gate *gate, *existing;
+
+	if (!gadget || !quiesce)
+		return -EINVAL;
+	gate = kzalloc(sizeof(*gate), GFP_KERNEL);
+	if (!gate)
+		return -ENOMEM;
+	gate->gadget = gadget;
+	gate->quiesce = quiesce;
+	mutex_init(&gate->execution);
+	refcount_set(&gate->users, 1);
+	init_completion(&gate->drained);
+	mutex_lock(&f21_udc_gate_lock);
+	list_for_each_entry(existing, &f21_udc_gates, node) {
+		if (existing->gadget == gadget) {
+			mutex_unlock(&f21_udc_gate_lock);
+			kfree(gate);
+			return -EBUSY;
+		}
+	}
+	list_add_tail(&gate->node, &f21_udc_gates);
+	mutex_unlock(&f21_udc_gate_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(usb_gadget_f21_register_gate);
+
+void usb_gadget_f21_unregister_gate(struct usb_gadget *gadget)
+{
+	struct f21_udc_gate *gate;
+
+	/* This blocks teardown, not hardware recovery, and never busy-spins. */
+	f21_udc_quiesce_wait(gadget);
+	mutex_lock(&f21_udc_gate_lock);
+	list_for_each_entry(gate, &f21_udc_gates, node) {
+		if (gate->gadget == gadget) {
+			list_del_init(&gate->node);
+			mutex_unlock(&f21_udc_gate_lock);
+			f21_udc_gate_put(gate);
+			wait_for_completion(&gate->drained);
+			kfree(gate);
+			return;
+		}
+	}
+	mutex_unlock(&f21_udc_gate_lock);
+}
+EXPORT_SYMBOL_GPL(usb_gadget_f21_unregister_gate);
+/* F21_GATE_END */
+
 
 /* ------------------------------------------------------------------------- */
 
@@ -762,6 +881,12 @@ static int usb_gadget_disconnect_locked(struct usb_gadget *gadget)
 {
 	int ret = 0;
 
+	/* Before pullup/disconnect callbacks can release function-owned buffers. */
+	ret = f21_udc_quiesce(gadget);
+	if (ret)
+		goto out;
+
+
 	if (!gadget->ops->pullup) {
 		ret = -EOPNOTSUPP;
 		goto out;
@@ -1252,6 +1377,8 @@ static inline int usb_gadget_udc_start_locked(struct usb_udc *udc)
 static inline void usb_gadget_udc_stop_locked(struct usb_udc *udc)
 	__must_hold(&udc->connect_lock)
 {
+	f21_udc_quiesce_wait(udc->gadget);
+
 	if (!udc->started) {
 		dev_err(&udc->dev, "UDC had already stopped\n");
 		return;
@@ -1574,6 +1701,8 @@ void usb_del_gadget(struct usb_gadget *gadget)
 	if (!udc)
 		return;
 
+	f21_udc_quiesce_wait(gadget);
+
 	dev_vdbg(gadget->dev.parent, "unregistering gadget\n");
 
 	mutex_lock(&udc_lock);
@@ -1683,6 +1812,7 @@ static int gadget_bind_driver(struct device *dev)
 	mutex_unlock(&udc->connect_lock);
 
  err_start:
+	f21_udc_quiesce_wait(udc->gadget);
 	driver->unbind(udc->gadget);
 
  err_bind:
@@ -1709,6 +1839,7 @@ static void gadget_unbind_driver(struct device *dev)
 	udc->allow_connect = false;
 	cancel_work_sync(&udc->vbus_work);
 	mutex_lock(&udc->connect_lock);
+	f21_udc_quiesce_wait(gadget);
 	usb_gadget_disconnect_locked(gadget);
 	usb_gadget_disable_async_callbacks(udc);
 	if (gadget->irq)

@@ -34,3 +34,6 @@ musb_hdrc-$(CONFIG_USB_INVENTRA_DMA)		+= musbhsdma.o
 musb_hdrc-$(CONFIG_USB_TUSB_OMAP_DMA)		+= tusb6010_omap.o
 musb_hdrc-$(CONFIG_USB_UX500_DMA)		+= ux500_dma.o
 musb_hdrc-$(CONFIG_USB_TI_CPPI41_DMA)		+= musb_cppi41.o
+
+# F21 engines share the built-in MUSB controller ownership.
+musb_hdrc-$(CONFIG_USB_MUSB_MT6761) += mt6761-fifo.o mt6761-host-iso.o mt6761-hsdma.o mt6761-irq.o mt6761-platform.o mt6761-qmu-format.o mt6761-qmu-gadget-plan.o mt6761-qmu-gadget.o mt6761-qmu.o mt6761-queues.o mt6761-reset.o mt6761-role.o mt6761-session.o

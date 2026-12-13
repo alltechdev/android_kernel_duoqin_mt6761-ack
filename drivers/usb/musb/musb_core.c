@@ -80,6 +80,13 @@
 #include <linux/usb/of.h>
 
 #include "musb_core.h"
+#include "mt6761-io.h"
+#include "mt6761-fifo.h"
+#include "mt6761-irq.h"
+#include "mt6761-queues.h"
+#include "mt6761-platform.h"
+#include <linux/of.h>
+#include "mt6761-hsdma.h"
 #include "musb_trace.h"
 
 #define TA_WAIT_BCON(m) max_t(int, (m)->a_wait_bcon, OTG_TIME_A_WAIT_BCON)
@@ -1185,14 +1192,24 @@ void musb_start(struct musb *musb)
 {
 	void __iomem    *regs = musb->mregs;
 	u8              devctl = musb_readb(regs, MUSB_DEVCTL);
+	bool		f21_device = musb->f21_fifo && !is_host_active(musb);
 	u8		power;
 
 	musb_dbg(musb, "<== devctl %02x", devctl);
 
-	musb_enable_interrupts(musb);
+	if (f21_device) {
+		/* MT6761 starts with EP0 only. The bus reset arms device events. */
+		musb->intrtxe = BIT(0);
+		musb->intrrxe = 0;
+		musb_writew(regs, MUSB_INTRTXE, musb->intrtxe);
+		musb_writew(regs, MUSB_INTRRXE, musb->intrrxe);
+		musb_writeb(regs, MUSB_INTRUSBE, MUSB_INTR_RESET);
+	} else {
+		musb_enable_interrupts(musb);
+	}
 	musb_writeb(regs, MUSB_TESTMODE, 0);
 
-	power = MUSB_POWER_ISOUPDATE;
+	power = f21_device ? MUSB_POWER_ENSUSPEND : MUSB_POWER_ISOUPDATE;
 	/*
 	 * treating UNKNOWN as unspecified maximum speed, in which case
 	 * we will default to high-speed.
@@ -1211,7 +1228,15 @@ void musb_start(struct musb *musb)
 	 * (b) vbus present/connect IRQ, peripheral mode;
 	 * (c) peripheral initiates, using SRP
 	 */
-	if (musb->port_mode != MUSB_HOST &&
+	if (musb->f21_fifo) {
+		/* TCPM owns the role. A late VBUS sample must never turn
+		 * a selected peripheral into a session initiator.
+		 */
+		if (is_host_active(musb))
+			devctl |= MUSB_DEVCTL_SESSION;
+		else if ((devctl & MUSB_DEVCTL_VBUS) == MUSB_DEVCTL_VBUS)
+			musb->is_active = 1;
+	} else if (musb->port_mode != MUSB_HOST &&
 	    musb_get_state(musb) != OTG_STATE_A_WAIT_BCON &&
 	    (devctl & MUSB_DEVCTL_VBUS) == MUSB_DEVCTL_VBUS) {
 		musb->is_active = 1;
@@ -1583,6 +1608,15 @@ static int ep_config_from_hw(struct musb *musb)
 	return 0;
 }
 
+static int musb_discover_endpoints(struct musb *musb)
+{
+	if (IS_ENABLED(CONFIG_USB_MUSB_MT6761) && musb->f21_fifo)
+		return mt6761_fifo_configure(musb);
+	if (musb->dyn_fifo)
+		return ep_config_from_table(musb);
+	return ep_config_from_hw(musb);
+}
+
 enum { MUSB_CONTROLLER_MHDRC, MUSB_CONTROLLER_HDRC, };
 
 /* Initialize MUSB (M)HDRC part of the USB hardware subsystem;
@@ -1653,10 +1687,7 @@ static int musb_core_init(u16 musb_type, struct musb *musb)
 	musb->nr_endpoints = 1;
 	musb->epmask = 1;
 
-	if (musb->dyn_fifo)
-		status = ep_config_from_table(musb);
-	else
-		status = ep_config_from_hw(musb);
+	status = musb_discover_endpoints(musb);
 
 	if (status < 0)
 		return status;
@@ -2083,7 +2114,9 @@ static void musb_irq_work(struct work_struct *data)
 		return;
 	}
 
-	musb_pm_runtime_check_session(musb);
+	/* F21 holds its PM reference for the entire selected data role. */
+	if (!musb->f21_fifo)
+		musb_pm_runtime_check_session(musb);
 
 	if (musb_get_state(musb) != musb->xceiv_old_state) {
 		musb->xceiv_old_state = musb_get_state(musb);
@@ -2125,10 +2158,7 @@ static void musb_recover_from_babble(struct musb *musb)
 	 * When a babble condition occurs, the musb controller
 	 * removes the session bit and the endpoint config is lost.
 	 */
-	if (musb->dyn_fifo)
-		ret = ep_config_from_table(musb);
-	else
-		ret = ep_config_from_hw(musb);
+	ret = musb_discover_endpoints(musb);
 
 	/* restart session */
 	if (ret == 0)
@@ -2197,6 +2227,9 @@ static void musb_free(struct musb *musb)
 		free_irq(musb->nIrq, musb);
 	}
 
+	if (IS_ENABLED(CONFIG_USB_MUSB_MT6761) && musb->f21_qmu &&
+	    WARN_ON(mt6761_queues_release(musb)))
+		return;
 	musb_host_free(musb);
 }
 
@@ -2307,11 +2340,11 @@ static void musb_deassert_reset(struct work_struct *work)
  *	not yet corrected for platform-specific offsets
  */
 static int
-musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
+musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl,
+		     struct musb_hdrc_platform_data *plat)
 {
 	int			status;
 	struct musb		*musb;
-	struct musb_hdrc_platform_data *plat = dev_get_platdata(dev);
 
 	/* The driver might handle more features than the board; OK.
 	 * Fail when the board needs a feature that's not enabled.
@@ -2334,6 +2367,8 @@ musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
 	musb->min_power = plat->min_power;
 	musb->ops = plat->platform_ops;
 	musb->port_mode = plat->mode;
+	if (musb->ops->quirks & MUSB_MT6761)
+		musb->f21_owner = plat->board_data;
 
 	/*
 	 * Initialize the default IO functions. At least omap2430 needs
@@ -2360,6 +2395,19 @@ musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
 	status = musb_platform_init(musb);
 	if (status < 0)
 		goto fail1;
+
+	if (musb->ops->quirks & MUSB_MT6761) {
+		if (!IS_ENABLED(CONFIG_USB_MUSB_MT6761) ||
+		    !(musb->ops->quirks & MUSB_INDEXED_EP) ||
+		    musb->port_mode != MUSB_OTG) {
+			status = -EINVAL;
+			goto fail2;
+		}
+		status = mt6761_fifo_init(musb);
+		if (status < 0)
+			goto fail2;
+		musb->isr = mt6761_musb_irq;
+	}
 
 	if (!musb->isr) {
 		status = -ENODEV;
@@ -2395,7 +2443,9 @@ musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
 	else
 		musb->io.fifo_offset = musb_default_fifo_offset;
 
-	if (musb->ops->busctl_offset)
+	if (musb->f21_fifo)
+		musb->io.busctl_offset = mt6761_busctl_offset;
+	else if (musb->ops->busctl_offset)
 		musb->io.busctl_offset = musb->ops->busctl_offset;
 	else
 		musb->io.busctl_offset = musb_default_busctl_offset;
@@ -2404,7 +2454,9 @@ musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
 		musb_readb = musb->ops->readb;
 	if (musb->ops->writeb)
 		musb_writeb = musb->ops->writeb;
-	if (musb->ops->clearb)
+	if (musb->f21_fifo)
+		musb_clearb = mt6761_clearb;
+	else if (musb->ops->clearb)
 		musb_clearb = musb->ops->clearb;
 	else
 		musb_clearb = musb_readb;
@@ -2413,12 +2465,20 @@ musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
 		musb_readw = musb->ops->readw;
 	if (musb->ops->writew)
 		musb_writew = musb->ops->writew;
-	if (musb->ops->clearw)
+	if (musb->f21_fifo)
+		musb_clearw = mt6761_clearw;
+	else if (musb->ops->clearw)
 		musb_clearw = musb->ops->clearw;
 	else
 		musb_clearw = musb_readw;
 
 #ifndef CONFIG_MUSB_PIO_ONLY
+	if (IS_ENABLED(CONFIG_USB_MUSB_MT6761) && musb->f21_fifo &&
+	    (musb->ops->dma_init != mt6761_host_dma_init ||
+	     musb->ops->dma_exit != mt6761_hsdma_destroy)) {
+		status = -EINVAL;
+		goto fail2;
+	}
 	if (!musb->ops->dma_init || !musb->ops->dma_exit) {
 		dev_err(dev, "DMA controller not set\n");
 		status = -ENODEV;
@@ -2438,12 +2498,16 @@ musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
 	else
 		musb->io.write_fifo = musb_default_write_fifo;
 
-	if (musb->ops->get_toggle)
+	if (musb->f21_fifo)
+		musb->io.get_toggle = mt6761_get_toggle;
+	else if (musb->ops->get_toggle)
 		musb->io.get_toggle = musb->ops->get_toggle;
 	else
 		musb->io.get_toggle = musb_default_get_toggle;
 
-	if (musb->ops->set_toggle)
+	if (musb->f21_fifo)
+		musb->io.set_toggle = mt6761_set_toggle;
+	else if (musb->ops->set_toggle)
 		musb->io.set_toggle = musb->ops->set_toggle;
 	else
 		musb->io.set_toggle = musb_default_set_toggle;
@@ -2467,7 +2531,12 @@ musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
 	pm_runtime_use_autosuspend(musb->controller);
 	pm_runtime_set_autosuspend_delay(musb->controller, 500);
 	pm_runtime_enable(musb->controller);
-	pm_runtime_get_sync(musb->controller);
+	status = pm_runtime_resume_and_get(musb->controller);
+	if (status < 0) {
+		pm_runtime_dont_use_autosuspend(musb->controller);
+		pm_runtime_disable(musb->controller);
+		goto fail2;
+	}
 
 	status = usb_phy_init(musb->xceiv);
 	if (status < 0)
@@ -2501,6 +2570,12 @@ musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
 			: MUSB_CONTROLLER_HDRC, musb);
 	if (status < 0)
 		goto fail3;
+
+	if (IS_ENABLED(CONFIG_USB_MUSB_MT6761) && musb->f21_fifo) {
+		status = mt6761_queues_attach(musb);
+		if (status < 0)
+			goto fail3;
+	}
 
 	timer_setup(&musb->otg_timer, musb_otg_timer_func, 0);
 
@@ -2552,6 +2627,11 @@ musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
 			goto fail3;
 		}
 		status = musb_platform_set_mode(musb, MUSB_OTG);
+		if (status < 0) {
+			musb_gadget_cleanup(musb);
+			musb_host_cleanup(musb);
+			goto fail3;
+		}
 		break;
 	default:
 		dev_err(dev, "unsupported port mode %d\n", musb->port_mode);
@@ -2564,12 +2644,24 @@ musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
 	musb_init_debugfs(musb);
 
 	musb->is_initialized = 1;
+	if (IS_ENABLED(CONFIG_USB_MUSB_MT6761) && musb->f21_fifo) {
+		status = mt6761_controller_publish(plat->board_data, musb);
+		if (status) {
+			musb->is_initialized = 0;
+			musb_exit_debugfs(musb);
+			musb_gadget_cleanup(musb);
+			musb_host_cleanup(musb);
+			goto fail3;
+		}
+	}
 	pm_runtime_mark_last_busy(musb->controller);
 	pm_runtime_put_autosuspend(musb->controller);
 
 	return 0;
 
 fail3:
+	if (musb->nIrq >= 0 && musb->f21_fifo)
+		timer_shutdown_sync(&musb->otg_timer);
 	cancel_delayed_work_sync(&musb->irq_work);
 	cancel_delayed_work_sync(&musb->finish_resume_work);
 	cancel_delayed_work_sync(&musb->deassert_reset_work);
@@ -2602,23 +2694,34 @@ fail0:
 
 /*-------------------------------------------------------------------------*/
 
-/* all implementations (PCI bridge to FPGA, VLYNQ, etc) should just
- * bridge to a platform device; this driver then suffices.
+/* The F21 uses a single fixed OF device for clocks, DMA, IRQ and the
+ * role switch. Other glue drivers retain their platform-data path.
  */
 static int musb_probe(struct platform_device *pdev)
 {
-	struct device	*dev = &pdev->dev;
-	int		irq = platform_get_irq_byname(pdev, "mc");
-	void __iomem	*base;
+	struct device *dev = &pdev->dev;
+	struct musb_hdrc_platform_data f21, *plat = dev_get_platdata(dev);
+	struct resource *res;
+	void __iomem *base;
+	int ret, irq;
 
+	irq = platform_get_irq_byname(pdev, "mc");
 	if (irq < 0)
 		return irq;
-
-	base = devm_platform_ioremap_resource(pdev, 0);
+	base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(base))
 		return PTR_ERR(base);
 
-	return musb_init_controller(dev, irq, base);
+	if (IS_ENABLED(CONFIG_USB_MUSB_MT6761) &&
+	    of_device_is_compatible(dev->of_node, "mediatek,mt6761-musb")) {
+		if (resource_size(res) != SZ_64K || plat)
+			return -EINVAL;
+		ret = mt6761_platform_prepare(dev, &f21);
+		if (ret)
+			return dev_err_probe(dev, ret, "MT6761 USB resources unavailable\n");
+		plat = &f21;
+	}
+	return musb_init_controller(dev, irq, base, plat);
 }
 
 static void musb_remove(struct platform_device *pdev)
@@ -2626,6 +2729,13 @@ static void musb_remove(struct platform_device *pdev)
 	struct device	*dev = &pdev->dev;
 	struct musb	*musb = dev_to_musb(dev);
 	unsigned long	flags;
+
+	if (IS_ENABLED(CONFIG_USB_MUSB_MT6761) && musb->f21_fifo) {
+		/* The static F21 device has no userspace unbind attributes. */
+		if (WARN_ON(mt6761_controller_close(musb->f21_owner, musb)))
+			return;
+		timer_shutdown_sync(&musb->otg_timer);
+	}
 
 	/* this gets called on rmmod.
 	 *  - Host mode: host may still be active
@@ -2710,6 +2820,11 @@ static void musb_save_context(struct musb *musb)
 		musb->context.index_regs[i].rxinterval =
 			musb_readb(epio, MUSB_RXINTERVAL);
 
+		if (musb->f21_fifo) {
+			mt6761_target_context(musb_base, i, musb->context.index_regs[i].f21_target,
+					       false);
+			continue;
+		}
 		musb->context.index_regs[i].txfunaddr =
 			musb_read_txfunaddr(musb, i);
 		musb->context.index_regs[i].txhubaddr =
@@ -2785,6 +2900,11 @@ static void musb_restore_context(struct musb *musb)
 		musb_writeb(epio, MUSB_RXINTERVAL,
 
 				musb->context.index_regs[i].rxinterval);
+		if (musb->f21_fifo) {
+			mt6761_target_context(musb_base, i, musb->context.index_regs[i].f21_target,
+					       true);
+			continue;
+		}
 		musb_write_txfunaddr(musb, i,
 				musb->context.index_regs[i].txfunaddr);
 		musb_write_txhubaddr(musb, i,
@@ -2897,8 +3017,14 @@ static int musb_runtime_suspend(struct device *dev)
 {
 	struct musb	*musb = dev_to_musb(dev);
 
-	musb_save_context(musb);
+	if (musb->f21_owner && (musb->f21_irq_live || musb->f21_irq_busy ||
+				musb->f21_pm_held || musb->f21_quiescing))
+		return -EBUSY;
+	if (musb->is_initialized)
+		musb_save_context(musb);
 	musb->is_runtime_suspended = 1;
+	if (IS_ENABLED(CONFIG_USB_MUSB_MT6761) && musb->f21_owner)
+		mt6761_register_clocks_off(musb->f21_owner);
 
 	return 0;
 }
@@ -2918,6 +3044,11 @@ static int musb_runtime_resume(struct device *dev)
 	 * Also context restore without save does not make
 	 * any sense
 	 */
+	if (IS_ENABLED(CONFIG_USB_MUSB_MT6761) && musb->f21_owner) {
+		error = mt6761_register_clocks_on(musb->f21_owner);
+		if (error)
+			return error;
+	}
 	if (!musb->is_initialized)
 		return 0;
 
@@ -2946,9 +3077,25 @@ static const struct dev_pm_ops musb_dev_pm_ops = {
 #define	MUSB_DEV_PM_OPS	NULL
 #endif
 
+#if IS_ENABLED(CONFIG_USB_MUSB_MT6761)
+static const struct of_device_id mt6761_musb_match[] = {
+	{ .compatible = "mediatek,mt6761-musb" },
+	{}
+};
+#endif
+
 static struct platform_driver musb_driver = {
 	.driver = {
+#if IS_ENABLED(CONFIG_USB_MUSB_MT6761)
+		/* Built-in, fixed on-chip controller. The MUSB I/O callbacks
+		 * are global so this build must own exactly one instance.
+		 */
+		.name		= "mt6761-musb",
+		.of_match_table = mt6761_musb_match,
+		.suppress_bind_attrs = true,
+#else
 		.name		= musb_driver_name,
+#endif
 		.bus		= &platform_bus_type,
 		.pm		= MUSB_DEV_PM_OPS,
 		.dev_groups	= musb_groups,

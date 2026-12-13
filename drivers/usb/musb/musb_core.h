@@ -25,6 +25,10 @@
 #include <linux/workqueue.h>
 
 struct musb;
+struct mt6761_qmu;
+struct mt6761_session;
+struct mt6761_controller;
+struct mt6761_fifo;
 struct musb_hw_ep;
 struct musb_ep;
 struct musb_qh;
@@ -143,6 +147,7 @@ struct musb_io;
  */
 struct musb_platform_ops {
 
+#define MUSB_MT6761		BIT(10)
 #define MUSB_G_NO_SKB_RESERVE	BIT(9)
 #define MUSB_DA8XX		BIT(8)
 #define MUSB_PRESERVE_SESSION	BIT(7)
@@ -249,6 +254,7 @@ static inline struct musb_request *next_out_request(struct musb_hw_ep *hw_ep)
 }
 
 struct musb_csr_regs {
+	u16 f21_target[4];
 	/* FIFO registers */
 	u16 txmaxp, txcsr, rxmaxp, rxcsr;
 	u16 rxfifoadd, txfifoadd;
@@ -319,6 +325,25 @@ struct musb {
 	struct notifier_block	nb;
 
 	struct dma_controller	*dma_controller;
+
+	/* MT6761 QMU. NULL leaves the generic MUSB data path in use.
+	 * Gadget lifecycle and queue admission are protected by lock.
+	 */
+	struct mt6761_controller *f21_owner;
+	struct mt6761_session	*f21_session;
+	struct mt6761_qmu	*f21_qmu;
+	struct list_head f21_host_done;
+	bool f21_host_completing;
+	struct mt6761_fifo	*f21_fifo;
+	unsigned long		f21_qmu_gadget_events;
+	bool			f21_qmu_gadget_blocked;
+	bool			f21_quiescing;
+	bool			f21_reset_pending;
+	bool			f21_needs_reinit;
+	bool			f21_pm_held;
+	bool			f21_irq_live;
+	bool			f21_irq_busy;
+
 
 	struct device		*controller;
 	void __iomem		*ctrl_base;

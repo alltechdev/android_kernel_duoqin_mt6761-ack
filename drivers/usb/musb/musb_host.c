@@ -19,8 +19,15 @@
 #include <linux/dma-mapping.h>
 
 #include "musb_core.h"
+#include "mt6761-io.h"
+#include "mt6761-host-route.h"
+#include "mt6761-host-plan.h"
+#include "mt6761-fifo.h"
+#include "mt6761-host-iso.h"
 #include "musb_host.h"
 #include "musb_trace.h"
+#include "mt6761-hsdma.h"
+#include "mt6761-session.h"
 
 /* MUSB HOST status 22-mar-2006
  *
@@ -187,6 +194,9 @@ static struct musb_qh *musb_ep_get_qh(struct musb_hw_ep *ep, int is_in)
 	return is_in ? ep->in_qh : ep->out_qh;
 }
 
+static void mt6761_iso_start(struct musb *musb, struct musb_qh *qh,
+			    struct mt6761_iso_transfer *transfer);
+
 /*
  * Start the URB at the front of an endpoint's queue
  * end must be claimed from the caller.
@@ -203,6 +213,12 @@ musb_start_urb(struct musb *musb, int is_in, struct musb_qh *qh)
 	u32			offset = 0;
 	struct musb_hw_ep	*hw_ep = qh->hw_ep;
 	int			epnum = hw_ep->epnum;
+
+	if (qh->f21_qmu) {
+		musb_ep_set_qh(hw_ep, is_in, qh);
+		mt6761_iso_start(musb, qh, urb->hcpriv);
+		return;
+	}
 
 	/* initialize software qh state */
 	qh->offset = 0;
@@ -280,12 +296,18 @@ __releases(musb->lock)
 __acquires(musb->lock)
 {
 	trace_musb_urb_gb(musb, urb);
+	if (musb->f21_fifo && usb_pipeisoc(urb->pipe)) {
+		kfree(urb->hcpriv);
+		urb->hcpriv = NULL;
+	}
 
 	usb_hcd_unlink_urb_from_ep(musb->hcd, urb);
 	spin_unlock(&musb->lock);
 	usb_hcd_giveback_urb(musb->hcd, urb, status);
 	spin_lock(&musb->lock);
 }
+
+#include "mt6761-host-queue.h"
 
 /*
  * Advance this hardware endpoint's queue, completing the specified URB and
@@ -300,6 +322,7 @@ static void musb_advance_schedule(struct musb *musb, struct urb *urb,
 	struct musb_qh		*qh = musb_ep_get_qh(hw_ep, is_in);
 	struct musb_hw_ep	*ep = qh->hw_ep;
 	int			ready = qh->is_ready;
+	unsigned int depth;
 	int			status;
 	u16			toggle;
 
@@ -319,14 +342,18 @@ static void musb_advance_schedule(struct musb *musb, struct urb *urb,
 	}
 
 	qh->is_ready = 0;
+	depth = ++qh->f21_giveback_depth;
 	musb_giveback(musb, urb, status);
-	qh->is_ready = ready;
 
 	/*
 	 * musb->lock had been unlocked in musb_giveback, so qh may
 	 * be freed, need to get it again
 	 */
 	qh = musb_ep_get_qh(hw_ep, is_in);
+	if (!qh || qh->f21_giveback_depth != depth)
+		return; /* Callback removed/replaced the old queue head. */
+	qh->f21_giveback_depth--;
+	qh->is_ready = ready;
 
 	/* reclaim resources (and bandwidth) ASAP; deschedule it, and
 	 * invalidate qh as soon as list_empty(&hep->urb_list)
@@ -348,6 +375,12 @@ static void musb_advance_schedule(struct musb *musb, struct urb *urb,
 				ep->tx_channel = NULL;
 			}
 		}
+
+		/* Every F21 non-control queue owns one directional FIFO.
+		 * Return it only after the last URB and DMA channel leave.
+		 */
+		if (IS_ENABLED(CONFIG_USB_MUSB_MT6761) && musb->f21_fifo && ep->epnum)
+			mt6761_fifo_host_disable(musb, ep->epnum, !is_in);
 
 		/* Clobber old pointers to this qh */
 		musb_ep_set_qh(ep, is_in, NULL);
@@ -550,7 +583,9 @@ musb_rx_reinit(struct musb *musb, struct musb_qh *qh, u8 epnum)
 	musb_h_flush_rxfifo(ep, MUSB_RXCSR_CLRDATATOG);
 
 	/* target addr and (for multipoint) hub addr/port */
-	if (musb->is_multipoint) {
+	if (musb->f21_fifo) {
+		mt6761_target(musb, epnum, false, qh);
+	} else if (musb->is_multipoint) {
 		musb_write_rxfunaddr(musb, epnum, qh->addr_reg);
 		musb_write_rxhubaddr(musb, epnum, qh->h_addr_reg);
 		musb_write_rxhubport(musb, epnum, qh->h_port_reg);
@@ -570,7 +605,7 @@ musb_rx_reinit(struct musb *musb, struct musb_qh *qh, u8 epnum)
 	ep->rx_reinit = 0;
 }
 
-static void musb_tx_dma_set_mode_mentor(struct musb_hw_ep *hw_ep, 
+static void musb_tx_dma_set_mode_mentor(struct musb_hw_ep *hw_ep,
 					struct musb_qh *qh,
 					u32 *length, u8 *mode)
 {
@@ -769,7 +804,9 @@ static void musb_ep_program(struct musb *musb, u8 epnum,
 		}
 
 		/* target addr and (for multipoint) hub addr/port */
-		if (musb->is_multipoint) {
+		if (musb->f21_fifo) {
+			mt6761_target(musb, epnum, true, qh);
+		} else if (musb->is_multipoint) {
 			musb_write_txfunaddr(musb, epnum, qh->addr_reg);
 			musb_write_txhubaddr(musb, epnum, qh->h_addr_reg);
 			musb_write_txhubport(musb, epnum, qh->h_port_reg);
@@ -1207,6 +1244,9 @@ void musb_host_tx(struct musb *musb, u8 epnum)
 	void __iomem		*mbase = musb->mregs;
 	struct dma_channel	*dma;
 	bool			transfer_pending = false;
+
+	if (qh && qh->f21_qmu)
+		return;
 
 	musb_ep_select(mbase, epnum);
 	tx_csr = musb_readw(epio, MUSB_TXCSR);
@@ -1742,6 +1782,9 @@ void musb_host_rx(struct musb *musb, u8 epnum)
 	struct dma_channel	*dma;
 	unsigned int sg_flags = SG_MITER_ATOMIC | SG_MITER_TO_SG;
 
+	if (qh && qh->f21_qmu)
+		return;
+
 	musb_ep_select(mbase, epnum);
 
 	urb = next_urb(qh);
@@ -2004,10 +2047,25 @@ static int musb_schedule(
 	u8			txtype;
 	struct urb		*urb = next_urb(qh);
 
+	/* Allocation may have slept after linking the URB. */
+	if (musb->f21_fifo && (!musb->f21_irq_live || !is_host_active(musb) ||
+			       !musb->is_active))
+		return -ESHUTDOWN;
+
 	/* use fixed hardware for control and bulk */
 	if (qh->type == USB_ENDPOINT_XFER_CONTROL) {
 		head = &musb->control;
 		hw_ep = musb->control_ep;
+		goto success;
+	}
+
+	if (IS_ENABLED(CONFIG_USB_MUSB_MT6761) && musb->f21_fifo) {
+		epnum = mt6761_host_reserve(musb, qh, !!is_in);
+		if (epnum < 0)
+			return epnum;
+		hw_ep = &musb->endpoints[epnum];
+		idle = 1;
+		qh->mux = 0;
 		goto success;
 	}
 
@@ -2104,64 +2162,23 @@ success:
 		qh->mux = 1;
 	}
 	qh->hw_ep = hw_ep;
+	qh->f21_qmu = musb->f21_fifo && musb->f21_qmu &&
+		qh->type == USB_ENDPOINT_XFER_ISOC &&
+		hw_ep->epnum <= MT6761_ISO_LAST_EP;
 	qh->hep->hcpriv = qh;
 	if (idle)
 		musb_start_urb(musb, is_in, qh);
 	return 0;
 }
 
-static int musb_urb_enqueue(
-	struct usb_hcd			*hcd,
-	struct urb			*urb,
-	gfp_t				mem_flags)
+static int musb_init_qh(struct musb *musb, struct urb *urb, struct musb_qh *qh)
 {
-	unsigned long			flags;
-	struct musb			*musb = hcd_to_musb(hcd);
-	struct usb_host_endpoint	*hep = urb->ep;
-	struct musb_qh			*qh;
-	struct usb_endpoint_descriptor	*epd = &hep->desc;
-	int				ret;
-	unsigned			type_reg;
-	unsigned			interval;
-
-	/* host role must be active */
-	if (!is_host_active(musb) || !musb->is_active)
-		return -ENODEV;
-
-	trace_musb_urb_enq(musb, urb);
-
-	spin_lock_irqsave(&musb->lock, flags);
-	ret = usb_hcd_link_urb_to_ep(hcd, urb);
-	qh = ret ? NULL : hep->hcpriv;
-	if (qh)
-		urb->hcpriv = qh;
-	spin_unlock_irqrestore(&musb->lock, flags);
-
-	/* DMA mapping was already done, if needed, and this urb is on
-	 * hep->urb_list now ... so we're done, unless hep wasn't yet
-	 * scheduled onto a live qh.
-	 *
-	 * REVISIT best to keep hep->hcpriv valid until the endpoint gets
-	 * disabled, testing for empty qh->ring and avoiding qh setup costs
-	 * except for the first urb queued after a config change.
-	 */
-	if (qh || ret)
-		return ret;
-
-	/* Allocate and initialize qh, minimizing the work done each time
-	 * hw_ep gets reprogrammed, or with irqs blocked.  Then schedule it.
-	 *
-	 * REVISIT consider a dedicated qh kmem_cache, so it's harder
-	 * for bugs in other kernel code to break this driver...
-	 */
-	qh = kzalloc(sizeof *qh, mem_flags);
-	if (!qh) {
-		spin_lock_irqsave(&musb->lock, flags);
-		usb_hcd_unlink_urb_from_ep(hcd, urb);
-		spin_unlock_irqrestore(&musb->lock, flags);
-		return -ENOMEM;
-	}
-
+ struct usb_hcd *hcd = musb->hcd;
+ struct usb_host_endpoint *hep = urb->ep;
+ struct usb_endpoint_descriptor *epd = &hep->desc;
+ unsigned int type_reg, interval;
+ int ret;
+ INIT_LIST_HEAD(&qh->f21_owners);
 	qh->hep = hep;
 	qh->dev = urb->dev;
 	INIT_LIST_HEAD(&qh->ring);
@@ -2187,7 +2204,7 @@ static int musb_urb_enqueue(
 				musb_ep_xfertype_string(qh->type),
 				qh->hb_mult, qh->maxpacket & 0x7ff);
 			ret = -EMSGSIZE;
-			goto done;
+			return ret;
 		}
 		qh->maxpacket &= 0x7ff;
 	}
@@ -2224,8 +2241,25 @@ static int musb_urb_enqueue(
 		}
 		fallthrough;
 	case USB_ENDPOINT_XFER_ISOC:
-		/* ISO always uses logarithmic encoding */
-		interval = min_t(u8, epd->bInterval, 16);
+		/* usbcore supplies a normalized linear period, not the endpoint
+		 * descriptor's logarithmic byte. Preserve that actual period. */
+		if (musb->f21_fifo && qh->type == USB_ENDPOINT_XFER_ISOC) {
+			unsigned int period = urb->interval;
+			unsigned int maximum = urb->dev->speed == USB_SPEED_HIGH ? 8192 : 1024;
+
+			if (!period || (period & (period - 1)) || period > maximum ||
+			    (urb->dev->speed != USB_SPEED_HIGH &&
+			     urb->dev->speed != USB_SPEED_FULL))
+				return -EINVAL;
+			qh->f21_iso_interval = period;
+			interval = 1;
+			while (period > 1) {
+				interval++;
+				period >>= 1;
+			}
+		} else {
+			interval = min_t(u8, epd->bInterval, 16);
+		}
 		break;
 	default:
 		/* REVISIT we actually want to use NAK limits, hinting to the
@@ -2264,6 +2298,71 @@ static int musb_urb_enqueue(
 			}
 		}
 	}
+
+	return 0;
+}
+
+static int musb_urb_enqueue(
+	struct usb_hcd			*hcd,
+	struct urb			*urb,
+	gfp_t				mem_flags)
+{
+	unsigned long			flags;
+	struct musb			*musb = hcd_to_musb(hcd);
+	struct usb_host_endpoint	*hep = urb->ep;
+	struct musb_qh			*qh;
+	struct usb_endpoint_descriptor	*epd = &hep->desc;
+	int				ret;
+
+	if (musb->f21_fifo)
+		return mt6761_host_enqueue(musb, urb, mem_flags);
+
+	/* host role must be active */
+	if (!is_host_active(musb) || !musb->is_active)
+		return -ENODEV;
+
+	trace_musb_urb_enq(musb, urb);
+
+	spin_lock_irqsave(&musb->lock, flags);
+	if (musb->f21_fifo && (!musb->f21_irq_live || !is_host_active(musb) ||
+			       !musb->is_active)) {
+		spin_unlock_irqrestore(&musb->lock, flags);
+		return -ESHUTDOWN;
+	}
+	ret = usb_hcd_link_urb_to_ep(hcd, urb);
+	qh = ret ? NULL : hep->hcpriv;
+	if (qh)
+		urb->hcpriv = qh;
+	spin_unlock_irqrestore(&musb->lock, flags);
+
+	/* DMA mapping was already done, if needed, and this urb is on
+	 * hep->urb_list now ... so we're done, unless hep wasn't yet
+	 * scheduled onto a live qh.
+	 *
+	 * REVISIT best to keep hep->hcpriv valid until the endpoint gets
+	 * disabled, testing for empty qh->ring and avoiding qh setup costs
+	 * except for the first urb queued after a config change.
+	 */
+	if (qh || ret)
+		return ret;
+
+	/* Allocate and initialize qh, minimizing the work done each time
+	 * hw_ep gets reprogrammed, or with irqs blocked.  Then schedule it.
+	 *
+	 * REVISIT consider a dedicated qh kmem_cache, so it's harder
+	 * for bugs in other kernel code to break this driver...
+	 */
+	qh = kzalloc(sizeof *qh, mem_flags);
+	if (!qh) {
+		spin_lock_irqsave(&musb->lock, flags);
+		usb_hcd_unlink_urb_from_ep(hcd, urb);
+		spin_unlock_irqrestore(&musb->lock, flags);
+		return -ENOMEM;
+	}
+
+	ret = musb_init_qh(musb, urb, qh);
+	if (ret)
+		goto done;
 
 	/* invariant: hep->hcpriv is null OR the qh that's already scheduled.
 	 * until we get real dma queues (with an entry for each urb/buffer),
@@ -2317,6 +2416,9 @@ static int musb_cleanup_urb(struct urb *urb, struct musb_qh *qh)
 	u16			csr;
 	struct dma_channel	*dma = NULL;
 
+	if (qh->f21_qmu)
+		return mt6761_host_cancel(musb, urb, urb->unlinked ?: urb->status);
+
 	musb_ep_select(regs, hw_end);
 
 	if (is_dma_capable()) {
@@ -2326,7 +2428,14 @@ static int musb_cleanup_urb(struct urb *urb, struct musb_qh *qh)
 			musb_dbg(musb, "abort %cX%d DMA for urb %p --> %d",
 				is_in ? 'R' : 'T', ep->epnum,
 				urb, status);
+			if (status && musb->f21_fifo) {
+				qh->f21_disabling = true;
+				mt6761_session_dma_fault(musb, ep->epnum, is_in, status);
+				return status;
+			}
 			urb->actual_length += dma->actual_len;
+			if (musb->f21_fifo)
+				dma->actual_len = 0;
 		}
 	}
 
@@ -2360,6 +2469,15 @@ static int musb_cleanup_urb(struct urb *urb, struct musb_qh *qh)
 	return status;
 }
 
+#if IS_ENABLED(CONFIG_USB_MUSB_MT6761)
+#include "mt6761-host-error.h"
+
+struct dma_controller *mt6761_host_dma_init(struct musb *m, void __iomem *base)
+{
+	return mt6761_hsdma_create(m, base, mt6761_host_dma_error);
+}
+#endif
+
 static int musb_urb_dequeue(struct usb_hcd *hcd, struct urb *urb, int status)
 {
 	struct musb		*musb = hcd_to_musb(hcd);
@@ -2375,7 +2493,11 @@ static int musb_urb_dequeue(struct usb_hcd *hcd, struct urb *urb, int status)
 	if (ret)
 		goto done;
 
-	qh = urb->hcpriv;
+	qh = musb->f21_fifo ? urb->ep->hcpriv : urb->hcpriv;
+	if (qh && qh->f21_qmu) {
+		ret = mt6761_host_cancel(musb, urb, status);
+		goto done;
+	}
 	if (!qh)
 		goto done;
 
@@ -2391,13 +2513,19 @@ static int musb_urb_dequeue(struct usb_hcd *hcd, struct urb *urb, int status)
 	 *
 	 * NOTE: qh is invalid unless !list_empty(&hep->urb_list)
 	 */
-	if (!qh->is_ready
+	if ((!qh->is_ready && !qh->f21_disabling)
 			|| urb->urb_list.prev != &qh->hep->urb_list
 			|| musb_ep_get_qh(qh->hw_ep, is_in) != qh) {
 		int	ready = qh->is_ready;
+		struct usb_host_endpoint *hep = qh->hep;
+		unsigned int depth = ++qh->f21_giveback_depth;
 
 		qh->is_ready = 0;
 		musb_giveback(musb, urb, 0);
+		qh = hep->hcpriv;
+		if (!qh || qh->f21_giveback_depth != depth)
+			goto done;
+		qh->f21_giveback_depth--;
 		qh->is_ready = ready;
 
 		/* If nothing else (usually musb_giveback) is using it
@@ -2432,24 +2560,40 @@ musb_h_disable(struct usb_hcd *hcd, struct usb_host_endpoint *hep)
 	if (qh == NULL)
 		goto exit;
 
+	if (musb->f21_fifo)
+		qh->f21_disabling = true;
+	if (qh->f21_qmu) {
+		qh->is_ready = 0;
+		mt6761_host_pending_done(qh, -ESHUTDOWN);
+		mt6761_qmu_disable(musb->f21_qmu, qh->hw_ep->epnum, !!is_in, -ESHUTDOWN);
+		musb_h_qmu_flush(musb);
+		goto exit;
+	}
+
 	/* NOTE: qh is invalid unless !list_empty(&hep->urb_list) */
 
 	/* Kick the first URB off the hardware, if needed */
 	qh->is_ready = 0;
 	if (musb_ep_get_qh(qh->hw_ep, is_in) == qh) {
 		urb = next_urb(qh);
+		if (!urb)
+			goto exit; /* Outer giveback still owns the empty qh. */
 
 		/* make software (then hardware) stop ASAP */
 		if (!urb->unlinked)
 			urb->status = -ESHUTDOWN;
 
 		/* cleanup */
-		musb_cleanup_urb(urb, qh);
+		if (musb_cleanup_urb(urb, qh))
+			goto exit; /* Failed abort retains every live owner. */
 
 		/* Then nuke all the others ... and advance the
 		 * queue on hw_ep (e.g. bulk ring) when we're done.
 		 */
 		while (!list_empty(&hep->urb_list)) {
+			qh = hep->hcpriv;
+			if (!qh)
+				break;
 			urb = next_urb(qh);
 			urb->status = -ESHUTDOWN;
 			musb_advance_schedule(musb, urb, qh->hw_ep, is_in);
@@ -2491,7 +2635,9 @@ static int musb_h_start(struct usb_hcd *hcd)
 
 static void musb_h_stop(struct usb_hcd *hcd)
 {
-	musb_stop(hcd_to_musb(hcd));
+	/* The F21 session already stopped the hardware before HCD removal. */
+	if (!hcd_to_musb(hcd)->f21_fifo)
+		musb_stop(hcd_to_musb(hcd));
 	hcd->state = HC_STATE_HALT;
 }
 
@@ -2553,7 +2699,7 @@ struct musb_temp_buffer {
 	u8 data[];
 };
 
-static void musb_free_temp_buffer(struct urb *urb)
+static void musb_free_temp_buffer(struct musb *musb, struct urb *urb)
 {
 	enum dma_data_direction dir;
 	struct musb_temp_buffer *temp;
@@ -2567,7 +2713,10 @@ static void musb_free_temp_buffer(struct urb *urb)
 	temp = container_of(urb->transfer_buffer, struct musb_temp_buffer,
 			    data);
 
-	if (dir == DMA_FROM_DEVICE) {
+	if (IS_ENABLED(CONFIG_USB_MUSB_MT6761) && musb->f21_fifo &&
+	    dir == DMA_FROM_DEVICE && usb_pipeisoc(urb->pipe)) {
+		mt6761_iso_copyback(urb, temp->old_xfer_buffer, temp->data);
+	} else if (dir == DMA_FROM_DEVICE) {
 		if (usb_pipeisoc(urb->pipe))
 			length = urb->transfer_buffer_length;
 		else
@@ -2634,13 +2783,17 @@ static int musb_map_urb_for_dma(struct usb_hcd *hcd, struct urb *urb,
 	if (musb->hwvers < MUSB_HWVERS_1800)
 		return usb_hcd_map_urb_for_dma(hcd, urb, mem_flags);
 
+	/* A caller-provided DMA address still refers to the original buffer. */
+	if (musb->f21_fifo && (urb->transfer_flags & URB_NO_TRANSFER_DMA_MAP))
+		return usb_hcd_map_urb_for_dma(hcd, urb, mem_flags);
+
 	ret = musb_alloc_temp_buffer(urb, mem_flags);
 	if (ret)
 		return ret;
 
 	ret = usb_hcd_map_urb_for_dma(hcd, urb, mem_flags);
 	if (ret)
-		musb_free_temp_buffer(urb);
+		musb_free_temp_buffer(musb, urb);
 
 	return ret;
 }
@@ -2655,7 +2808,7 @@ static void musb_unmap_urb_for_dma(struct usb_hcd *hcd, struct urb *urb)
 	if (musb->hwvers < MUSB_HWVERS_1800)
 		return;
 
-	musb_free_temp_buffer(urb);
+	musb_free_temp_buffer(musb, urb);
 }
 #endif /* !CONFIG_MUSB_PIO_ONLY */
 
@@ -2695,6 +2848,8 @@ int musb_host_alloc(struct musb *musb)
 {
 	struct device	*dev = musb->controller;
 
+	INIT_LIST_HEAD(&musb->f21_host_done);
+
 	/* usbcore sets dev->driver_data to hcd, and sometimes uses that... */
 	musb->hcd = usb_create_hcd(&musb_hc_driver, dev, dev_name(dev));
 	if (!musb->hcd)
@@ -2733,7 +2888,8 @@ int musb_host_setup(struct musb *musb, int power_budget)
 	if (musb->xceiv) {
 		otg_set_host(musb->xceiv->otg, &hcd->self);
 		musb->xceiv->otg->host = &hcd->self;
-	} else {
+	} else if (!musb->f21_fifo) {
+		/* On F21, TCPM selects the PHY after charger arbitration. */
 		phy_set_mode(musb->phy, PHY_MODE_USB_HOST);
 	}
 

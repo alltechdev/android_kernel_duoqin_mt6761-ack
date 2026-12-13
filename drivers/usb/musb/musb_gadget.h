@@ -50,6 +50,8 @@ enum buffer_map_state {
 	MUSB_MAPPED
 };
 
+struct musb_qmu_gadget_request;
+
 struct musb_request {
 	struct usb_request	request;
 	struct list_head	list;
@@ -58,6 +60,7 @@ struct musb_request {
 	u8 tx;			/* endpoint direction */
 	u8 epnum;
 	enum buffer_map_state map_state;
+	struct musb_qmu_gadget_request *f21_qmu;
 };
 
 #define to_musb_request(r)	container_of((r), struct musb_request, request)
@@ -94,6 +97,7 @@ struct musb_ep {
 	u8				busy;
 
 	u8				hb_mult;
+	bool				f21_qmu_disabling;
 };
 
 #define to_musb_ep(ep)	container_of((ep), struct musb_ep, end_point)

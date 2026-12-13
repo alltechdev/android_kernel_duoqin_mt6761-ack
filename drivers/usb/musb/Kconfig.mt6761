@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config USB_MUSB_MT6761
+	bool "MediaTek MT6761 F21 Pro controller"
+	depends on USB_MUSB_HDRC=y && USB_MUSB_DUAL_ROLE
+	depends on ARCH_MEDIATEK && OF && POWER_SUPPLY=y
+	depends on PHY_MTK_MT6761=y
+	select USB_ROLE_SWITCH
+	help
+	  Build the F21 Pro's fixed on-chip controller, native QMU and HSDMA
+	  engines and Type-C role ownership into the MUSB core. The global
+	  indexed I/O operations require a single controller instance.
+	  The board and its peripheral dependencies require hardware validation.

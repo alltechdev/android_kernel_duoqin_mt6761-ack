@@ -271,7 +271,7 @@ config BACKLIGHT_MAX8925
 
 config BACKLIGHT_MT6370
 	tristate "MediaTek MT6370 Backlight Driver"
-	depends on MFD_MT6370
+	depends on MFD_MT6370 && LEDS_CLASS
 	help
 	  This enables support for Mediatek MT6370 Backlight driver.
 	  It's commonly used to drive the display WLED. There are 4 channels

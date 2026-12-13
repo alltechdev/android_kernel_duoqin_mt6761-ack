@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config TOUCHSCREEN_QIN_F21_GSL3680
+	bool "Qin F21 Pro GSL3680 touchscreen"
+	depends on ARM64 && !CPU_BIG_ENDIAN && ARCH_MEDIATEK
+	depends on I2C=y && INPUT_TOUCHSCREEN && OF && GPIOLIB
+	depends on DRM_PANEL && REGULATOR
+	select FW_LOADER
+	select CRYPTO
+	select CRYPTO_SHA256
+	help
+	  Silead touch controller on the Qin F21 Pro. Requires the matching
+	  board firmware records and configuration available at probe time.
+	  The built-in setting retains the tpd_setting parameter namespace.

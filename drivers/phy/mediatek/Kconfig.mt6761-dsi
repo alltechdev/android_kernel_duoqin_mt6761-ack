@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config PHY_MTK_MT6761_DSI
+	tristate "MediaTek MT6761 MIPI D-PHY"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on OF && COMMON_CLK && HAS_IOMEM
+	select GENERIC_PHY
+	help
+	  MT6761 DSI analog PHY and PLL, including stock spread-spectrum,
+	  full/idle power states and preservation of bootloader calibration.
+	  Target hardware qualification is required before production use.

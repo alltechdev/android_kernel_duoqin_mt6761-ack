@@ -2,6 +2,18 @@
 #
 # Phy drivers for Mediatek devices
 #
+source "drivers/phy/mediatek/Kconfig.mt6761-dsi"
+
+# SPDX-License-Identifier: GPL-2.0-only
+config PHY_MTK_MT6761
+	tristate "MediaTek MT6761 USB2 PHY"
+	depends on OF && NVMEM && COMMON_CLK
+	select GENERIC_PHY
+	help
+	  MT6761 USB2 PHY with BSP power/role sequences and frequency-meter
+	  calibration translated to the generic PHY API. F21 candidate only:
+	  source/API checks do not qualify charger arbitration or hardware.
+
 config PHY_MTK_PCIE
 	tristate "MediaTek PCIe-PHY Driver"
 	depends on ARCH_MEDIATEK || COMPILE_TEST

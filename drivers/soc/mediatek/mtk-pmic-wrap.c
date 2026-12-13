@@ -3,6 +3,7 @@
  * Copyright (c) 2014 MediaTek Inc.
  * Author: Flora Fu, MediaTek
  */
+/* MT6761 register data: Copyright (c) 2019 MediaTek Inc. */
 #include <linux/clk.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -481,6 +482,9 @@ enum pwrap_regs {
 	/* MT8516 only regs */
 	PWRAP_OP_TYPE,
 	PWRAP_MSB_FIRST,
+	PWRAP_EINT_STA,
+	PWRAP_EINT_CLR,
+	PWRAP_INT1_FLG_RAW,
 };
 
 static const int mt2701_regs[] = {
@@ -567,6 +571,52 @@ static const int mt2701_regs[] = {
 	[PWRAP_ADC_RDY_ADDR] =		0x14c,
 	[PWRAP_ADC_RDATA_ADDR1] =	0x150,
 	[PWRAP_ADC_RDATA_ADDR2] =	0x154,
+};
+
+/* MT6761 offsets verified against stock table and both bootloaders. */
+static const int mt6761_regs[] = {
+	[PWRAP_MUX_SEL] = 0x0,
+	[PWRAP_WRAP_EN] = 0x4,
+	[PWRAP_DIO_EN] = 0x8,
+	[PWRAP_RDDMY] = 0x20,
+	[PWRAP_CSHEXT_WRITE] = 0x24,
+	[PWRAP_CSHEXT_READ] = 0x28,
+	[PWRAP_CSLEXT_WRITE] = 0x2c,
+	[PWRAP_CSLEXT_READ] = 0x30,
+	[PWRAP_EXT_CK_WRITE] = 0x34,
+	[PWRAP_STAUPD_CTRL] = 0x3c,
+	[PWRAP_STAUPD_GRPEN] = 0x40,
+	[PWRAP_EINT_STA0_ADR] = 0x44,
+	[PWRAP_EINT_STA1_ADR] = 0x48,
+	[PWRAP_EINT_STA] = 0x4c,
+	[PWRAP_EINT_CLR] = 0x50,
+	[PWRAP_HIPRIO_ARB_EN] = 0x6c,
+	[PWRAP_MAN_EN] = 0x7c,
+	[PWRAP_MAN_CMD] = 0x80,
+	[PWRAP_WACS0_EN] = 0x8c,
+	[PWRAP_WACS2_EN] = 0x9c,
+	[PWRAP_INIT_DONE2] = 0xa0,
+	[PWRAP_INT_EN] = 0xb4,
+	[PWRAP_INT_FLG_RAW] = 0xb8,
+	[PWRAP_INT_FLG] = 0xbc,
+	[PWRAP_INT_CLR] = 0xc0,
+	[PWRAP_INT1_EN] = 0xc4,
+	[PWRAP_INT1_FLG_RAW] = 0xc8,
+	[PWRAP_INT1_FLG] = 0xcc,
+	[PWRAP_INT1_CLR] = 0xd0,
+	[PWRAP_TIMER_EN] = 0xe8,
+	[PWRAP_WDT_UNIT] = 0xf0,
+	[PWRAP_WDT_SRC_EN] = 0xf4,
+	[PWRAP_CIPHER_EN] = 0x1cc,
+	[PWRAP_WACS2_CMD] = 0xc20,
+	[PWRAP_WACS2_RDATA] = 0xc24,
+	[PWRAP_WACS2_VLDCLR] = 0xc28,
+	[PWRAP_INIT_DONE0] = 0x90,
+	[PWRAP_WACS_P2P_EN] = 0xa4,
+	[PWRAP_INIT_DONE_P2P] = 0xa8,
+	[PWRAP_WACS_MD32_EN] = 0xac,
+	[PWRAP_INIT_DONE_MD32] = 0xb0,
+	[PWRAP_STAUPD_PRD] = 0x3c,
 };
 
 static const int mt6765_regs[] = {
@@ -1313,6 +1363,7 @@ enum pmic_type {
 };
 
 enum pwrap_type {
+	PWRAP_MT6761,
 	PWRAP_MT2701,
 	PWRAP_MT6765,
 	PWRAP_MT6779,
@@ -1730,6 +1781,35 @@ static void pwrap_init_chip_select_ext(struct pmic_wrapper *wrp, u8 hext_write,
 	pwrap_writel(wrp, lext_end, PWRAP_CSLEXT_END);
 }
 
+/* Firmware retains the calibrated SI strobe; this type declares no Linux HW reset control. */
+static int pwrap_mt6761_init_reg_clock(struct pmic_wrapper *wrp)
+{
+	int ret;
+
+	pwrap_writel(wrp, 1, PWRAP_EXT_CK_WRITE);
+	pwrap_writel(wrp, 8, PWRAP_RDDMY);
+	ret = pwrap_write(wrp, wrp->slave->dew_regs[PWRAP_DEW_RDDMY_NO], 8);
+	if (ret)
+		return ret;
+	/* Both preloader initial setup and LK reset use these exact values. */
+	pwrap_writel(wrp, 0, PWRAP_CSHEXT_WRITE);
+	pwrap_writel(wrp, 0, PWRAP_CSHEXT_READ);
+	pwrap_writel(wrp, 0, PWRAP_CSLEXT_WRITE);
+	pwrap_writel(wrp, 0x200, PWRAP_CSLEXT_READ);
+	return 0;
+}
+
+static int pwrap_mt6761_init_soc_specific(struct pmic_wrapper *wrp)
+{
+	/* MT6761 firmware enables WACS0, WACS2, P2P and MD32, not WACS1. */
+	pwrap_writel(wrp, 0xf5, PWRAP_STAUPD_GRPEN);
+	pwrap_writel(wrp, 1, PWRAP_WACS_P2P_EN);
+	pwrap_writel(wrp, 1, PWRAP_WACS_MD32_EN);
+	pwrap_writel(wrp, 1, PWRAP_INIT_DONE_P2P);
+	pwrap_writel(wrp, 1, PWRAP_INIT_DONE_MD32);
+	return 0;
+}
+
 static int pwrap_common_init_reg_clock(struct pmic_wrapper *wrp)
 {
 	switch (wrp->master->type) {
@@ -1839,6 +1919,7 @@ static int pwrap_init_cipher(struct pmic_wrapper *wrp)
 		pwrap_writel(wrp, 1, PWRAP_CIPHER_START);
 		break;
 	case PWRAP_MT2701:
+	case PWRAP_MT6761:
 	case PWRAP_MT6765:
 	case PWRAP_MT6779:
 	case PWRAP_MT6795:
@@ -2114,7 +2195,8 @@ static int pwrap_init(struct pmic_wrapper *wrp)
 		pwrap_writel(wrp, 0x7, PWRAP_RRARB_EN);
 
 	pwrap_writel(wrp, 0x1, PWRAP_WACS0_EN);
-	pwrap_writel(wrp, 0x1, PWRAP_WACS1_EN);
+	if (wrp->master->type != PWRAP_MT6761)
+		pwrap_writel(wrp, 0x1, PWRAP_WACS1_EN);
 	pwrap_writel(wrp, 0x1, PWRAP_WACS2_EN);
 	pwrap_writel(wrp, 0x5, PWRAP_STAUPD_PRD);
 	pwrap_writel(wrp, 0xff, PWRAP_STAUPD_GRPEN);
@@ -2128,7 +2210,8 @@ static int pwrap_init(struct pmic_wrapper *wrp)
 	/* Setup the init done registers */
 	pwrap_writel(wrp, 1, PWRAP_INIT_DONE2);
 	pwrap_writel(wrp, 1, PWRAP_INIT_DONE0);
-	pwrap_writel(wrp, 1, PWRAP_INIT_DONE1);
+	if (wrp->master->type != PWRAP_MT6761)
+		pwrap_writel(wrp, 1, PWRAP_INIT_DONE1);
 
 	if (HAS_CAP(wrp->master->caps, PWRAP_CAP_BRIDGE)) {
 		writel(1, wrp->bridge_base + PWRAP_MT8135_BRIDGE_INIT_DONE3);
@@ -2275,6 +2358,19 @@ static const struct pmic_wrapper_type pwrap_mt2701 = {
 	.caps = PWRAP_CAP_RESET | PWRAP_CAP_DCM,
 	.init_reg_clock = pwrap_mt2701_init_reg_clock,
 	.init_soc_specific = pwrap_mt2701_init_soc_specific,
+};
+
+static const struct pmic_wrapper_type pwrap_mt6761 = {
+	.regs = mt6761_regs,
+	.type = PWRAP_MT6761,
+	.arb_en_all = 0x3fd35,
+	.int_en_all = 0x7,
+	.int1_en_all = 0x800,
+	.spi_w = PWRAP_MAN_CMD_SPI_WRITE,
+	.wdt_src = PWRAP_WDT_SRC_MASK_ALL,
+	.caps = PWRAP_CAP_INT1_EN,
+	.init_reg_clock = pwrap_mt6761_init_reg_clock,
+	.init_soc_specific = pwrap_mt6761_init_soc_specific,
 };
 
 static const struct pmic_wrapper_type pwrap_mt6765 = {
@@ -2446,6 +2542,7 @@ static const struct pmic_wrapper_type pwrap_mt8186 = {
 
 static const struct of_device_id of_pwrap_match_tbl[] = {
 	{ .compatible = "mediatek,mt2701-pwrap", .data = &pwrap_mt2701 },
+	{ .compatible = "mediatek,mt6761-pwrap", .data = &pwrap_mt6761 },
 	{ .compatible = "mediatek,mt6765-pwrap", .data = &pwrap_mt6765 },
 	{ .compatible = "mediatek,mt6779-pwrap", .data = &pwrap_mt6779 },
 	{ .compatible = "mediatek,mt6795-pwrap", .data = &pwrap_mt6795 },
@@ -2517,6 +2614,13 @@ static int pwrap_probe(struct platform_device *pdev)
 			return ret;
 		}
 	}
+
+	if (wrp->master->type == PWRAP_MT6761 &&
+	    (of_property_match_string(np, "clock-names", "spi") < 0 ||
+	     of_property_match_string(np, "clock-names", "wrap") < 0 ||
+	     of_property_match_string(np, "clock-names", "ulposc") < 0))
+		return dev_err_probe(wrp->dev, -EINVAL,
+				     "MT6761 requires spi, wrap and ulposc clocks\n");
 
 	ret = devm_clk_bulk_get_all_enabled(wrp->dev, &clk);
 	if (ret < 0)

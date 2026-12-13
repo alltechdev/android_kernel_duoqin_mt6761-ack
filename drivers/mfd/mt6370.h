@@ -77,6 +77,15 @@
 #define MT6370_IRQ_VDDA_OVP		94
 #define MT6370_IRQ_VDDA_UV		95
 #define MT6370_IRQ_LDO_OC		103
+#define MT6371_IRQ_ISINK4_SHORT	104
+#define MT6371_IRQ_ISINK3_SHORT	105
+#define MT6371_IRQ_ISINK2_SHORT	106
+#define MT6371_IRQ_ISINK1_SHORT	107
+#define MT6371_IRQ_ISINK4_OPEN	108
+#define MT6371_IRQ_ISINK3_OPEN	109
+#define MT6371_IRQ_ISINK2_OPEN	110
+#define MT6371_IRQ_ISINK1_OPEN	111
+
 #define MT6370_IRQ_BLED_OCP		118
 #define MT6370_IRQ_BLED_OVP		119
 #define MT6370_IRQ_DSV_VNEG_OCP		123
@@ -92,6 +101,15 @@ enum {
 };
 
 struct mt6370_info {
+	struct device *dev;
+	struct regmap *regmap;
+	bool mt6371;
+	struct mutex transaction_lock;
+	struct mutex hidden_lock;
+	unsigned int hidden_users;
+	bool hidden_uncertain;
+	u8 events[16];
+	int event_error;
 	struct i2c_client *i2c[MT6370_MAX_I2C];
 	struct regmap_irq_chip_data *irq_data;
 };

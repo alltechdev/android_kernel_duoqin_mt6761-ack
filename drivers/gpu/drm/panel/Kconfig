@@ -8,6 +8,15 @@ config DRM_PANEL
 menu "Display Panels"
 	depends on DRM && DRM_PANEL
 
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_PANEL_QIN_F21
+	tristate "Qin F21 Pro 480x640 video panel"
+	depends on OF && DRM_MIPI_DSI && RESET_CONTROLLER && REGULATOR
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Enable the two-lane video panel fitted to the Qin F21 Pro with
+	  an MMSYS reset line, dual display bias and external backlight.
+
 config DRM_PANEL_ABT_Y030XX067A
 	tristate "ABT Y030XX067A 320x480 LCD panel"
 	depends on OF && SPI

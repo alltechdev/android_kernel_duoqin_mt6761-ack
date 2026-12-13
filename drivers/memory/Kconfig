@@ -182,6 +182,7 @@ config JZ4780_NEMC
 
 config MTK_SMI
 	tristate "MediaTek SoC Memory Controller driver" if COMPILE_TEST
+	select REGMAP_MMIO
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 	help
 	  This driver is for the Memory Controller module in MediaTek SoCs,

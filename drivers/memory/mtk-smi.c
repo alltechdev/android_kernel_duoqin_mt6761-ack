@@ -11,12 +11,16 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/regmap.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/soc/mediatek/mtk_sip_svc.h>
 #include <soc/mediatek/smi.h>
+#include <soc/mediatek/mt6761-smi.h>
+#include "mt6761-smi-policy.h"
 #include <dt-bindings/memory/mt2701-larb-port.h>
 #include <dt-bindings/memory/mtk-memory-port.h>
 
@@ -123,12 +127,14 @@ static const char * const mtk_smi_common_clks[] = {"apb", "smi", "gals0", "gals1
 struct mtk_smi_common_plat {
 	enum mtk_smi_type	type;
 	bool			has_gals;
+	bool			mt6761;
 	u32			bus_sel; /* Balance some larbs to enter mmu0 or mmu1 */
 
 	const struct mtk_smi_reg_pair	*init;
 };
 
 struct mtk_smi_larb_gen {
+	bool				mt6761;
 	int port_in_larb[MTK_LARB_NR_MAX + 1];
 	int				(*config_port)(struct device *dev);
 	unsigned int			larb_direct_to_common_mask;
@@ -137,6 +143,12 @@ struct mtk_smi_larb_gen {
 };
 
 struct mtk_smi {
+	/* MT6761: private clock votes and policy survive MM-domain context loss. */
+	bool				mt6761;
+	bool				clocks_on;
+	struct mutex			lock;
+	struct regmap			*regmap;
+	struct mt6761_smi_policy	policy;
 	struct device			*dev;
 	unsigned int			clk_num;
 	struct clk_bulk_data		clks[MTK_SMI_CLK_NR_MAX];
@@ -168,9 +180,16 @@ mtk_smi_larb_bind(struct device *dev, struct device *master, void *data)
 
 	for (i = 0; i < MTK_LARB_NR_MAX; i++) {
 		if (dev == larb_mmu[i].dev) {
+			if (larb->smi.mt6761) {
+				if (i != larb->larbid)
+					return -EINVAL;
+				mutex_lock(&larb->smi.lock);
+			}
 			larb->larbid = i;
 			larb->mmu = &larb_mmu[i].mmu;
 			larb->bank = larb_mmu[i].bank;
+			if (larb->smi.mt6761)
+				mutex_unlock(&larb->smi.lock);
 			return 0;
 		}
 	}
@@ -180,7 +199,17 @@ mtk_smi_larb_bind(struct device *dev, struct device *master, void *data)
 static void
 mtk_smi_larb_unbind(struct device *dev, struct device *master, void *data)
 {
-	/* Do nothing as the iommu is always enabled. */
+	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
+
+	if (!larb->smi.mt6761)
+		return;
+	/* The master must quiesce DMA before component teardown. Never turn a
+	 * live virtual port into a physical one merely because software unbinds.
+	 */
+	mutex_lock(&larb->smi.lock);
+	larb->mmu = NULL;
+	larb->bank = NULL;
+	mutex_unlock(&larb->smi.lock);
 }
 
 static const struct component_ops mtk_smi_larb_component_ops = {
@@ -617,6 +646,177 @@ static int mtk_smi_device_link_common(struct device *dev, struct device **com_de
 	return 0;
 }
 
+/* F21's legacy "apb" is pg_dis/pg_cam/pg_vcodec, not an APB gate.
+ * genpd owns that power dependency. Only physical gates are CCF consumers.
+ */
+static const char * const mt6761_smi_common_clks[] = { "gals0", "gals1", "smi" };
+static const char * const mt6761_smi_larb_clks[] = { "smi" };
+static const char * const mt6761_smi_cam_clks[] = { "gals", "smi" };
+
+static const struct regmap_config mt6761_smi_regmap_config = {
+	.reg_bits = 32,
+	.val_bits = 32,
+	.reg_stride = 4,
+	.max_register = 0xffc,
+	.cache_type = REGCACHE_NONE,
+};
+
+static int mt6761_smi_init_state(struct platform_device *pdev, struct mtk_smi *smi,
+			       void __iomem *base, unsigned int id)
+{
+	static const resource_size_t bases[] = {
+		0x14003000, 0x17010000, 0x15001000, 0x14002000,
+	};
+	static const unsigned int domains[] = { 3, 9, 8, 3 };
+	struct device *dev = &pdev->dev;
+	struct of_phandle_args args;
+	struct resource *res;
+	int ret;
+
+	if (id >= ARRAY_SIZE(bases))
+		return -EINVAL;
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!res || res->start != bases[id] || resource_size(res) != 0x1000)
+		return dev_err_probe(dev, -EINVAL, "SMI ID/register range mismatch\n");
+	if (!dev->pm_domain ||
+	    of_count_phandle_with_args(dev->of_node, "power-domains",
+				       "#power-domain-cells") != 1)
+		return dev_err_probe(dev, -EINVAL, "MM/CAM/VCODEC power domain required\n");
+	ret = of_parse_phandle_with_args(dev->of_node, "power-domains",
+					"#power-domain-cells", 0, &args);
+	if (ret)
+		return ret;
+	ret = args.args_count == 1 && args.args[0] == domains[id] ? 0 : -EINVAL;
+	of_node_put(args.np);
+	if (ret)
+		return dev_err_probe(dev, ret, "SMI power domain ID mismatch\n");
+	ret = mt6761_smi_policy_init(&smi->policy, id);
+	if (ret)
+		return ret;
+	smi->regmap = devm_regmap_init_mmio(dev, base, &mt6761_smi_regmap_config);
+	if (IS_ERR(smi->regmap))
+		return PTR_ERR(smi->regmap);
+	mutex_init(&smi->lock);
+	smi->mt6761 = true;
+	return 0;
+}
+
+/* Caller holds smi.lock; the IOMMU master serializes mask/bank changes. */
+static int mt6761_smi_larb_snapshot(struct mtk_smi_larb *larb, u32 *mask,
+				 unsigned char *bank)
+{
+	unsigned int port;
+
+	if (!larb->mmu || !larb->bank)
+		return -ENODEV;
+	*mask = READ_ONCE(*larb->mmu);
+	for (port = 0; port < mt6761_smi_port_count[larb->larbid]; port++)
+		bank[port] = READ_ONCE(larb->bank[port]);
+	return mt6761_smi_validate_mmu(larb->larbid, *mask, bank);
+}
+
+static int mt6761_smi_resume(struct mtk_smi *smi, struct mtk_smi_larb *larb)
+{
+	unsigned char bank[MT6761_SMI_POLICY_PORTS];
+	bool acquired = false;
+	u32 mask = 0;
+	int ret;
+
+	mutex_lock(&smi->lock);
+	if (larb) {
+		ret = mt6761_smi_larb_snapshot(larb, &mask, bank);
+		if (ret)
+			goto out;
+	}
+	if (!smi->clocks_on) {
+		/* A module must not disappear while a busy arbiter retains votes. */
+		if (!try_module_get(THIS_MODULE)) {
+			ret = -ENODEV;
+			goto out;
+		}
+		ret = clk_bulk_prepare_enable(smi->clk_num, smi->clks);
+		if (ret) {
+			module_put(THIS_MODULE);
+			goto out;
+		}
+		smi->clocks_on = true;
+		acquired = true;
+	}
+	ret = mt6761_smi_policy_apply(smi->regmap, &smi->policy);
+	if (!ret && larb)
+		ret = mt6761_smi_command_groups(smi->regmap, larb->larbid);
+	if (!ret && larb)
+		ret = mt6761_smi_config_mmu(smi->regmap, larb->larbid, mask, bank);
+	if (ret && acquired) {
+		clk_bulk_disable_unprepare(smi->clk_num, smi->clks);
+		smi->clocks_on = false;
+		module_put(THIS_MODULE);
+	}
+out:
+	mutex_unlock(&smi->lock);
+	return ret;
+}
+
+static int mt6761_smi_suspend(struct mtk_smi *smi, bool larb)
+{
+	unsigned int busy;
+	int ret = 0;
+
+	mutex_lock(&smi->lock);
+	if (!smi->clocks_on)
+		goto out;
+	if (larb) {
+		/* Stock checks LARB_STAT, not the unrelated newer sleep-control ABI.
+		 * A busy arbiter must retain its clock and genpd reference.
+		 */
+		ret = regmap_read(smi->regmap, 0, &busy);
+		if (ret)
+			goto out;
+		if (busy) {
+			ret = -EBUSY;
+			goto out;
+		}
+	}
+	clk_bulk_disable_unprepare(smi->clk_num, smi->clks);
+	smi->clocks_on = false;
+	module_put(THIS_MODULE);
+out:
+	mutex_unlock(&smi->lock);
+	return ret;
+}
+
+int mt6761_smi_larb_sync(struct device *dev)
+{
+	struct mtk_smi_larb *larb;
+	unsigned char bank[MT6761_SMI_POLICY_PORTS];
+	u32 mask;
+	int ret, put_ret;
+
+	if (!dev || !of_device_is_compatible(dev->of_node, "mediatek,mt6761-smi-larb"))
+		return -ENODEV;
+	larb = dev_get_drvdata(dev);
+	if (!larb || !larb->smi.mt6761)
+		return -EPROBE_DEFER;
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+	mutex_lock(&larb->smi.lock);
+	ret = mt6761_smi_larb_snapshot(larb, &mask, bank);
+	if (!ret)
+		ret = mt6761_smi_config_mmu(larb->smi.regmap, larb->larbid, mask, bank);
+	mutex_unlock(&larb->smi.lock);
+	put_ret = pm_runtime_put_sync_suspend(dev);
+	/* The reference is dropped even if suspension is deferred by another
+	 * user, a concurrent resume, or a busy arbiter. The successful MMU
+	 * update remains valid; these deferrals must not make callers roll it
+	 * back. Other cleanup faults are real errors, unless I/O already failed.
+	 */
+	if (put_ret == -EAGAIN || put_ret == -EBUSY)
+		put_ret = 0;
+	return ret ? ret : put_ret < 0 ? put_ret : 0;
+}
+EXPORT_SYMBOL_GPL(mt6761_smi_larb_sync);
+
 static int mtk_smi_dts_clk_init(struct device *dev, struct mtk_smi *smi,
 				const char * const clks[],
 				unsigned int clk_nr_required,
@@ -624,6 +824,20 @@ static int mtk_smi_dts_clk_init(struct device *dev, struct mtk_smi *smi,
 {
 	int i, ret;
 
+	if (of_device_is_compatible(dev->of_node, "mediatek,mt6761-smi-common") ||
+	    of_device_is_compatible(dev->of_node, "mediatek,mt6761-smi-larb")) {
+		if (of_property_count_strings(dev->of_node, "clock-names") != clk_nr_required ||
+		    of_count_phandle_with_args(dev->of_node, "clocks", "#clock-cells") !=
+		    clk_nr_required)
+			return -EINVAL;
+		for (i = 0; i < clk_nr_required; i++) {
+			const char *name;
+
+			ret = of_property_read_string_index(dev->of_node, "clock-names", i, &name);
+			if (ret || strcmp(name, clks[i]))
+				return -EINVAL;
+		}
+	}
 	for (i = 0; i < clk_nr_required; i++)
 		smi->clks[i].id = clks[i];
 	ret = devm_clk_bulk_get(dev, clk_nr_required, smi->clks);
@@ -653,8 +867,23 @@ static int mtk_smi_larb_probe(struct platform_device *pdev)
 	if (IS_ERR(larb->base))
 		return PTR_ERR(larb->base);
 
-	ret = mtk_smi_dts_clk_init(dev, &larb->smi, mtk_smi_larb_clks,
-				   MTK_SMI_LARB_REQ_CLK_NR, MTK_SMI_LARB_OPT_CLK_NR);
+	if (larb->larb_gen->mt6761) {
+		u32 id;
+
+		ret = of_property_read_u32(dev->of_node, "mediatek,larb-id", &id);
+		if (ret || id >= MT6761_SMI_COMMON_ID)
+			return -EINVAL;
+		larb->larbid = id;
+		ret = mt6761_smi_init_state(pdev, &larb->smi, larb->base, id);
+		if (ret)
+			return ret;
+		ret = mtk_smi_dts_clk_init(dev, &larb->smi,
+			id == 2 ? mt6761_smi_cam_clks : mt6761_smi_larb_clks,
+			id == 2 ? 2 : 1, 0);
+	} else {
+		ret = mtk_smi_dts_clk_init(dev, &larb->smi, mtk_smi_larb_clks,
+				MTK_SMI_LARB_REQ_CLK_NR, MTK_SMI_LARB_OPT_CLK_NR);
+	}
 	if (ret)
 		return ret;
 
@@ -664,6 +893,13 @@ static int mtk_smi_larb_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return ret;
 
+	if (larb->smi.mt6761 &&
+	    !of_device_is_compatible(larb->smi_common_dev->of_node,
+				     "mediatek,mt6761-smi-common")) {
+		ret = -EINVAL;
+		goto err_link_remove;
+	}
+
 	pm_runtime_enable(dev);
 	platform_set_drvdata(pdev, larb);
 	ret = component_add(dev, &mtk_smi_larb_component_ops);
@@ -672,7 +908,9 @@ static int mtk_smi_larb_probe(struct platform_device *pdev)
 	return 0;
 
 err_pm_disable:
+	platform_set_drvdata(pdev, NULL);
 	pm_runtime_disable(dev);
+err_link_remove:
 	device_link_remove(dev, larb->smi_common_dev);
 	put_device(larb->smi_common_dev);
 	return ret;
@@ -694,6 +932,9 @@ static int __maybe_unused mtk_smi_larb_resume(struct device *dev)
 	const struct mtk_smi_larb_gen *larb_gen = larb->larb_gen;
 	int ret;
 
+	if (larb->smi.mt6761)
+		return mt6761_smi_resume(&larb->smi, larb);
+
 	ret = clk_bulk_prepare_enable(larb->smi.clk_num, larb->smi.clks);
 	if (ret)
 		return ret;
@@ -701,14 +942,20 @@ static int __maybe_unused mtk_smi_larb_resume(struct device *dev)
 	if (MTK_SMI_CAPS(larb->larb_gen->flags_general, MTK_SMI_FLAG_SLEEP_CTL))
 		mtk_smi_larb_sleep_ctrl_disable(larb);
 
-	/* Configure the basic setting for this larb */
-	return larb_gen->config_port(dev);
+	/* Configure the basic setting for this larb. */
+	ret = larb_gen->config_port(dev);
+	if (ret)
+		clk_bulk_disable_unprepare(larb->smi.clk_num, larb->smi.clks);
+	return ret;
 }
 
 static int __maybe_unused mtk_smi_larb_suspend(struct device *dev)
 {
 	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
 	int ret;
+
+	if (larb->smi.mt6761)
+		return mt6761_smi_suspend(&larb->smi, true);
 
 	if (MTK_SMI_CAPS(larb->larb_gen->flags_general, MTK_SMI_FLAG_SLEEP_CTL)) {
 		ret = mtk_smi_larb_sleep_ctrl_enable(larb);
@@ -876,7 +1123,10 @@ static int mtk_smi_common_probe(struct platform_device *pdev)
 		else if (common->plat->type == MTK_SMI_GEN2_SUB_COMM)
 			clk_required = MTK_SMI_SUB_COM_GALS_REQ_CLK_NR;
 	}
-	ret = mtk_smi_dts_clk_init(dev, common, mtk_smi_common_clks, clk_required, 0);
+	if (common->plat->mt6761)
+		ret = mtk_smi_dts_clk_init(dev, common, mt6761_smi_common_clks, 3, 0);
+	else
+		ret = mtk_smi_dts_clk_init(dev, common, mtk_smi_common_clks, clk_required, 0);
 	if (ret)
 		return ret;
 
@@ -898,6 +1148,12 @@ static int mtk_smi_common_probe(struct platform_device *pdev)
 		common->base = devm_platform_ioremap_resource(pdev, 0);
 		if (IS_ERR(common->base))
 			return PTR_ERR(common->base);
+	}
+
+	if (common->plat->mt6761) {
+		ret = mt6761_smi_init_state(pdev, common, common->base, MT6761_SMI_COMMON_ID);
+		if (ret)
+			return ret;
 	}
 
 	/* link its smi-common if this is smi-sub-common */
@@ -929,6 +1185,9 @@ static int __maybe_unused mtk_smi_common_resume(struct device *dev)
 	u32 bus_sel = common->plat->bus_sel; /* default is 0 */
 	int ret, i;
 
+	if (common->mt6761)
+		return mt6761_smi_resume(common, NULL);
+
 	ret = clk_bulk_prepare_enable(common->clk_num, common->clks);
 	if (ret)
 		return ret;
@@ -946,6 +1205,9 @@ static int __maybe_unused mtk_smi_common_resume(struct device *dev)
 static int __maybe_unused mtk_smi_common_suspend(struct device *dev)
 {
 	struct mtk_smi *common = dev_get_drvdata(dev);
+
+	if (common->mt6761)
+		return mt6761_smi_suspend(common, false);
 
 	clk_bulk_disable_unprepare(common->clk_num, common->clks);
 	return 0;
@@ -967,7 +1229,49 @@ static struct platform_driver mtk_smi_common_driver = {
 	}
 };
 
+static const struct mtk_smi_larb_gen mt6761_smi_larb_data = { .mt6761 = true };
+static const struct mtk_smi_common_plat mt6761_smi_common_data = {
+	.type = MTK_SMI_GEN2,
+	.mt6761 = true,
+};
+static const struct of_device_id mt6761_smi_larb_of_ids[] = {
+	{ .compatible = "mediatek,mt6761-smi-larb", .data = &mt6761_smi_larb_data },
+	{}
+};
+MODULE_DEVICE_TABLE(of, mt6761_smi_larb_of_ids);
+static const struct of_device_id mt6761_smi_common_of_ids[] = {
+	{ .compatible = "mediatek,mt6761-smi-common", .data = &mt6761_smi_common_data },
+	{}
+};
+MODULE_DEVICE_TABLE(of, mt6761_smi_common_of_ids);
+
+/* These are fixed SoC interconnect resources. Manual unbind must not sever a
+ * live DMA path. Module teardown still requires the IOMMU/consumers to quiesce.
+ */
+static struct platform_driver mt6761_smi_common_driver = {
+	.probe = mtk_smi_common_probe,
+	.remove = mtk_smi_common_remove,
+	.driver = {
+		.name = "mt6761-smi-common",
+		.of_match_table = mt6761_smi_common_of_ids,
+		.pm = &smi_common_pm_ops,
+		.suppress_bind_attrs = true,
+	},
+};
+static struct platform_driver mt6761_smi_larb_driver = {
+	.probe = mtk_smi_larb_probe,
+	.remove = mtk_smi_larb_remove,
+	.driver = {
+		.name = "mt6761-smi-larb",
+		.of_match_table = mt6761_smi_larb_of_ids,
+		.pm = &smi_larb_pm_ops,
+		.suppress_bind_attrs = true,
+	},
+};
+
 static struct platform_driver * const smidrivers[] = {
+	&mt6761_smi_common_driver,
+	&mt6761_smi_larb_driver,
 	&mtk_smi_common_driver,
 	&mtk_smi_larb_driver,
 };

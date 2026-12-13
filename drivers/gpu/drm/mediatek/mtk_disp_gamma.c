@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2021 MediaTek Inc.
+ * MT6761 adaptation Copyright 2026 alltechdev.
  */
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/component.h>
 #include <linux/module.h>
+#include <linux/math64.h>
+#include <linux/rcupdate.h>
+#include <linux/slab.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
@@ -15,6 +19,9 @@
 #include "mtk_ddp_comp.h"
 #include "mtk_disp_drv.h"
 #include "mtk_drm_drv.h"
+#include "mt6761_color.h"
+#include "mt6761_color_math.h"
+#include "mt6761_color_io.h"
 
 #define DISP_GAMMA_EN				0x0000
 #define GAMMA_EN					BIT(0)
@@ -43,6 +50,7 @@
 #define DISP_GAMMA_LUT_12BIT_B			GENMASK(11, 0)
 
 struct mtk_disp_gamma_data {
+	bool mt6761;
 	bool has_dither;
 	bool lut_diff;
 	u16 lut_bank_size;
@@ -57,16 +65,31 @@ struct mtk_disp_gamma_data {
  * @cmdq_reg: CMDQ Client register
  * @data:     platform data for DISP_GAMMA
  */
+struct mt6761_gamma_state;
+
 struct mtk_disp_gamma {
+	struct mt6761_gamma_state __rcu *f21;
+	bool cmdq_valid;
 	struct clk *clk;
 	void __iomem *regs;
 	struct cmdq_client_reg cmdq_reg;
 	const struct mtk_disp_gamma_data *data;
 };
 
+#include "mt6761_picture.h"
+#include "mt6761_gamma_impl.h"
+
+int mtk_gamma_mt6761_run(struct device *dev, bool start)
+{
+	return mt6761_gamma_start_stop(dev, start);
+}
+
 int mtk_gamma_clk_enable(struct device *dev)
 {
 	struct mtk_disp_gamma *gamma = dev_get_drvdata(dev);
+
+	if (gamma->data->mt6761)
+		return mt6761_gamma_clock_enable(dev);
 
 	return clk_prepare_enable(gamma->clk);
 }
@@ -74,6 +97,14 @@ int mtk_gamma_clk_enable(struct device *dev)
 void mtk_gamma_clk_disable(struct device *dev)
 {
 	struct mtk_disp_gamma *gamma = dev_get_drvdata(dev);
+
+	if (gamma->data->mt6761) {
+		int error = mtk_gamma_mt6761_clock_disable(dev);
+
+		if (error)
+			dev_err_ratelimited(dev, "GAMMA clock release rejected (%d)\n", error);
+		return;
+	}
 
 	clk_disable_unprepare(gamma->clk);
 }
@@ -124,6 +155,19 @@ void mtk_gamma_set(struct device *dev, struct drm_crtc_state *state)
 	struct drm_color_lut *lut;
 	unsigned int i;
 
+	if (gamma->data->mt6761) {
+		struct mtk_gamma_mt6761_update *update;
+		int error = mtk_gamma_mt6761_prepare(dev, state, &update);
+
+		if (!error) {
+			error = mtk_gamma_mt6761_append(update, NULL);
+			mtk_gamma_mt6761_complete(update, !error);
+		}
+		if (error)
+			dev_err_ratelimited(dev, "GAMMA LUT rejected (%d)\n", error);
+		return;
+	}
+
 	/* If there's no gamma lut there's nothing to do here. */
 	if (!state->gamma_lut)
 		return;
@@ -135,7 +179,6 @@ void mtk_gamma_set(struct device *dev, struct drm_crtc_state *state)
 	data_mode = FIELD_PREP(DISP_GAMMA_BANK_DATA_MODE, !!(lut_bits == 12));
 
 	for (cur_bank = 0; cur_bank < num_lut_banks; cur_bank++) {
-
 		/* Switch gamma bank and set data mode before writing LUT */
 		if (num_lut_banks > 1) {
 			lbank_val = FIELD_PREP(DISP_GAMMA_BANK_BANK, cur_bank);
@@ -213,6 +256,14 @@ void mtk_gamma_config(struct device *dev, unsigned int w,
 	struct mtk_disp_gamma *gamma = dev_get_drvdata(dev);
 	u32 sz;
 
+	if (gamma->data->mt6761) {
+		int error = mtk_gamma_mt6761_config(dev, w, h, cmdq_pkt);
+
+		if (error)
+			dev_err_ratelimited(dev, "GAMMA config rejected (%d)\n", error);
+		return;
+	}
+
 	sz = FIELD_PREP(DISP_GAMMA_SIZE_HSIZE, w);
 	sz |= FIELD_PREP(DISP_GAMMA_SIZE_VSIZE, h);
 
@@ -226,12 +277,28 @@ void mtk_gamma_start(struct device *dev)
 {
 	struct mtk_disp_gamma *gamma = dev_get_drvdata(dev);
 
+	if (gamma->data->mt6761) {
+		int error = mt6761_gamma_start_stop(dev, true);
+
+		if (error)
+			dev_err_ratelimited(dev, "GAMMA start/stop rejected (%d)\n", error);
+		return;
+	}
+
 	writel(GAMMA_EN, gamma->regs + DISP_GAMMA_EN);
 }
 
 void mtk_gamma_stop(struct device *dev)
 {
 	struct mtk_disp_gamma *gamma = dev_get_drvdata(dev);
+
+	if (gamma->data->mt6761) {
+		int error = mt6761_gamma_start_stop(dev, false);
+
+		if (error)
+			dev_err_ratelimited(dev, "GAMMA start/stop rejected (%d)\n", error);
+		return;
+	}
 
 	writel_relaxed(0x0, gamma->regs + DISP_GAMMA_EN);
 }
@@ -256,6 +323,7 @@ static int mtk_disp_gamma_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct mtk_disp_gamma *priv;
+	struct mt6761_gamma_state *f21 = NULL;
 	int ret;
 
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
@@ -274,23 +342,62 @@ static int mtk_disp_gamma_probe(struct platform_device *pdev)
 
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	ret = cmdq_dev_get_client_reg(dev, &priv->cmdq_reg, 0);
+	if (ret == -EPROBE_DEFER)
+		return ret;
+	priv->cmdq_valid = !ret;
 	if (ret)
 		dev_dbg(dev, "get mediatek,gce-client-reg fail!\n");
 #endif
 
 	priv->data = of_device_get_match_data(dev);
-	platform_set_drvdata(pdev, priv);
+	if (priv->data->mt6761) {
+		struct resource *resource = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 
+		if (!dev->pm_domain)
+			return dev_err_probe(dev, -EPROBE_DEFER,
+					     "GAMMA power domain is not attached\n");
+		if (!resource || resource_size(resource) < 0x1000)
+			return -EINVAL;
+		f21 = mt6761_gamma_create(dev, priv->clk, priv->regs);
+		if (!f21)
+			return -ENOMEM;
+		f21->io.cmdq = priv->cmdq_reg;
+		f21->io.cmdq_valid = priv->cmdq_valid;
+		rcu_assign_pointer(priv->f21, f21);
+		pm_runtime_enable(dev);
+	}
+	if (f21)
+		rcu_assign_pointer(dev->driver_data, priv);
+	else
+		platform_set_drvdata(pdev, priv);
 	ret = component_add(dev, &mtk_disp_gamma_component_ops);
-	if (ret)
+	if (ret) {
+		if (f21) {
+			RCU_INIT_POINTER(priv->f21, NULL);
+			WRITE_ONCE(dev->driver_data, NULL);
+			synchronize_rcu();
+			mt6761_gamma_remove_state(f21);
+			pm_runtime_disable(dev);
+		}
 		return dev_err_probe(dev, ret, "Failed to add component\n");
+	}
 
 	return 0;
 }
 
 static void mtk_disp_gamma_remove(struct platform_device *pdev)
 {
+	struct mtk_disp_gamma *priv = platform_get_drvdata(pdev);
+	struct mt6761_gamma_state *f21 = rcu_access_pointer(priv->f21);
+
 	component_del(&pdev->dev, &mtk_disp_gamma_component_ops);
+	if (f21) {
+		RCU_INIT_POINTER(priv->f21, NULL);
+		WRITE_ONCE(pdev->dev.driver_data, NULL);
+		synchronize_rcu();
+		mt6761_gamma_remove_state(f21);
+		pm_runtime_disable(&pdev->dev);
+	}
 }
 
 static const struct mtk_disp_gamma_data mt8173_gamma_driver_data = {
@@ -314,7 +421,16 @@ static const struct mtk_disp_gamma_data mt8195_gamma_driver_data = {
 	.lut_size = 1024,
 };
 
+static const struct mtk_disp_gamma_data mt6761_gamma_driver_data = {
+	.mt6761 = true,
+	.lut_bank_size = 512,
+	.lut_size = 512,
+	.lut_bits = 10,
+};
+
 static const struct of_device_id mtk_disp_gamma_driver_dt_match[] = {
+	{ .compatible = "mediatek,mt6761-disp-gamma",
+	  .data = &mt6761_gamma_driver_data },
 	{ .compatible = "mediatek,mt8173-disp-gamma",
 	  .data = &mt8173_gamma_driver_data},
 	{ .compatible = "mediatek,mt8183-disp-gamma",

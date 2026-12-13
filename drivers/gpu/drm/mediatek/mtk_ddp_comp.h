@@ -43,6 +43,7 @@ enum mtk_ddp_comp_type {
 	MTK_DPI,
 	MTK_DP_INTF,
 	MTK_DSI,
+	MTK_DISP_RSZ,
 	MTK_DDP_COMP_TYPE_MAX,
 };
 
@@ -99,6 +100,8 @@ struct mtk_ddp_comp {
 	int encoder_index;
 	const struct mtk_ddp_comp_funcs *funcs;
 };
+
+int mtk_dither_prepare_f21(struct mtk_ddp_comp *comp, u32 width, u32 height, u32 bpc);
 
 static inline int mtk_ddp_comp_power_on(struct mtk_ddp_comp *comp)
 {

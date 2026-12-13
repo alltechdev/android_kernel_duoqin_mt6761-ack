@@ -19,6 +19,8 @@ mediatek-drm-y := mtk_crtc.o \
 		  mtk_padding.o \
 		  mtk_plane.o
 
+mediatek-drm-y += mtk_disp_rsz.o mt6761_session.o mt6761_manager.o mt6761_aal_service.o
+
 obj-$(CONFIG_DRM_MEDIATEK) += mediatek-drm.o
 
 obj-$(CONFIG_DRM_MEDIATEK_HDMI) += mtk_cec.o

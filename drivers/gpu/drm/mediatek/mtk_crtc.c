@@ -4,6 +4,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/timekeeping.h>
 #include <linux/dma-mapping.h>
 #include <linux/mailbox_controller.h>
 #include <linux/of.h>
@@ -19,6 +20,13 @@
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 
+#include "mt6761-color.h"
+#include "mt6761_picture.h"
+#include "mt6761_color_frame.h"
+#include "mt6761_aal_video.h"
+#include "mt6761_primary.h"
+#include "mt6761_rsz_clip.h"
+#include "mt6761_scanout.h"
 #include "mtk_crtc.h"
 #include "mtk_ddp_comp.h"
 #include "mtk_drm_drv.h"
@@ -39,8 +47,16 @@
  * TODO: Needs update: this header is missing a bunch of member descriptions.
  */
 struct mtk_crtc {
+	struct mt6761_primary *f21_primary;
+	struct mt6761_aal_video f21_video;
 	struct drm_crtc			base;
 	bool				enabled;
+	bool				f21_scanout;
+	bool				rsz_valid;
+	u32				rsz_w, rsz_h;
+	struct mt6761_roi		rsz_lc;
+	bool				f21_color_held;
+	bool				f21_stop_pending;
 
 	bool				pending_needs_vblank;
 	struct drm_pending_vblank_event	*event;
@@ -55,6 +71,9 @@ struct mtk_crtc {
 	struct cmdq_pkt			cmdq_handle;
 	u32				cmdq_event;
 	u32				cmdq_vblank_cnt;
+	bool				f21_inflight;
+	int				f21_status;
+	struct mt6761_color_frame	f21_color;
 	wait_queue_head_t		cb_blocking_queue;
 #endif
 
@@ -75,6 +94,10 @@ struct mtk_crtc {
 
 struct mtk_crtc_state {
 	struct drm_crtc_state		base;
+	struct mt6761_rsz_plan		rsz;
+	bool				rsz_checked;
+	bool				rsz_pending;
+	bool				f21_color_pending;
 
 	bool				pending_config;
 	unsigned int			pending_width;
@@ -125,6 +148,40 @@ static void mtk_drm_finish_page_flip(struct mtk_crtc *mtk_crtc)
 	spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
 }
 
+#if IS_REACHABLE(CONFIG_MTK_CMDQ)
+#if IS_REACHABLE(CONFIG_PWM_MTK_DISP)
+static int mt6761_reap_service(struct mtk_crtc *mtk);
+#endif
+
+/* Called only after a hardware flush. An IRQ can precede thread shutdown,
+ * so even a completed wait is insufficient on its own for buffer reuse.
+ */
+static int mt6761_reap_color(struct mtk_crtc *mtk)
+{
+	int status, ret;
+
+	if (smp_load_acquire(&mtk->f21_inflight))
+		return -EBUSY;
+#if IS_REACHABLE(CONFIG_PWM_MTK_DISP)
+	if (mtk->f21_video.frame.packet)
+		return mt6761_reap_service(mtk);
+#endif
+	if (!mtk->f21_color.matrix)
+		return 0;
+	status = READ_ONCE(mtk->f21_status);
+	ret = mt6761_color_finish_frame(&mtk->f21_color, !status);
+	return status ?: ret;
+}
+#endif
+
+#if IS_REACHABLE(CONFIG_MTK_CMDQ) && IS_REACHABLE(CONFIG_PWM_MTK_DISP)
+#include "mt6761_aal_queue.h"
+#endif
+
+#include "mt6761_crtc_video_native.h"
+#include "mt6761_crtc_brightness.h"
+#include "mt6761_crtc_manager_native.h"
+
 static void mtk_crtc_destroy(struct drm_crtc *crtc)
 {
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
@@ -133,8 +190,27 @@ static void mtk_crtc_destroy(struct drm_crtc *crtc)
 	mtk_mutex_put(mtk_crtc->mutex);
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	if (mtk_crtc->cmdq_client.chan) {
-		cmdq_pkt_destroy(&mtk_crtc->cmdq_client, &mtk_crtc->cmdq_handle);
-		mbox_free_channel(mtk_crtc->cmdq_client.chan);
+		if (mtk_crtc->f21_scanout) {
+			struct mbox_chan *chan = mtk_crtc->cmdq_client.chan;
+			struct device *dev = get_device(chan->mbox->dev);
+			struct cmdq_pkt *pkt = &mtk_crtc->cmdq_handle;
+
+			/* Shutdown aborts remaining tasks and reports completion.
+			 * Do not dereference the channel after relinquishing it.
+			 */
+			mbox_free_channel(chan);
+			if (smp_load_acquire(&mtk_crtc->f21_inflight)) {
+				dev_err(dev, "GCE shutdown unconfirmed, retaining DMA storage\n");
+			} else {
+				mt6761_reap_color(mtk_crtc);
+				dma_unmap_single(dev, pkt->pa_base, pkt->buf_size, DMA_TO_DEVICE);
+				kfree(pkt->va_base);
+			}
+			put_device(dev);
+		} else {
+			cmdq_pkt_destroy(&mtk_crtc->cmdq_client, &mtk_crtc->cmdq_handle);
+			mbox_free_channel(mtk_crtc->cmdq_client.chan);
+		}
 		mtk_crtc->cmdq_client.chan = NULL;
 	}
 #endif
@@ -168,7 +244,7 @@ static struct drm_crtc_state *mtk_crtc_duplicate_state(struct drm_crtc *crtc)
 {
 	struct mtk_crtc_state *state;
 
-	state = kmalloc(sizeof(*state), GFP_KERNEL);
+	state = kzalloc(sizeof(*state), GFP_KERNEL);
 	if (!state)
 		return NULL;
 
@@ -222,12 +298,43 @@ static void mtk_crtc_mode_set_nofb(struct drm_crtc *crtc)
 	state->pending_config = true;
 }
 
+static void mtk_crtc_release_clock(struct mtk_crtc *mtk_crtc, int i)
+{
+	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+
+	if (mtk_crtc->f21_scanout && i == 4) {
+		if (mt6761_color_clk_disable(comp->dev))
+			dev_err(comp->dev, "COLOR0 still busy, keeping its clock\n");
+		else
+			mtk_crtc->f21_color_held = false;
+		return;
+	}
+	mtk_ddp_comp_clk_disable(comp);
+}
+
 static int mtk_crtc_ddp_clk_enable(struct mtk_crtc *mtk_crtc)
 {
 	int ret;
 	int i;
 
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+		if (mtk_crtc->f21_scanout && i == 4) {
+			struct device *color = mtk_crtc->ddp_comp[i]->dev;
+
+			ret = mtk_rdma_stop_f21(mtk_crtc->ddp_comp[3]->dev);
+			if (ret)
+				goto err;
+			if (!mtk_crtc->f21_color_held) {
+				ret = mtk_ddp_comp_clk_enable(mtk_crtc->ddp_comp[i]);
+				if (ret)
+					goto err;
+				mtk_crtc->f21_color_held = true;
+			}
+			ret = mt6761_color_stop(color, true);
+			if (ret)
+				goto err;
+			continue;
+		}
 		ret = mtk_ddp_comp_clk_enable(mtk_crtc->ddp_comp[i]);
 		if (ret) {
 			DRM_ERROR("Failed to enable clock %d: %d\n", i, ret);
@@ -238,7 +345,7 @@ static int mtk_crtc_ddp_clk_enable(struct mtk_crtc *mtk_crtc)
 	return 0;
 err:
 	while (--i >= 0)
-		mtk_ddp_comp_clk_disable(mtk_crtc->ddp_comp[i]);
+		mtk_crtc_release_clock(mtk_crtc, i);
 	return ret;
 }
 
@@ -246,8 +353,13 @@ static void mtk_crtc_ddp_clk_disable(struct mtk_crtc *mtk_crtc)
 {
 	int i;
 
+	if (mtk_crtc->f21_scanout) {
+		for (i = mtk_crtc->ddp_comp_nr - 1; i >= 0; i--)
+			mtk_crtc_release_clock(mtk_crtc, i);
+		return;
+	}
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
-		mtk_ddp_comp_clk_disable(mtk_crtc->ddp_comp[i]);
+		mtk_crtc_release_clock(mtk_crtc, i);
 }
 
 static
@@ -287,8 +399,19 @@ static void ddp_cmdq_cb(struct mbox_client *cl, void *mssg)
 	pm_runtime_mark_last_busy(cmdq_cl->chan->mbox->dev);
 	pm_runtime_put_autosuspend(cmdq_cl->chan->mbox->dev);
 
-	if (data->sta < 0)
-		return;
+	/* Service packets never own DRM state or a page flip. */
+	if (READ_ONCE(mtk_crtc->f21_video.frame.packet))
+		goto cmdq_complete;
+
+	if (data->sta < 0) {
+		if (!mtk_crtc->f21_scanout)
+			return;
+
+		/* A cancelled packet must never clear the next frame's work. */
+		DRM_ERROR("F21 frame aborted: %d\n", data->sta);
+		spin_lock_irqsave(&mtk_crtc->config_lock, flags);
+		goto ddp_cmdq_cb_out;
+	}
 
 	state = to_mtk_crtc_state(mtk_crtc->base.state);
 
@@ -323,18 +446,70 @@ static void ddp_cmdq_cb(struct mbox_client *cl, void *mssg)
 	}
 
 ddp_cmdq_cb_out:
-
-	if (mtk_crtc->pending_needs_vblank) {
+	if (mtk_crtc->pending_needs_vblank &&
+	    (!mtk_crtc->f21_scanout || !mtk_crtc->config_updating)) {
 		mtk_crtc_finish_page_flip(mtk_crtc);
 		mtk_crtc->pending_needs_vblank = false;
 	}
 
 	spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
 
+cmdq_complete:
 	mtk_crtc->cmdq_vblank_cnt = 0;
+	WRITE_ONCE(mtk_crtc->f21_status, data->sta);
+	smp_store_release(&mtk_crtc->f21_inflight, false);
 	wake_up(&mtk_crtc->cb_blocking_queue);
 }
 #endif
+
+static void mtk_crtc_disconnect_path(struct mtk_crtc *mtk_crtc)
+{
+	int i;
+
+	for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++) {
+		if (!mtk_ddp_comp_disconnect(mtk_crtc->ddp_comp[i], mtk_crtc->mmsys_dev,
+					     mtk_crtc->ddp_comp[i + 1]->id))
+			mtk_mmsys_ddp_disconnect(mtk_crtc->mmsys_dev,
+						 mtk_crtc->ddp_comp[i]->id,
+						 mtk_crtc->ddp_comp[i + 1]->id);
+		if (!mtk_ddp_comp_remove(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
+			mtk_mutex_remove_comp(mtk_crtc->mutex,
+					      mtk_crtc->ddp_comp[i]->id);
+	}
+	if (!mtk_ddp_comp_remove(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
+		mtk_mutex_remove_comp(mtk_crtc->mutex, mtk_crtc->ddp_comp[i]->id);
+}
+
+static int mt6761_picture_stop(struct mtk_ddp_comp **path)
+{
+	int ret;
+
+	ret = mtk_gamma_mt6761_run(path[7]->dev, false);
+	if (!ret)
+		ret = mtk_aal_stop_f21(path[6]->dev);
+	if (!ret)
+		ret = mtk_ccorr_mt6761_run(path[5]->dev, false);
+	return ret;
+}
+
+static int mt6761_picture_start(struct mtk_ddp_comp **path, u32 width, u32 height)
+{
+	const struct mt6761_aal_config aal = { .width = width, .height = height };
+	int ret;
+
+	ret = mtk_ccorr_mt6761_config(path[5]->dev, width, height, NULL);
+	if (!ret)
+		ret = mtk_ccorr_mt6761_run(path[5]->dev, true);
+	if (!ret)
+		ret = mtk_aal_config_f21(path[6]->dev, &aal, NULL);
+	if (!ret)
+		ret = mtk_aal_start_f21(path[6]->dev);
+	if (!ret)
+		ret = mtk_gamma_mt6761_config(path[7]->dev, width, height, NULL);
+	if (!ret)
+		ret = mtk_gamma_mt6761_run(path[7]->dev, true);
+	return ret;
+}
 
 static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 {
@@ -347,6 +522,13 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 	int i;
 
 	if (WARN_ON(!crtc->state))
+		return -EINVAL;
+	if (mtk_crtc->f21_scanout &&
+	    (mtk_crtc->ddp_comp_nr != 10 || mtk_crtc->ddp_comp[4]->id != DDP_COMPONENT_COLOR0 ||
+	     mtk_crtc->ddp_comp[5]->id != DDP_COMPONENT_CCORR ||
+	     mtk_crtc->ddp_comp[6]->id != DDP_COMPONENT_AAL0 ||
+	     mtk_crtc->ddp_comp[7]->id != DDP_COMPONENT_GAMMA ||
+	     mtk_crtc->ddp_comp[8]->id != DDP_COMPONENT_DITHER0))
 		return -EINVAL;
 
 	width = crtc->state->adjusted_mode.hdisplay;
@@ -386,6 +568,15 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 		goto err_mutex_unprepare;
 	}
 
+	if (mtk_crtc->f21_scanout) {
+		struct mtk_ddp_comp **path = mtk_crtc->ddp_comp;
+
+		ret = mt6761_prepare_scanout(path[0]->dev, path[1]->dev, path[2]->dev,
+					       path[3]->dev, width, height, bpc);
+		if (ret)
+			goto err_clocks;
+	}
+
 	for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++) {
 		if (!mtk_ddp_comp_connect(mtk_crtc->ddp_comp[i], mtk_crtc->mmsys_dev,
 					  mtk_crtc->ddp_comp[i + 1]->id))
@@ -398,17 +589,53 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 	}
 	if (!mtk_ddp_comp_add(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
 		mtk_mutex_add_comp(mtk_crtc->mutex, mtk_crtc->ddp_comp[i]->id);
+	if (mtk_crtc->f21_scanout) {
+		ret = mtk_dither_prepare_f21(mtk_crtc->ddp_comp[8], width, height, bpc);
+		if (ret) {
+			mtk_crtc_disconnect_path(mtk_crtc);
+			goto err_clocks;
+		}
+		ret = mt6761_color_config(mtk_crtc->ddp_comp[4]->dev, width, height, NULL);
+		if (!ret)
+			ret = mt6761_color_start(mtk_crtc->ddp_comp[4]->dev, NULL);
+		if (!ret)
+			ret = mt6761_picture_start(mtk_crtc->ddp_comp, width, height);
+		if (!ret)
+			ret = mtk_rdma_start_f21(mtk_crtc->ddp_comp[3]->dev);
+		if (ret) {
+			/* RDMA has not started. Its failed start does no writes. */
+			if (mt6761_picture_stop(mtk_crtc->ddp_comp))
+				DRM_ERROR("F21 picture rollback failed\n");
+			if (mt6761_color_stop(mtk_crtc->ddp_comp[4]->dev, true))
+				DRM_ERROR("COLOR0 startup rollback failed\n");
+			mtk_ddp_comp_stop(mtk_crtc->ddp_comp[8]);
+			mtk_crtc_disconnect_path(mtk_crtc);
+			goto err_clocks;
+		}
+		to_mtk_crtc_state(crtc->state)->pending_config = false;
+	}
 	mtk_mutex_enable(mtk_crtc->mutex);
 
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
 		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
 
+		if (mtk_crtc->f21_scanout && i >= 4 && i <= 8)
+			continue;
+		if (mtk_crtc->f21_scanout && i < 4) {
+			if (i != 3)
+				mtk_ddp_comp_start(comp);
+			continue;
+		}
 		if (i == 1)
 			mtk_ddp_comp_bgclr_in_on(comp);
 
 		mtk_ddp_comp_config(comp, width, height, vrefresh, bpc, NULL);
 		mtk_ddp_comp_start(comp);
 	}
+
+	/* Both F21 overlays were cleared before enabling DMA. */
+	if (mtk_crtc->f21_scanout)
+		return 0;
 
 	/* Initially configure all planes */
 	for (i = 0; i < mtk_crtc->layer_nr; i++) {
@@ -429,6 +656,9 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 
 	return 0;
 
+err_clocks:
+	dev_err(mtk_crtc->ddp_comp[0]->dev, "scanout setup failed: %d\n", ret);
+	mtk_crtc_ddp_clk_disable(mtk_crtc);
 err_mutex_unprepare:
 	mtk_mutex_unprepare(mtk_crtc->mutex);
 err_pm_runtime_put:
@@ -436,40 +666,66 @@ err_pm_runtime_put:
 	return ret;
 }
 
-static void mtk_crtc_ddp_hw_fini(struct mtk_crtc *mtk_crtc)
+static int mtk_crtc_ddp_hw_fini(struct mtk_crtc *mtk_crtc)
 {
 	struct drm_device *drm = mtk_crtc->base.dev;
-	struct drm_crtc *crtc = &mtk_crtc->base;
-	unsigned long flags;
 	int i;
 
+	if (mtk_crtc->f21_scanout) {
+		int ret;
+
+#if IS_REACHABLE(CONFIG_MTK_CMDQ)
+		if (mtk_crtc->cmdq_client.chan) {
+			ret = mbox_flush(mtk_crtc->cmdq_client.chan, 2000);
+			if (ret < 0)
+				return ret;
+			ret = mt6761_reap_color(mtk_crtc);
+			if (ret)
+				return ret;
+		}
+#endif
+#if IS_REACHABLE(CONFIG_PWM_MTK_DISP)
+		ret = mtk_crtc_video_f21(&mtk_crtc->base, mtk_crtc->ddp_comp[9]->dev, false);
+		if (ret)
+			return ret;
+#endif
+		ret = mtk_rdma_stop_f21(mtk_crtc->ddp_comp[3]->dev);
+		if (ret)
+			return ret;
+		ret = mt6761_picture_stop(mtk_crtc->ddp_comp);
+		if (ret)
+			return ret;
+		ret = mt6761_color_stop(mtk_crtc->ddp_comp[4]->dev, true);
+		if (ret)
+			return ret;
+	}
+
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+		if (mtk_crtc->f21_scanout && i >= 3 && i <= 7)
+			continue;
 		mtk_ddp_comp_stop(mtk_crtc->ddp_comp[i]);
 		if (i == 1)
 			mtk_ddp_comp_bgclr_in_off(mtk_crtc->ddp_comp[i]);
 	}
 
-	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
-		if (!mtk_ddp_comp_remove(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
-			mtk_mutex_remove_comp(mtk_crtc->mutex,
-					      mtk_crtc->ddp_comp[i]->id);
-	mtk_mutex_disable(mtk_crtc->mutex);
-	for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++) {
-		if (!mtk_ddp_comp_disconnect(mtk_crtc->ddp_comp[i], mtk_crtc->mmsys_dev,
-					     mtk_crtc->ddp_comp[i + 1]->id))
-			mtk_mmsys_ddp_disconnect(mtk_crtc->mmsys_dev,
-						 mtk_crtc->ddp_comp[i]->id,
-						 mtk_crtc->ddp_comp[i + 1]->id);
-		if (!mtk_ddp_comp_remove(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
-			mtk_mutex_remove_comp(mtk_crtc->mutex,
-					      mtk_crtc->ddp_comp[i]->id);
+	if (!mtk_crtc->f21_scanout) {
+		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)
+			if (!mtk_ddp_comp_remove(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
+				mtk_mutex_remove_comp(mtk_crtc->mutex,
+						      mtk_crtc->ddp_comp[i]->id);
 	}
-	if (!mtk_ddp_comp_remove(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
-		mtk_mutex_remove_comp(mtk_crtc->mutex, mtk_crtc->ddp_comp[i]->id);
+	mtk_mutex_disable(mtk_crtc->mutex);
+	mtk_crtc_disconnect_path(mtk_crtc);
 	mtk_crtc_ddp_clk_disable(mtk_crtc);
 	mtk_mutex_unprepare(mtk_crtc->mutex);
 
 	pm_runtime_put(drm->dev);
+	return 0;
+}
+
+static void mtk_crtc_finish_disable(struct drm_crtc *crtc)
+{
+	unsigned long flags;
 
 	if (crtc->state->event && !crtc->state->active) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
@@ -477,6 +733,162 @@ static void mtk_crtc_ddp_hw_fini(struct mtk_crtc *mtk_crtc)
 		crtc->state->event = NULL;
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	}
+}
+
+bool mtk_crtc_can_scale(struct drm_crtc *crtc, struct drm_plane *plane)
+{
+	struct mtk_crtc *mtk = to_mtk_crtc(crtc);
+
+	return mtk->f21_scanout && (plane == &mtk->planes[0] || plane == &mtk->planes[1]);
+}
+
+/* A change to either slot can move the other slot's local origin. Acquire
+ * both before the helper clips planes and checks the CRTC. Never copy a
+ * sibling's unlocked current state into a proposed transaction.
+ */
+int mtk_atomic_check(struct drm_device *dev, struct drm_atomic_state *state)
+{
+	struct drm_crtc *crtc;
+
+	drm_for_each_crtc(crtc, dev) {
+		struct mtk_crtc *mtk = to_mtk_crtc(crtc);
+		unsigned int i;
+
+		if (!mtk->f21_scanout ||
+		    (!drm_atomic_get_new_plane_state(state, &mtk->planes[0]) &&
+		     !drm_atomic_get_new_plane_state(state, &mtk->planes[1])))
+			continue;
+
+		for (i = 0; i < 2; i++) {
+			struct drm_plane_state *ps;
+
+			ps = drm_atomic_get_plane_state(state, &mtk->planes[i]);
+			if (IS_ERR(ps))
+				return PTR_ERR(ps);
+		}
+	}
+	return drm_atomic_helper_check(dev, state);
+}
+
+static int mtk_crtc_check_rsz(struct drm_crtc *crtc, struct drm_atomic_state *state)
+{
+	struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+	struct mtk_crtc_state *next = to_mtk_crtc_state(cs);
+	struct mtk_crtc *mtk = to_mtk_crtc(crtc);
+	struct mt6761_rsz_layer layers[2] = {};
+	struct mt6761_rsz_plan plan;
+	unsigned int i;
+	int ret;
+
+	next->rsz_checked = false;
+	if (!mtk->f21_scanout || !cs->active)
+		return 0;
+	if (cs->color_mgmt_changed ||
+	    (drm_atomic_crtc_needs_modeset(cs) && (cs->ctm || cs->gamma_lut))) {
+		ret = mt6761_color_check_frame(cs);
+		if (ret)
+			return ret;
+#if IS_REACHABLE(CONFIG_MTK_CMDQ)
+		if (!mtk->cmdq_client.chan)
+			return -EOPNOTSUPP;
+#else
+		return -EOPNOTSUPP;
+#endif
+		next->f21_color_pending = true;
+	} else {
+		next->f21_color_pending = false;
+	}
+	if (!drm_atomic_crtc_needs_modeset(cs) &&
+	    !drm_atomic_get_new_plane_state(state, &mtk->planes[0]) &&
+	    !drm_atomic_get_new_plane_state(state, &mtk->planes[1]))
+		return 0;
+
+	for (i = 0; i < 2; i++) {
+		struct drm_plane *plane = &mtk->planes[i];
+		struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
+
+		if (!(cs->plane_mask & drm_plane_mask(plane)))
+			continue;
+		if (!ps || ps->crtc != crtc || !ps->fb)
+			return -EINVAL;
+		if (!ps->visible)
+			continue;
+		ret = mt6761_rsz_clip(&ps->src, &ps->dst, &layers[i]);
+		if (ret)
+			return ret;
+	}
+
+	ret = mt6761_plan_rsz(layers, cs->mode.hdisplay, cs->mode.vdisplay, false, &plan);
+	if (ret)
+		return ret;
+	ret = mtk_rsz_check_scale(plan.source.w, plan.source.h, plan.lc.w, plan.lc.h, 8);
+	if (ret)
+		return ret;
+	next->rsz = plan;
+	next->rsz_checked = true;
+	return 0;
+}
+
+static void mtk_crtc_stage_rsz(struct mtk_crtc *mtk, struct mtk_crtc_state *next)
+{
+	unsigned int i;
+
+	if (!next->rsz_checked)
+		return;
+
+	for (i = 0; i < 2; i++) {
+		struct mtk_plane_state *ps = to_mtk_plane_state(mtk->planes[i].state);
+		const struct mt6761_roi *local = &next->rsz.local[i];
+
+		if (!local->w)
+			continue;
+		ps->pending.x = local->x;
+		ps->pending.y = local->y;
+		ps->pending.width = local->w;
+		ps->pending.height = local->h;
+		ps->pending.dirty = true;
+	}
+	next->rsz_pending = true;
+}
+
+static int mtk_crtc_apply_rsz(struct mtk_crtc *mtk, struct mtk_crtc_state *next,
+			      struct cmdq_pkt *packet)
+{
+	struct mtk_ddp_comp **path = mtk->ddp_comp;
+	const struct mt6761_roi *src = &next->rsz.source;
+	const struct mt6761_roi *lc = &next->rsz.lc;
+	size_t checkpoint = packet ? packet->cmd_buf_size : 0;
+	int ret;
+
+	if (!next->rsz_pending)
+		return 0;
+	next->rsz_pending = false;
+
+	/* Cold start installs full-frame relay. Reprogram after a modeset,
+	 * a queued operation or an interrupted CPU update.
+	 */
+	if (!packet && mtk->rsz_valid && mtk->rsz_w == src->w && mtk->rsz_h == src->h &&
+	    !memcmp(&mtk->rsz_lc, lc, sizeof(*lc)))
+		return 0;
+	mtk->rsz_valid = false;
+	ret = mtk_ovl_mt6761_config(path[0]->dev, src->w, src->h, 8, true, packet);
+	if (!ret)
+		ret = mtk_rsz_config_scale(path[1]->dev, src->w, src->h, lc->w, lc->h, 8, packet);
+	if (!ret)
+		ret = mtk_ovl_mt6761_config_lc(path[2]->dev, true, lc->x, lc->y,
+					       lc->w, lc->h, packet);
+	if (ret) {
+		if (packet)
+			packet->cmd_buf_size = checkpoint;
+		return ret;
+	}
+	if (!packet) {
+		mtk->rsz_w = src->w;
+		mtk->rsz_h = src->h;
+		mtk->rsz_lc = *lc;
+		mtk->rsz_valid = true;
+	}
+	return 0;
 }
 
 static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
@@ -493,6 +905,13 @@ static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
 	 * working registers in atomic_commit and let the hardware command
 	 * queue update module registers on vblank.
 	 */
+	if (mtk_crtc->f21_scanout && mtk_crtc_apply_rsz(mtk_crtc, state, cmdq_handle)) {
+		/* Never combine a failed ROI change with new fetch geometry. */
+		DRM_ERROR("shared resizer update failed\n");
+		for (i = 0; i < 2; i++)
+			to_mtk_plane_state(mtk_crtc->planes[i].state)->pending.enable = false;
+	}
+
 	if (state->pending_config) {
 		mtk_ddp_comp_config(comp, state->pending_width,
 				    state->pending_height,
@@ -552,6 +971,95 @@ static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
 	}
 }
 
+#if IS_REACHABLE(CONFIG_MTK_CMDQ)
+/*
+ * A 512-word gamma table consumes 4 KiB before synchronization, control
+ * registers or any layer updates. Leave another 12 KiB for these commands.
+ * The final length check is mandatory even for void DDP callbacks.
+ */
+#define MT6761_FRAME_BYTES	(16 * 1024)
+
+static int mt6761_queue_frame(struct mtk_crtc *mtk)
+{
+	struct mbox_chan *chan = mtk->cmdq_client.chan;
+	struct cmdq_pkt *pkt = &mtk->cmdq_handle;
+	struct device *dev = chan->mbox->dev;
+	unsigned long flags;
+	int ret;
+
+	/* Do not recycle an outstanding DMA mapping on flush failure. */
+	ret = mbox_flush(chan, 2000);
+	if (ret < 0)
+		return ret;
+
+	ret = mt6761_reap_color(mtk);
+	if (ret)
+		return ret;
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+
+	dma_sync_single_for_cpu(dev, pkt->pa_base, pkt->buf_size, DMA_TO_DEVICE);
+	pkt->cmd_buf_size = 0;
+	ret = cmdq_pkt_clear_event(pkt, mtk->cmdq_event);
+	if (!ret)
+		ret = cmdq_pkt_wfe(pkt, mtk->cmdq_event, false);
+	if (ret)
+		goto put;
+
+	mtk_crtc_ddp_config(&mtk->base, pkt);
+	/* A failed append advances the size counter beyond the mapping. */
+	if (pkt->cmd_buf_size > pkt->buf_size) {
+		ret = -ENOSPC;
+		goto put;
+	}
+	if (to_mtk_crtc_state(mtk->base.state)->f21_color_pending) {
+		ret = mt6761_color_append_frame(&mtk->f21_color, mtk->ddp_comp[5]->dev,
+						 mtk->ddp_comp[7]->dev, mtk->base.state, pkt);
+		if (ret)
+			goto put;
+	}
+	ret = cmdq_pkt_eoc(pkt);
+	if (ret)
+		goto put;
+
+	dma_sync_single_for_device(dev, pkt->pa_base, pkt->cmd_buf_size, DMA_TO_DEVICE);
+	spin_lock_irqsave(&mtk->config_lock, flags);
+	mtk->config_updating = false;
+	WRITE_ONCE(mtk->f21_inflight, true);
+	mtk->cmdq_vblank_cnt = 3;
+	spin_unlock_irqrestore(&mtk->config_lock, flags);
+
+	ret = mbox_send_message(chan, pkt);
+	if (ret >= 0) {
+		mbox_client_txdone(chan, 0);
+		/* The receive callback owns the PM reference. Only color
+		 * commits need synchronous publication of the staged caches.
+		 */
+		if (!mtk->f21_color.matrix)
+			return 0;
+		wait_event_timeout(mtk->cb_blocking_queue,
+				   !smp_load_acquire(&mtk->f21_inflight),
+				   msecs_to_jiffies(500));
+		ret = mbox_flush(chan, 2000);
+		if (ret < 0)
+			return ret;
+		ret = mt6761_reap_color(mtk);
+		if (!ret)
+			to_mtk_crtc_state(mtk->base.state)->f21_color_pending = false;
+		return ret;
+	}
+	WRITE_ONCE(mtk->f21_inflight, false);
+	mtk->cmdq_vblank_cnt = 0;
+put:
+	mt6761_color_finish_frame(&mtk->f21_color, false);
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
+	return ret;
+}
+#endif
+
 static void mtk_crtc_update_config(struct mtk_crtc *mtk_crtc, bool needs_vblank)
 {
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
@@ -562,6 +1070,9 @@ static void mtk_crtc_update_config(struct mtk_crtc *mtk_crtc, bool needs_vblank)
 	unsigned int pending_planes = 0, pending_async_planes = 0;
 	int i;
 	unsigned long flags;
+
+	if (mtk_crtc->f21_scanout && !mtk_crtc->enabled)
+		return;
 
 	mutex_lock(&mtk_crtc->hw_lock);
 
@@ -592,12 +1103,41 @@ static void mtk_crtc_update_config(struct mtk_crtc *mtk_crtc, bool needs_vblank)
 	if (pending_async_planes)
 		mtk_crtc->pending_async_planes = true;
 
+	/* Count one input per batch, independent of queue completion or vblank. */
+	if (mtk_crtc->f21_primary && (pending_planes || pending_async_planes))
+		mt6761_primary_input(mtk_crtc->f21_primary, ktime_get_ns());
+
+	/* F21 configuration takes sleeping PM and component locks. */
+	if (mtk_crtc->f21_scanout && !priv->data->shadow_register
+#if IS_REACHABLE(CONFIG_MTK_CMDQ)
+	    && !mtk_crtc->cmdq_client.chan
+#endif
+	   ) {
+		if (mtk_crtc->pending_planes || mtk_crtc->pending_async_planes)
+			drm_crtc_wait_one_vblank(crtc);
+		mtk_crtc_ddp_config(crtc, NULL);
+	}
 	if (priv->data->shadow_register) {
 		mtk_mutex_acquire(mtk_crtc->mutex);
 		mtk_crtc_ddp_config(crtc, NULL);
 		mtk_mutex_release(mtk_crtc->mutex);
 	}
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
+	if (mtk_crtc->f21_scanout && mtk_crtc->cmdq_client.chan) {
+		int ret = mt6761_queue_frame(mtk_crtc);
+
+		if (ret) {
+			DRM_ERROR("F21 frame queue failed: %d\n", ret);
+			spin_lock_irqsave(&mtk_crtc->config_lock, flags);
+			mtk_crtc->config_updating = false;
+			if (mtk_crtc->pending_needs_vblank) {
+				mtk_crtc_finish_page_flip(mtk_crtc);
+				mtk_crtc->pending_needs_vblank = false;
+			}
+			spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
+		}
+		goto update_config_out;
+	}
 	if (mtk_crtc->cmdq_client.chan) {
 		mbox_flush(mtk_crtc->cmdq_client.chan, 2000);
 		cmdq_handle->cmd_buf_size = 0;
@@ -647,13 +1187,14 @@ static void mtk_crtc_ddp_irq(void *data)
 	struct mtk_drm_private *priv = crtc->dev->dev_private;
 
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
-	if (!priv->data->shadow_register && !mtk_crtc->cmdq_client.chan)
+	if (!mtk_crtc->f21_scanout && !priv->data->shadow_register &&
+	    !mtk_crtc->cmdq_client.chan)
 		mtk_crtc_ddp_config(crtc, NULL);
 	else if (mtk_crtc->cmdq_vblank_cnt > 0 && --mtk_crtc->cmdq_vblank_cnt == 0)
 		DRM_ERROR("mtk_crtc %d CMDQ execute command timeout!\n",
 			  drm_crtc_index(&mtk_crtc->base));
 #else
-	if (!priv->data->shadow_register)
+	if (!mtk_crtc->f21_scanout && !priv->data->shadow_register)
 		mtk_crtc_ddp_config(crtc, NULL);
 #endif
 	mtk_drm_finish_page_flip(mtk_crtc);
@@ -754,7 +1295,9 @@ void mtk_crtc_plane_disable(struct drm_crtc *crtc, struct drm_plane *plane)
 
 	/* wait for planes to be disabled by CMDQ */
 	wait_event_timeout(mtk_crtc->cb_blocking_queue,
-			   mtk_crtc->cmdq_vblank_cnt == 0,
+			   mtk_crtc->f21_scanout ?
+				   !READ_ONCE(mtk_crtc->f21_inflight) :
+				   mtk_crtc->cmdq_vblank_cnt == 0,
 			   msecs_to_jiffies(500));
 #endif
 }
@@ -779,6 +1322,15 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	DRM_DEBUG_DRIVER("%s %d\n", __func__, crtc->base.id);
 
+	if (mtk_crtc->f21_stop_pending) {
+		ret = mtk_crtc_ddp_hw_fini(mtk_crtc);
+		if (ret) {
+			dev_err(comp->dev, "display drain retry failed: %d\n", ret);
+			return;
+		}
+		mtk_crtc->f21_stop_pending = false;
+		mtk_ddp_comp_power_off(comp);
+	}
 	ret = mtk_ddp_comp_power_on(comp);
 	if (ret < 0) {
 		DRM_DEV_ERROR(comp->dev, "Failed to enable power domain: %d\n", ret);
@@ -794,6 +1346,19 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 	}
 
 	drm_crtc_vblank_on(crtc);
+	mtk_crtc->rsz_valid = false;
+	if (mtk_crtc->f21_scanout) {
+		const struct drm_display_mode *mode = &crtc->state->adjusted_mode;
+		struct mt6761_primary_state primary = {
+			.layers = mtk_crtc->layer_nr,
+			.width = mode->hdisplay,
+			.height = mode->vdisplay,
+			.refresh_centihz = mt6761_primary_centihz(mode->clock, mode->htotal,
+							      mode->vtotal),
+		};
+
+		mt6761_crtc_publish_mode(mtk_crtc, &primary);
+	}
 	mtk_crtc->enabled = true;
 }
 
@@ -807,6 +1372,9 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	DRM_DEBUG_DRIVER("%s %d\n", __func__, crtc->base.id);
 	if (!mtk_crtc->enabled)
 		return;
+
+	if (mtk_crtc->f21_scanout)
+		mt6761_crtc_publish_mode(mtk_crtc, NULL);
 
 	/* Set all pending plane state to disabled */
 	for (i = 0; i < mtk_crtc->layer_nr; i++) {
@@ -824,6 +1392,8 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	/* Wait for planes to be disabled by cmdq */
 	if (mtk_crtc->cmdq_client.chan)
 		wait_event_timeout(mtk_crtc->cb_blocking_queue,
+				   mtk_crtc->f21_scanout ?
+				   !READ_ONCE(mtk_crtc->f21_inflight) :
 				   mtk_crtc->cmdq_vblank_cnt == 0,
 				   msecs_to_jiffies(500));
 #endif
@@ -831,8 +1401,12 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	drm_crtc_wait_one_vblank(crtc);
 
 	drm_crtc_vblank_off(crtc);
-	mtk_crtc_ddp_hw_fini(mtk_crtc);
-	mtk_ddp_comp_power_off(comp);
+	mtk_crtc->f21_stop_pending = !!mtk_crtc_ddp_hw_fini(mtk_crtc);
+	if (mtk_crtc->f21_stop_pending)
+		dev_err(comp->dev, "display drain failed, retaining power and clocks\n");
+	else
+		mtk_ddp_comp_power_off(comp);
+	mtk_crtc_finish_disable(crtc);
 
 	mtk_crtc->enabled = false;
 }
@@ -867,7 +1441,10 @@ static void mtk_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	int i;
 
-	if (crtc->state->color_mgmt_changed)
+	if (mtk_crtc->f21_scanout)
+		mtk_crtc_stage_rsz(mtk_crtc, to_mtk_crtc_state(crtc->state));
+
+	if (!mtk_crtc->f21_scanout && crtc->state->color_mgmt_changed)
 		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
 			mtk_ddp_gamma_set(mtk_crtc->ddp_comp[i], crtc->state);
 			mtk_ddp_ctm_set(mtk_crtc->ddp_comp[i], crtc->state);
@@ -890,6 +1467,7 @@ static const struct drm_crtc_helper_funcs mtk_crtc_helper_funcs = {
 	.mode_fixup	= mtk_crtc_mode_fixup,
 	.mode_set_nofb	= mtk_crtc_mode_set_nofb,
 	.mode_valid	= mtk_crtc_mode_valid,
+	.atomic_check	= mtk_crtc_check_rsz,
 	.atomic_begin	= mtk_crtc_atomic_begin,
 	.atomic_flush	= mtk_crtc_atomic_flush,
 	.atomic_enable	= mtk_crtc_atomic_enable,
@@ -924,9 +1502,24 @@ err_cleanup_crtc:
 	return ret;
 }
 
+/* MT6761 cascades its overlays through a resizer with no memory planes. */
+static bool mtk_crtc_has_rsz_cascade(const struct mtk_crtc *crtc)
+{
+	return crtc->ddp_comp_nr >= 3 &&
+	       crtc->ddp_comp[0]->id == DDP_COMPONENT_OVL_2L0 &&
+	       crtc->ddp_comp[1]->id == DDP_COMPONENT_RSZ0 &&
+	       crtc->ddp_comp[2]->id == DDP_COMPONENT_OVL0;
+}
+
 static int mtk_crtc_num_comp_planes(struct mtk_crtc *mtk_crtc, int comp_idx)
 {
 	struct mtk_ddp_comp *comp;
+
+	if (mtk_crtc_has_rsz_cascade(mtk_crtc)) {
+		if (comp_idx != 0 && comp_idx != 2)
+			return 0;
+		return mtk_ddp_comp_layer_nr(mtk_crtc->ddp_comp[comp_idx]);
+	}
 
 	if (comp_idx > 1)
 		return 0;
@@ -958,20 +1551,28 @@ static int mtk_crtc_init_comp_planes(struct drm_device *drm_dev,
 				     struct mtk_crtc *mtk_crtc,
 				     int comp_idx, int pipe)
 {
+	bool cascade = mtk_crtc_has_rsz_cascade(mtk_crtc);
 	int num_planes = mtk_crtc_num_comp_planes(mtk_crtc, comp_idx);
 	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[comp_idx];
+	unsigned int total = num_planes;
 	int i, ret;
+
+	/* The cursor is the last physical plane across both overlays. */
+	if (cascade)
+		total = mtk_crtc_num_comp_planes(mtk_crtc, 0) +
+			mtk_crtc_num_comp_planes(mtk_crtc, 2);
 
 	for (i = 0; i < num_planes; i++) {
 		ret = mtk_plane_init(drm_dev,
 				&mtk_crtc->planes[mtk_crtc->layer_nr],
 				BIT(pipe),
-				mtk_crtc_plane_type(mtk_crtc->layer_nr, num_planes),
+				mtk_crtc_plane_type(mtk_crtc->layer_nr, total),
 				mtk_ddp_comp_supported_rotations(comp),
 				mtk_ddp_comp_get_blend_modes(comp),
 				mtk_ddp_comp_get_formats(comp),
 				mtk_ddp_comp_get_num_formats(comp),
-				mtk_ddp_comp_is_afbc_supported(comp), i);
+				mtk_ddp_comp_is_afbc_supported(comp),
+				cascade ? mtk_crtc->layer_nr : i);
 		if (ret)
 			return ret;
 
@@ -1048,6 +1649,12 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 
 	mtk_crtc->mmsys_dev = priv->mmsys_dev;
 	mtk_crtc->ddp_comp_nr = path_len;
+	mtk_crtc->f21_scanout = path_len >= 4 &&
+		path[0] == DDP_COMPONENT_OVL_2L0 && path[1] == DDP_COMPONENT_RSZ0 &&
+		path[2] == DDP_COMPONENT_OVL0 && path[3] == DDP_COMPONENT_RDMA0 &&
+		priv->ddp_comp[path[0]].dev &&
+		of_device_is_compatible(priv->ddp_comp[path[0]].dev->of_node,
+					"mediatek,mt6761-disp-ovl-2l");
 	mtk_crtc->ddp_comp = devm_kcalloc(dev,
 					  mtk_crtc->ddp_comp_nr + (conn_routes ? 1 : 0),
 					  sizeof(*mtk_crtc->ddp_comp),
@@ -1143,7 +1750,7 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 		} else {
 			ret = cmdq_pkt_create(&mtk_crtc->cmdq_client,
 					      &mtk_crtc->cmdq_handle,
-					      PAGE_SIZE);
+					      mtk_crtc->f21_scanout ? MT6761_FRAME_BYTES : PAGE_SIZE);
 			if (ret) {
 				dev_dbg(dev, "mtk_crtc %d failed to create cmdq packet\n",
 					drm_crtc_index(&mtk_crtc->base));

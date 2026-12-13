@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2015 MediaTek Inc.
+ * MT6761 adaptation Copyright 2026 alltechdev.
  */
 
 #include <drm/drm_blend.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_gem.h>
 
 #include <linux/clk.h>
 #include <linux/component.h>
 #include <linux/module.h>
+#include <linux/iopoll.h>
+#include <linux/mailbox_client.h>
+#include <linux/mailbox/mtk-cmdq-mailbox.h>
+#include <linux/mutex.h>
+#include <linux/spinlock.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -19,6 +26,9 @@
 #include "mtk_ddp_comp.h"
 #include "mtk_disp_drv.h"
 #include "mtk_drm_drv.h"
+#include "mtk_gem.h"
+#include "mt6761_ovl_math.h"
+#include "mtk_disp_ovl_mt6761.h"
 
 #define DISP_REG_OVL_INTEN			0x0004
 #define OVL_FME_CPL_INT					BIT(1)
@@ -29,7 +39,7 @@
 #define DISP_REG_OVL_DATAPATH_CON		0x0024
 #define OVL_LAYER_SMI_ID_EN				BIT(0)
 #define OVL_BGCLR_SEL_IN				BIT(2)
-#define OVL_LAYER_AFBC_EN(n)				BIT(4+n)
+#define OVL_LAYER_AFBC_EN(n)				BIT(4 + (n))
 #define DISP_REG_OVL_ROI_BGCLR			0x0028
 #define DISP_REG_OVL_SRC_CON			0x002c
 #define DISP_REG_OVL_CON(n)			(0x0030 + 0x20 * (n))
@@ -62,7 +72,7 @@
 /* OVL_CON_RGB_SWAP works only if OVL_CON_CLRFMT_MAN is enabled */
 #define OVL_CON_RGB_SWAP	BIT(25)
 
-#define OVL_CON_CLRFMT_RGB	(1 << 12)
+#define OVL_CON_CLRFMT_RGB	BIT(12)
 #define OVL_CON_CLRFMT_ARGB8888	(2 << 12)
 #define OVL_CON_CLRFMT_RGBA8888	(3 << 12)
 #define OVL_CON_CLRFMT_ABGR8888	(OVL_CON_CLRFMT_ARGB8888 | OVL_CON_BYTE_SWAP)
@@ -139,10 +149,22 @@ static const u32 mt8195_formats[] = {
 	DRM_FORMAT_YUYV,
 };
 
+static const u32 mt6761_formats[] = {
+	DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_RGBX8888, DRM_FORMAT_RGBA8888,
+	DRM_FORMAT_BGRX8888, DRM_FORMAT_BGRA8888,
+	DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888,
+	DRM_FORMAT_RGB888, DRM_FORMAT_BGR888,
+	DRM_FORMAT_RGB565, DRM_FORMAT_BGR565,
+	DRM_FORMAT_UYVY, DRM_FORMAT_VYUY,
+	DRM_FORMAT_YUYV, DRM_FORMAT_YVYU,
+};
+
 struct mtk_disp_ovl_data {
 	unsigned int addr;
 	unsigned int gmc_bits;
 	unsigned int layer_nr;
+	bool mt6761;
 	bool fmt_rgb565_is_0;
 	bool smi_id_en;
 	bool supports_afbc;
@@ -158,6 +180,18 @@ struct mtk_disp_ovl_data {
  * @data: platform data
  */
 struct mtk_disp_ovl {
+	struct device *dev;
+	/* lock owns PM/clocks/programming; IRQ only takes irq_lock, never lock. */
+	struct mutex lock;
+	/* Protects callbacks, error accounting, running and vblank INTEN. */
+	spinlock_t irq_lock;
+	unsigned int users;
+	unsigned int error_irqs;
+	int irq;
+	bool irq_enabled;
+	bool running;
+	bool vblank_enabled;
+	bool cmdq_valid;
 	struct drm_crtc			*crtc;
 	struct clk			*clk;
 	void __iomem			*regs;
@@ -167,9 +201,40 @@ struct mtk_disp_ovl {
 	void				*vblank_cb_data;
 };
 
+#include "mt6761_ovl_impl.h"
+
 static irqreturn_t mtk_disp_ovl_irq_handler(int irq, void *dev_id)
 {
 	struct mtk_disp_ovl *priv = dev_id;
+
+	if (priv->data->mt6761) {
+		void (*callback)(void *data);
+		void *callback_data;
+		unsigned long flags;
+		u32 status;
+
+		spin_lock_irqsave(&priv->irq_lock, flags);
+		status = readl(priv->regs + DISP_REG_OVL_INTSTA);
+		if (!status) {
+			spin_unlock_irqrestore(&priv->irq_lock, flags);
+			return IRQ_NONE;
+		}
+		/* Stock status is write-zero-to-clear; preserve newly set bits. */
+		writel(~status, priv->regs + DISP_REG_OVL_INTSTA);
+		/* The other OVL can latch frame completion on an unrelated IRQ. */
+		callback = NULL;
+		if (priv->running && (status & OVL_FME_CPL_INT) &&
+		    (readl(priv->regs + DISP_REG_OVL_INTEN) & OVL_FME_CPL_INT))
+			callback = priv->vblank_cb;
+		callback_data = priv->vblank_cb_data;
+		if (status & MT6761_OVL_ERROR_IRQ)
+			priv->error_irqs++;
+		spin_unlock_irqrestore(&priv->irq_lock, flags);
+		/* DRM may disable vblank here. Never take vbl_lock under irq_lock. */
+		if (callback)
+			callback(callback_data);
+		return IRQ_HANDLED;
+	}
 
 	/* Clear frame completion interrupt */
 	writel(0x0, priv->regs + DISP_REG_OVL_INTSTA);
@@ -188,6 +253,23 @@ void mtk_ovl_register_vblank_cb(struct device *dev,
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
 
+	if (ovl->data->mt6761) {
+		unsigned long flags;
+
+		mutex_lock(&ovl->lock);
+		spin_lock_irqsave(&ovl->irq_lock, flags);
+		ovl->vblank_cb = NULL;
+		ovl->vblank_cb_data = NULL;
+		spin_unlock_irqrestore(&ovl->irq_lock, flags);
+		synchronize_irq(ovl->irq);
+		spin_lock_irqsave(&ovl->irq_lock, flags);
+		ovl->vblank_cb_data = vblank_cb_data;
+		ovl->vblank_cb = vblank_cb;
+		spin_unlock_irqrestore(&ovl->irq_lock, flags);
+		mutex_unlock(&ovl->lock);
+		return;
+	}
+
 	ovl->vblank_cb = vblank_cb;
 	ovl->vblank_cb_data = vblank_cb_data;
 }
@@ -195,6 +277,11 @@ void mtk_ovl_register_vblank_cb(struct device *dev,
 void mtk_ovl_unregister_vblank_cb(struct device *dev)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+
+	if (ovl->data->mt6761) {
+		mtk_ovl_register_vblank_cb(dev, NULL, NULL);
+		return;
+	}
 
 	ovl->vblank_cb = NULL;
 	ovl->vblank_cb_data = NULL;
@@ -204,6 +291,11 @@ void mtk_ovl_enable_vblank(struct device *dev)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
 
+	if (ovl->data->mt6761) {
+		mt6761_ovl_vblank(ovl, true);
+		return;
+	}
+
 	writel(0x0, ovl->regs + DISP_REG_OVL_INTSTA);
 	writel_relaxed(OVL_FME_CPL_INT, ovl->regs + DISP_REG_OVL_INTEN);
 }
@@ -211,6 +303,11 @@ void mtk_ovl_enable_vblank(struct device *dev)
 void mtk_ovl_disable_vblank(struct device *dev)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+
+	if (ovl->data->mt6761) {
+		mt6761_ovl_vblank(ovl, false);
+		return;
+	}
 
 	writel_relaxed(0x0, ovl->regs + DISP_REG_OVL_INTEN);
 }
@@ -247,6 +344,9 @@ int mtk_ovl_clk_enable(struct device *dev)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
 
+	if (ovl->data->mt6761)
+		return mt6761_ovl_clock_enable(ovl);
+
 	return clk_prepare_enable(ovl->clk);
 }
 
@@ -254,12 +354,25 @@ void mtk_ovl_clk_disable(struct device *dev)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
 
+	if (ovl->data->mt6761) {
+		mt6761_ovl_clock_disable(ovl);
+		return;
+	}
+
 	clk_disable_unprepare(ovl->clk);
 }
 
 void mtk_ovl_start(struct device *dev)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+
+	if (ovl->data->mt6761) {
+		int error = mt6761_ovl_start_stop(ovl, true);
+
+		if (error)
+			dev_err_ratelimited(dev, "OVL start/stop rejected (%d)\n", error);
+		return;
+	}
 
 	if (ovl->data->smi_id_en) {
 		unsigned int reg;
@@ -274,6 +387,14 @@ void mtk_ovl_start(struct device *dev)
 void mtk_ovl_stop(struct device *dev)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+
+	if (ovl->data->mt6761) {
+		int error = mt6761_ovl_start_stop(ovl, false);
+
+		if (error)
+			dev_err_ratelimited(dev, "OVL start/stop rejected (%d)\n", error);
+		return;
+	}
 
 	writel_relaxed(0x0, ovl->regs + DISP_REG_OVL_EN);
 	if (ovl->data->smi_id_en) {
@@ -316,6 +437,14 @@ void mtk_ovl_config(struct device *dev, unsigned int w,
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
 
+	if (ovl->data->mt6761) {
+		int error = mtk_ovl_mt6761_config(dev, w, h, bpc, true, cmdq_pkt);
+
+		if (error)
+			dev_err_ratelimited(dev, "OVL configuration rejected (%d)\n", error);
+		return;
+	}
+
 	if (w != 0 && h != 0)
 		mtk_ddp_write_relaxed(cmdq_pkt, h << 16 | w, &ovl->cmdq_reg, ovl->regs,
 				      DISP_REG_OVL_ROI_SIZE);
@@ -349,6 +478,58 @@ int mtk_ovl_layer_check(struct device *dev, unsigned int idx,
 {
 	struct drm_plane_state *state = &mtk_state->base;
 
+	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+
+	if (ovl->data->mt6761) {
+		const struct drm_framebuffer *fb = state->fb;
+		const struct mtk_gem_obj *gem;
+		struct mt6761_ovl_geometry geometry;
+		struct mt6761_ovl_window window;
+		u32 width, height, sx, sy;
+		unsigned int i;
+		int error;
+
+		if (idx >= ovl->data->layer_nr)
+			return -EINVAL;
+		if (!fb || !state->crtc)
+			return 0;
+		if (fb->modifier != DRM_FORMAT_MOD_LINEAR || fb->format->num_planes != 1 ||
+		    (state->src_x | state->src_y | state->src_w | state->src_h) & 0xffff)
+			return -EINVAL;
+		for (i = 0; i < ARRAY_SIZE(mt6761_formats); i++)
+			if (mt6761_formats[i] == fb->format->format)
+				break;
+		if (i == ARRAY_SIZE(mt6761_formats))
+			return -EINVAL;
+		width = state->src_w >> 16;
+		height = state->src_h >> 16;
+		sx = state->src_x >> 16;
+		sy = state->src_y >> 16;
+		if (sx > fb->width || sy > fb->height || width > fb->width - sx ||
+		    height > fb->height - sy)
+			return -EINVAL;
+		if (!fb->obj[0])
+			return -EINVAL;
+		gem = to_mtk_gem_obj(fb->obj[0]);
+		if (gem->dma_addr > 0xffffffffULL)
+			return -ERANGE;
+		geometry = (struct mt6761_ovl_geometry) {
+			.addr = gem->dma_addr + fb->offsets[0] + (u64)sy * fb->pitches[0] +
+				(u64)sx * fb->format->cpp[0],
+			.pitch = fb->pitches[0], .width = width, .height = height,
+			.source_x = sx, .cpp = fb->format->cpp[0],
+			.rotation = state->rotation, .yuv = fb->format->is_yuv,
+		};
+		if (fb->format->is_yuv && mt6761_ovl_yuv_matrix(state) < 0)
+			return -EINVAL;
+		error = mt6761_ovl_check_geometry(&geometry, &window);
+		if (error)
+			return error;
+		if (window.start < gem->dma_addr || window.end < gem->dma_addr ||
+		    (u64)window.end - gem->dma_addr >= fb->obj[0]->size)
+			return -ERANGE;
+	}
+
 	/* check if any unsupported rotation is set */
 	if (state->rotation & ~mtk_ovl_supported_rotations(dev))
 		return -EINVAL;
@@ -373,6 +554,14 @@ void mtk_ovl_layer_on(struct device *dev, unsigned int idx,
 	unsigned int gmc_value;
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
 
+	if (ovl->data->mt6761) {
+		int error = mt6761_ovl_layer_switch(ovl, idx, true, cmdq_pkt);
+
+		if (error)
+			dev_err_ratelimited(dev, "OVL layer switch rejected (%d)\n", error);
+		return;
+	}
+
 	mtk_ddp_write(cmdq_pkt, 0x1, &ovl->cmdq_reg, ovl->regs,
 		      DISP_REG_OVL_RDMA_CTRL(idx));
 	gmc_thrshd_l = GMC_THRESHOLD_LOW >>
@@ -394,6 +583,14 @@ void mtk_ovl_layer_off(struct device *dev, unsigned int idx,
 		       struct cmdq_pkt *cmdq_pkt)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+
+	if (ovl->data->mt6761) {
+		int error = mt6761_ovl_layer_switch(ovl, idx, false, cmdq_pkt);
+
+		if (error)
+			dev_err_ratelimited(dev, "OVL layer switch rejected (%d)\n", error);
+		return;
+	}
 
 	mtk_ddp_write_mask(cmdq_pkt, 0, &ovl->cmdq_reg, ovl->regs,
 			   DISP_REG_OVL_SRC_CON, BIT(idx));
@@ -460,8 +657,12 @@ static unsigned int mtk_ovl_fmt_convert(struct mtk_disp_ovl *ovl,
 		return blend_mode == DRM_MODE_BLEND_COVERAGE ?
 		       OVL_CON_CLRFMT_ABGR8888 :
 		       OVL_CON_CLRFMT_PABGR8888;
+	case DRM_FORMAT_VYUY:
+		return OVL_CON_CLRFMT_UYVY | OVL_CON_BYTE_SWAP | OVL_CON_MTX_YUV_TO_RGB;
 	case DRM_FORMAT_UYVY:
 		return OVL_CON_CLRFMT_UYVY | OVL_CON_MTX_YUV_TO_RGB;
+	case DRM_FORMAT_YVYU:
+		return OVL_CON_CLRFMT_YUYV | OVL_CON_BYTE_SWAP | OVL_CON_MTX_YUV_TO_RGB;
 	case DRM_FORMAT_YUYV:
 		return OVL_CON_CLRFMT_YUYV | OVL_CON_MTX_YUV_TO_RGB;
 	}
@@ -505,6 +706,14 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 	unsigned int blend_mode = state->base.pixel_blend_mode;
 	unsigned int ignore_pixel_alpha = 0;
 	unsigned int con;
+
+	if (ovl->data->mt6761) {
+		int error = mtk_ovl_mt6761_layer_config(dev, idx, state, cmdq_pkt);
+
+		if (error)
+			dev_err_ratelimited(dev, "OVL layer configuration rejected (%d)\n", error);
+		return;
+	}
 
 	if (!pending->enable) {
 		mtk_ovl_layer_off(dev, idx, cmdq_pkt);
@@ -576,6 +785,17 @@ void mtk_ovl_bgclr_in_on(struct device *dev)
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
 	unsigned int reg;
 
+	if (ovl->data->mt6761) {
+		struct mt6761_ovl_program p = {};
+		int error;
+
+		mt6761_ovl_add(&p, DISP_REG_OVL_DATAPATH_CON, OVL_BGCLR_SEL_IN, OVL_BGCLR_SEL_IN);
+		error = mt6761_ovl_apply(ovl, &p, NULL);
+		if (error)
+			dev_err_ratelimited(dev, "OVL cascade rejected (%d)\n", error);
+		return;
+	}
+
 	reg = readl(ovl->regs + DISP_REG_OVL_DATAPATH_CON);
 	reg = reg | OVL_BGCLR_SEL_IN;
 	writel(reg, ovl->regs + DISP_REG_OVL_DATAPATH_CON);
@@ -585,6 +805,17 @@ void mtk_ovl_bgclr_in_off(struct device *dev)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
 	unsigned int reg;
+
+	if (ovl->data->mt6761) {
+		struct mt6761_ovl_program p = {};
+		int error;
+
+		mt6761_ovl_add(&p, DISP_REG_OVL_DATAPATH_CON, 0, OVL_BGCLR_SEL_IN);
+		error = mt6761_ovl_apply(ovl, &p, NULL);
+		if (error)
+			dev_err_ratelimited(dev, "OVL cascade rejected (%d)\n", error);
+		return;
+	}
 
 	reg = readl(ovl->regs + DISP_REG_OVL_DATAPATH_CON);
 	reg = reg & ~OVL_BGCLR_SEL_IN;
@@ -633,15 +864,25 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 				     "failed to ioremap ovl\n");
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	ret = cmdq_dev_get_client_reg(dev, &priv->cmdq_reg, 0);
+	if (ret == -EPROBE_DEFER)
+		return ret;
+	priv->cmdq_valid = !ret;
 	if (ret)
 		dev_dbg(dev, "get mediatek,gce-client-reg fail!\n");
 #endif
 
 	priv->data = of_device_get_match_data(dev);
+	priv->dev = dev;
+	priv->irq = irq;
+	mutex_init(&priv->lock);
+	spin_lock_init(&priv->irq_lock);
+	if (priv->data->mt6761 && !dev->pm_domain)
+		return dev_err_probe(dev, -EPROBE_DEFER, "OVL power domain is not attached\n");
 	platform_set_drvdata(pdev, priv);
 
 	ret = devm_request_irq(dev, irq, mtk_disp_ovl_irq_handler,
-			       IRQF_TRIGGER_NONE, dev_name(dev), priv);
+			       priv->data->mt6761 ? IRQF_NO_AUTOEN : IRQF_TRIGGER_NONE,
+			       dev_name(dev), priv);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "Failed to request irq %d\n", irq);
 
@@ -658,7 +899,14 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 
 static void mtk_disp_ovl_remove(struct platform_device *pdev)
 {
+	struct mtk_disp_ovl *ovl = platform_get_drvdata(pdev);
+
 	component_del(&pdev->dev, &mtk_disp_ovl_component_ops);
+	if (ovl->data->mt6761) {
+		mtk_ovl_unregister_vblank_cb(&pdev->dev);
+		while (ovl->users)
+			mt6761_ovl_clock_disable(ovl);
+	}
 	pm_runtime_disable(&pdev->dev);
 }
 
@@ -739,7 +987,40 @@ static const struct mtk_disp_ovl_data mt8195_ovl_driver_data = {
 	.supports_clrfmt_ext = true,
 };
 
+/* The compiled F21 rounded-corner layout reserves OVL0 physical slot3. */
+static const struct mtk_disp_ovl_data mt6761_ovl_driver_data = {
+	.addr = DISP_REG_OVL_ADDR_MT8173,
+	.gmc_bits = 10,
+	.layer_nr = 3,
+	.mt6761 = true,
+	.fmt_rgb565_is_0 = true,
+	.smi_id_en = true,
+	.blend_modes = BIT(DRM_MODE_BLEND_PREMULTI) |
+		       BIT(DRM_MODE_BLEND_COVERAGE) |
+		       BIT(DRM_MODE_BLEND_PIXEL_NONE),
+	.formats = mt6761_formats,
+	.num_formats = ARRAY_SIZE(mt6761_formats),
+};
+
+static const struct mtk_disp_ovl_data mt6761_ovl_2l_driver_data = {
+	.addr = DISP_REG_OVL_ADDR_MT8173,
+	.gmc_bits = 10,
+	.layer_nr = 2,
+	.mt6761 = true,
+	.fmt_rgb565_is_0 = true,
+	.smi_id_en = true,
+	.blend_modes = BIT(DRM_MODE_BLEND_PREMULTI) |
+		       BIT(DRM_MODE_BLEND_COVERAGE) |
+		       BIT(DRM_MODE_BLEND_PIXEL_NONE),
+	.formats = mt6761_formats,
+	.num_formats = ARRAY_SIZE(mt6761_formats),
+};
+
 static const struct of_device_id mtk_disp_ovl_driver_dt_match[] = {
+	{ .compatible = "mediatek,mt6761-disp-ovl",
+	  .data = &mt6761_ovl_driver_data },
+	{ .compatible = "mediatek,mt6761-disp-ovl-2l",
+	  .data = &mt6761_ovl_2l_driver_data },
 	{ .compatible = "mediatek,mt2701-disp-ovl",
 	  .data = &mt2701_ovl_driver_data},
 	{ .compatible = "mediatek,mt8173-disp-ovl",

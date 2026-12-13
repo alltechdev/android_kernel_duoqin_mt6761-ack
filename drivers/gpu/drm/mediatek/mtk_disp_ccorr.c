@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2021 MediaTek Inc.
+ * MT6761 adaptation Copyright 2026 alltechdev.
  */
 
 #include <linux/clk.h>
 #include <linux/component.h>
 #include <linux/module.h>
+#include <linux/math64.h>
+#include <linux/notifier.h>
+#include <linux/rcupdate.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/wait.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
@@ -14,6 +21,9 @@
 #include "mtk_ddp_comp.h"
 #include "mtk_disp_drv.h"
 #include "mtk_drm_drv.h"
+#include "mt6761_color.h"
+#include "mt6761_color_math.h"
+#include "mt6761_color_io.h"
 
 #define DISP_CCORR_EN				0x0000
 #define CCORR_EN					BIT(0)
@@ -31,18 +41,34 @@
 
 struct mtk_disp_ccorr_data {
 	u32 matrix_bits;
+	bool mt6761;
 };
 
+struct mt6761_ccorr_state;
+
 struct mtk_disp_ccorr {
+	struct mt6761_ccorr_state __rcu *f21;
+	bool cmdq_valid;
 	struct clk *clk;
 	void __iomem *regs;
 	struct cmdq_client_reg cmdq_reg;
 	const struct mtk_disp_ccorr_data	*data;
 };
 
+#include "mt6761_picture.h"
+#include "mt6761_ccorr_impl.h"
+
+int mtk_ccorr_mt6761_run(struct device *dev, bool start)
+{
+	return mt6761_ccorr_start_stop(dev, start);
+}
+
 int mtk_ccorr_clk_enable(struct device *dev)
 {
 	struct mtk_disp_ccorr *ccorr = dev_get_drvdata(dev);
+
+	if (ccorr->data->mt6761)
+		return mt6761_ccorr_clock_enable(dev);
 
 	return clk_prepare_enable(ccorr->clk);
 }
@@ -51,14 +77,30 @@ void mtk_ccorr_clk_disable(struct device *dev)
 {
 	struct mtk_disp_ccorr *ccorr = dev_get_drvdata(dev);
 
+	if (ccorr->data->mt6761) {
+		int error = mtk_ccorr_mt6761_clock_disable(dev);
+
+		if (error)
+			dev_err_ratelimited(dev, "CCORR clock release rejected (%d)\n", error);
+		return;
+	}
+
 	clk_disable_unprepare(ccorr->clk);
 }
 
 void mtk_ccorr_config(struct device *dev, unsigned int w,
-			     unsigned int h, unsigned int vrefresh,
+		      unsigned int h, unsigned int vrefresh,
 			     unsigned int bpc, struct cmdq_pkt *cmdq_pkt)
 {
 	struct mtk_disp_ccorr *ccorr = dev_get_drvdata(dev);
+
+	if (ccorr->data->mt6761) {
+		int error = mtk_ccorr_mt6761_config(dev, w, h, cmdq_pkt);
+
+		if (error)
+			dev_err_ratelimited(dev, "CCORR config rejected (%d)\n", error);
+		return;
+	}
 
 	mtk_ddp_write(cmdq_pkt, w << 16 | h, &ccorr->cmdq_reg, ccorr->regs,
 		      DISP_CCORR_SIZE);
@@ -70,12 +112,28 @@ void mtk_ccorr_start(struct device *dev)
 {
 	struct mtk_disp_ccorr *ccorr = dev_get_drvdata(dev);
 
+	if (ccorr->data->mt6761) {
+		int error = mt6761_ccorr_start_stop(dev, true);
+
+		if (error)
+			dev_err_ratelimited(dev, "CCORR start/stop rejected (%d)\n", error);
+		return;
+	}
+
 	writel(CCORR_EN, ccorr->regs + DISP_CCORR_EN);
 }
 
 void mtk_ccorr_stop(struct device *dev)
 {
 	struct mtk_disp_ccorr *ccorr = dev_get_drvdata(dev);
+
+	if (ccorr->data->mt6761) {
+		int error = mt6761_ccorr_start_stop(dev, false);
+
+		if (error)
+			dev_err_ratelimited(dev, "CCORR start/stop rejected (%d)\n", error);
+		return;
+	}
 
 	writel_relaxed(0x0, ccorr->regs + DISP_CCORR_EN);
 }
@@ -86,10 +144,23 @@ void mtk_ccorr_ctm_set(struct device *dev, struct drm_crtc_state *state)
 	struct drm_property_blob *blob = state->ctm;
 	struct drm_color_ctm *ctm;
 	const u64 *input;
-	uint16_t coeffs[9] = { 0 };
+	u16 coeffs[9] = { 0 };
 	int i;
 	struct cmdq_pkt *cmdq_pkt = NULL;
 	u32 matrix_bits = ccorr->data->matrix_bits;
+
+	if (ccorr->data->mt6761) {
+		struct mtk_ccorr_mt6761_update *update;
+		int error = mtk_ccorr_mt6761_prepare(dev, state, &update);
+
+		if (!error) {
+			error = mtk_ccorr_mt6761_append(update, NULL);
+			mtk_ccorr_mt6761_complete(update, !error);
+		}
+		if (error)
+			dev_err_ratelimited(dev, "CCORR CTM rejected (%d)\n", error);
+		return;
+	}
 
 	if (!blob)
 		return;
@@ -132,6 +203,8 @@ static int mtk_disp_ccorr_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct mtk_disp_ccorr *priv;
+	struct mt6761_ccorr_state *f21 = NULL;
+	bool runtime_enabled = false;
 	int ret;
 
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
@@ -150,23 +223,77 @@ static int mtk_disp_ccorr_probe(struct platform_device *pdev)
 
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	ret = cmdq_dev_get_client_reg(dev, &priv->cmdq_reg, 0);
+	if (ret == -EPROBE_DEFER)
+		return ret;
+	priv->cmdq_valid = !ret;
 	if (ret)
 		dev_dbg(dev, "get mediatek,gce-client-reg fail!\n");
 #endif
 
 	priv->data = of_device_get_match_data(dev);
-	platform_set_drvdata(pdev, priv);
+	if (priv->data->mt6761) {
+		struct resource *resource = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+		int irq;
 
+		if (!dev->pm_domain)
+			return dev_err_probe(dev, -EPROBE_DEFER,
+					     "CCORR power domain is not attached\n");
+		if (!resource || resource_size(resource) < 0x1000)
+			return -EINVAL;
+		f21 = mt6761_ccorr_create(dev, priv->clk, priv->regs);
+		if (!f21)
+			return -ENOMEM;
+		f21->io.cmdq = priv->cmdq_reg;
+		f21->io.cmdq_valid = priv->cmdq_valid;
+		irq = platform_get_irq(pdev, 0);
+		if (irq < 0) {
+			ret = irq;
+			goto free_state;
+		}
+		f21->io.irq = irq;
+		ret = devm_request_irq(dev, irq, mt6761_ccorr_irq, IRQF_NO_AUTOEN,
+				       dev_name(dev), f21);
+		if (ret)
+			goto free_state;
+		rcu_assign_pointer(priv->f21, f21);
+		pm_runtime_enable(dev);
+		runtime_enabled = true;
+	}
+	if (f21)
+		rcu_assign_pointer(dev->driver_data, priv);
+	else
+		platform_set_drvdata(pdev, priv);
 	ret = component_add(dev, &mtk_disp_ccorr_component_ops);
-	if (ret)
+	if (ret) {
+		if (f21) {
+			RCU_INIT_POINTER(priv->f21, NULL);
+			WRITE_ONCE(dev->driver_data, NULL);
+			synchronize_rcu();
+			goto free_state;
+		}
 		return dev_err_probe(dev, ret, "Failed to add component\n");
-
+	}
 	return 0;
+free_state:
+	mt6761_ccorr_remove_state(f21);
+	if (runtime_enabled)
+		pm_runtime_disable(dev);
+	return ret;
 }
 
 static void mtk_disp_ccorr_remove(struct platform_device *pdev)
 {
+	struct mtk_disp_ccorr *priv = platform_get_drvdata(pdev);
+	struct mt6761_ccorr_state *f21 = rcu_access_pointer(priv->f21);
+
 	component_del(&pdev->dev, &mtk_disp_ccorr_component_ops);
+	if (f21) {
+		RCU_INIT_POINTER(priv->f21, NULL);
+		WRITE_ONCE(pdev->dev.driver_data, NULL);
+		synchronize_rcu();
+		mt6761_ccorr_remove_state(f21);
+		pm_runtime_disable(&pdev->dev);
+	}
 }
 
 static const struct mtk_disp_ccorr_data mt8183_ccorr_driver_data = {
@@ -177,7 +304,14 @@ static const struct mtk_disp_ccorr_data mt8192_ccorr_driver_data = {
 	.matrix_bits = 11,
 };
 
+static const struct mtk_disp_ccorr_data mt6761_ccorr_driver_data = {
+	.matrix_bits = 10,
+	.mt6761 = true,
+};
+
 static const struct of_device_id mtk_disp_ccorr_driver_dt_match[] = {
+	{ .compatible = "mediatek,mt6761-disp-ccorr",
+	  .data = &mt6761_ccorr_driver_data },
 	{ .compatible = "mediatek,mt8183-disp-ccorr",
 	  .data = &mt8183_ccorr_driver_data},
 	{ .compatible = "mediatek,mt8192-disp-ccorr",

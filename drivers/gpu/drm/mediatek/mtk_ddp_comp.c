@@ -14,9 +14,11 @@
 #include <linux/soc/mediatek/mtk-cmdq.h>
 #include <drm/drm_print.h>
 
+#include "mt6761_dither_io.h"
 #include "mtk_crtc.h"
 #include "mtk_ddp_comp.h"
 #include "mtk_disp_drv.h"
+#include "mtk_disp_rsz.h"
 #include "mtk_drm_drv.h"
 #include "mtk_plane.h"
 
@@ -63,6 +65,7 @@
 struct mtk_ddp_comp_dev {
 	struct clk *clk;
 	void __iomem *regs;
+	struct mt6761_dither dither;
 	struct cmdq_client_reg cmdq_reg;
 };
 
@@ -294,6 +297,63 @@ static const struct mtk_ddp_comp_funcs ddp_color = {
 	.start = mtk_color_start,
 };
 
+static int mtk_dither_f21_clk_enable(struct device *dev)
+{
+	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
+	int ret;
+
+	if (priv->dither.powered)
+		return -EBUSY;
+	ret = clk_prepare_enable(priv->clk);
+	if (ret)
+		return ret;
+	priv->dither.powered = true;
+	priv->dither.needs_config = true;
+	return 0;
+}
+
+static void mtk_dither_f21_clk_disable(struct device *dev)
+{
+	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
+
+	if (WARN_ON(!priv->dither.powered || priv->dither.pending))
+		return;
+	priv->dither.powered = false;
+	clk_disable_unprepare(priv->clk);
+}
+
+static void mtk_dither_f21_stop(struct device *dev)
+{
+	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
+	void __iomem *en = priv->regs + DISP_REG_DITHER_EN;
+
+	if (WARN_ON(!priv->dither.powered || priv->dither.pending))
+		return;
+	writel(readl(en) & ~DITHER_EN, en);
+	readl(en);
+	priv->dither.needs_config = true;
+}
+
+static const struct mtk_ddp_comp_funcs ddp_dither_f21 = {
+	.clk_enable = mtk_dither_f21_clk_enable,
+	.clk_disable = mtk_dither_f21_clk_disable,
+	.stop = mtk_dither_f21_stop,
+};
+
+/* Cold modeset, after the shared display power domain and clocks are on. */
+int mtk_dither_prepare_f21(struct mtk_ddp_comp *comp, u32 width, u32 height, u32 bpc)
+{
+	struct mtk_ddp_comp_dev *priv;
+
+	if (comp->funcs != &ddp_dither_f21 || !comp->dev)
+		return -ENODEV;
+	if (bpc != 8)
+		return -EOPNOTSUPP;
+	priv = dev_get_drvdata(comp->dev);
+	return mt6761_dither_submit(&priv->dither, priv->regs, &priv->cmdq_reg, NULL,
+				    MT6761_DITHER_CONFIG, width, height, 24, false);
+}
+
 static const struct mtk_ddp_comp_funcs ddp_dither = {
 	.clk_enable = mtk_ddp_clk_enable,
 	.clk_disable = mtk_ddp_clk_disable,
@@ -377,6 +437,14 @@ static const struct mtk_ddp_comp_funcs ddp_postmask = {
 	.stop = mtk_postmask_stop,
 };
 
+static const struct mtk_ddp_comp_funcs ddp_rsz = {
+	.clk_enable = mtk_rsz_clk_enable,
+	.clk_disable = mtk_rsz_clk_disable,
+	.config = mtk_rsz_config,
+	.start = mtk_rsz_start,
+	.stop = mtk_rsz_stop,
+};
+
 static const struct mtk_ddp_comp_funcs ddp_rdma = {
 	.clk_enable = mtk_rdma_clk_enable,
 	.clk_disable = mtk_rdma_clk_disable,
@@ -441,6 +509,7 @@ static const char * const mtk_ddp_comp_stem[MTK_DDP_COMP_TYPE_MAX] = {
 	[MTK_DISP_POSTMASK] = "postmask",
 	[MTK_DISP_PWM] = "pwm",
 	[MTK_DISP_RDMA] = "rdma",
+	[MTK_DISP_RSZ] = "rsz",
 	[MTK_DISP_UFOE] = "ufoe",
 	[MTK_DISP_WDMA] = "wdma",
 	[MTK_DP_INTF] = "dp-intf",
@@ -495,6 +564,7 @@ static const struct mtk_ddp_comp_match mtk_ddp_matches[DDP_COMPONENT_DRM_ID_MAX]
 	[DDP_COMPONENT_RDMA1]		= { MTK_DISP_RDMA,		1, &ddp_rdma },
 	[DDP_COMPONENT_RDMA2]		= { MTK_DISP_RDMA,		2, &ddp_rdma },
 	[DDP_COMPONENT_RDMA4]		= { MTK_DISP_RDMA,		4, &ddp_rdma },
+	[DDP_COMPONENT_RSZ0]		= { MTK_DISP_RSZ,		0, &ddp_rsz },
 	[DDP_COMPONENT_UFOE]		= { MTK_DISP_UFOE,		0, &ddp_ufoe },
 	[DDP_COMPONENT_WDMA0]		= { MTK_DISP_WDMA,		0, NULL },
 	[DDP_COMPONENT_WDMA1]		= { MTK_DISP_WDMA,		1, NULL },
@@ -676,6 +746,7 @@ int mtk_ddp_comp_init(struct device *dev, struct device_node *node, struct mtk_d
 	    type == MTK_DISP_OVL ||
 	    type == MTK_DISP_OVL_2L ||
 	    type == MTK_DISP_PWM ||
+	    type == MTK_DISP_RSZ ||
 	    type == MTK_DISP_RDMA ||
 	    type == MTK_DPI ||
 	    type == MTK_DP_INTF ||
@@ -685,6 +756,10 @@ int mtk_ddp_comp_init(struct device *dev, struct device_node *node, struct mtk_d
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
 		return -ENOMEM;
+
+	if (type == MTK_DISP_DITHER &&
+	    of_device_is_compatible(node, "mediatek,mt6761-disp-dither"))
+		comp->funcs = &ddp_dither_f21;
 
 	priv->regs = devm_of_iomap(dev, node, 0, NULL);
 	if (IS_ERR(priv->regs))

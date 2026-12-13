@@ -92,7 +92,7 @@ static int mtk_plane_atomic_async_check(struct drm_plane *plane,
 	if (!plane->state)
 		return -EINVAL;
 
-	if (!plane->state->fb)
+	if (!plane->state->fb || !new_plane_state->fb)
 		return -EINVAL;
 
 	ret = mtk_crtc_plane_check(new_plane_state->crtc, plane,
@@ -102,7 +102,10 @@ static int mtk_plane_atomic_async_check(struct drm_plane *plane,
 
 	crtc_state = drm_atomic_get_existing_crtc_state(state, new_plane_state->crtc);
 
-	return drm_atomic_helper_check_plane_state(plane->state, crtc_state,
+	if (!crtc_state)
+		return -EINVAL;
+
+	return drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
 						   DRM_PLANE_NO_SCALING,
 						   DRM_PLANE_NO_SCALING,
 						   true, true);
@@ -129,15 +132,10 @@ static void mtk_plane_update_new_state(struct drm_plane_state *new_state,
 	modifier = fb->modifier;
 
 	if (modifier == DRM_FORMAT_MOD_LINEAR) {
-		/*
-		 * Using dma_addr_t variable to calculate with multiplier of different types,
-		 * for example: addr += (new_state->src.x1 >> 16) * fb->format->cpp[0];
-		 * may cause coverity issue with unintentional overflow.
-		 */
-		offset = (new_state->src.x1 >> 16) * fb->format->cpp[0];
-		addr += offset;
-		offset = (new_state->src.y1 >> 16) * pitch;
-		addr += offset;
+		/* The GEM DMA address is the object base, before the FB offset. */
+		addr += fb->offsets[0];
+		addr += (dma_addr_t)(new_state->src.y1 >> 16) * pitch;
+		addr += (dma_addr_t)(new_state->src.x1 >> 16) * fb->format->cpp[0];
 	} else {
 		int width_in_blocks = ALIGN(fb->width, AFBC_DATA_BLOCK_WIDTH)
 				      / AFBC_DATA_BLOCK_WIDTH;
@@ -205,10 +203,14 @@ static void mtk_plane_atomic_async_update(struct drm_plane *plane,
 	plane->state->src_y = new_state->src_y;
 	plane->state->src_h = new_state->src_h;
 	plane->state->src_w = new_state->src_w;
-	plane->state->dst.x1 = new_state->dst.x1;
-	plane->state->dst.y1 = new_state->dst.y1;
+	plane->state->src = new_state->src;
+	plane->state->dst = new_state->dst;
+	plane->state->visible = new_state->visible;
 
-	mtk_plane_update_new_state(new_state, new_plane_state);
+	if (new_state->visible)
+		mtk_plane_update_new_state(new_state, new_plane_state);
+	else
+		new_plane_state->pending.enable = false;
 	swap(plane->state->fb, new_state->fb);
 	wmb(); /* Make sure the above parameters are set before update */
 	new_plane_state->pending.async_dirty = true;
@@ -232,7 +234,7 @@ static int mtk_plane_atomic_check(struct drm_plane *plane,
 										 plane);
 	struct drm_framebuffer *fb = new_plane_state->fb;
 	struct drm_crtc_state *crtc_state;
-	int ret;
+	int ret, min_scale = DRM_PLANE_NO_SCALING;
 
 	if (!fb)
 		return 0;
@@ -250,9 +252,11 @@ static int mtk_plane_atomic_check(struct drm_plane *plane,
 	if (IS_ERR(crtc_state))
 		return PTR_ERR(crtc_state);
 
+	if (mtk_crtc_can_scale(new_plane_state->crtc, plane))
+		min_scale = 1;
 	return drm_atomic_helper_check_plane_state(new_plane_state,
 						   crtc_state,
-						   DRM_PLANE_NO_SCALING,
+						   min_scale,
 						   DRM_PLANE_NO_SCALING,
 						   true, true);
 }

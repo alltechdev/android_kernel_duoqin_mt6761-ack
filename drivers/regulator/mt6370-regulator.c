@@ -8,9 +8,13 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/machine.h>
+#include <linux/mfd/mt6371.h>
+
+#include "mt6371-display-init.h"
 
 enum {
 	MT6370_IDX_DSVBOOST = 0,
@@ -160,7 +164,7 @@ static int mt6370_of_parse_cb(struct device_node *np,
 					     desc->name);
 	if (IS_ERR(enable_gpio)) {
 		config->ena_gpiod = NULL;
-		return 0;
+		return PTR_ERR(enable_gpio) == -ENOENT ? 0 : PTR_ERR(enable_gpio);
 	}
 
 	/*
@@ -304,6 +308,8 @@ static int mt6370_regulator_irq_register(struct mt6370_priv *priv)
 
 	for (i = 0; i < ARRAY_SIZE(mt6370_irqs); i++) {
 		irq = platform_get_irq_byname(pdev, mt6370_irqs[i].name);
+		if (irq < 0)
+			return irq;
 
 		rdev = priv->rdev[mt6370_irqs[i].rid];
 
@@ -346,6 +352,65 @@ static int mt6370_regulator_register(struct mt6370_priv *priv)
 	return 0;
 }
 
+static int mt6371_regulator_initialize(struct mt6370_priv *priv)
+{
+	static const struct {
+		const char *name;
+		size_t offset;
+	} properties[] = {
+#define MT6371_DSV_PROPERTY(name, field) \
+	{ "mediatek," name, offsetof(struct mt6371_dsv_initial_config, field) }
+		MT6371_DSV_PROPERTY("dsv-external-enable", external_enable),
+		MT6371_DSV_PROPERTY("dsv-periodic-fix", periodic_fix),
+		MT6371_DSV_PROPERTY("dsv-single-pin", single_pin),
+		MT6371_DSV_PROPERTY("dsv-frequency-pm", frequency_pm),
+		MT6371_DSV_PROPERTY("dsv-periodic-mode", periodic_mode),
+		MT6371_DSV_PROPERTY("dsv-startup", startup),
+		MT6371_DSV_PROPERTY("dsv-negative-20ms", negative_20ms),
+		MT6371_DSV_PROPERTY("dsv-negative-discharge", negative_discharge),
+		MT6371_DSV_PROPERTY("dsv-positive-20ms", positive_20ms),
+		MT6371_DSV_PROPERTY("dsv-positive-discharge", positive_discharge),
+		MT6371_DSV_PROPERTY("dsv-boost-delay", boost_delay),
+		MT6371_DSV_PROPERTY("dsv-boost-microvolt", boost_microvolt),
+		MT6371_DSV_PROPERTY("dsv-positive-slew", positive_slew),
+		MT6371_DSV_PROPERTY("dsv-negative-slew", negative_slew),
+#undef MT6371_DSV_PROPERTY
+	};
+	struct mt6371_dsv_initial_config config = {};
+	struct fwnode_handle *node;
+	u32 range_limit;
+	int i, ret;
+
+	node = device_get_named_child_node(priv->dev->parent, "regulators");
+	if (!node)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(properties); i++) {
+		ret = fwnode_property_read_u32(node, properties[i].name,
+			(void *)&config + properties[i].offset);
+		if (ret)
+			goto put_node;
+	}
+	ret = fwnode_property_read_u32(node, "mediatek,ldo-range-limit",
+				       &range_limit);
+	if (ret)
+		goto put_node;
+	if (range_limit > 3) {
+		ret = -EINVAL;
+		goto put_node;
+	}
+	/* Serialize initial policy before publishing any regulator to consumers. */
+	ret = mt6371_pmu_lock(priv->dev);
+	if (ret)
+		goto put_node;
+	ret = mt6371_dsv_initialize(priv->regmap, &config);
+	if (!ret)
+		ret = mt6371_ldo_initialize_range_limit(priv->regmap, range_limit);
+	mt6371_pmu_unlock(priv->dev);
+put_node:
+	fwnode_handle_put(node);
+	return ret;
+}
+
 static int mt6370_regulator_probe(struct platform_device *pdev)
 {
 	struct mt6370_priv *priv;
@@ -361,6 +426,12 @@ static int mt6370_regulator_probe(struct platform_device *pdev)
 	if (!priv->regmap) {
 		dev_err(&pdev->dev, "Failed to init regmap\n");
 		return -ENODEV;
+	}
+	if (device_is_compatible(pdev->dev.parent, "mediatek,mt6371")) {
+		ret = mt6371_regulator_initialize(priv);
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret,
+					     "MT6371 regulator initialization failed\n");
 	}
 
 	ret = mt6370_regulator_register(priv);

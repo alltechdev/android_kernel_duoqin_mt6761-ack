@@ -683,6 +683,18 @@ config CHARGER_MT6360
 	  Average Input Current Regulation, Battery Temperature Sensing,
 	  Over-Temperature Protection, DPDM Detection for BC1.2.
 
+config CHARGER_MT6357_F21_BC12
+	bool "MT6357 F21 charger type detection"
+	depends on MFD_MT6397 && IIO && PHY_MTK_MT6761
+	help
+	  Preserve the F21 MT6357 BC1.2 detector and real shared USB PHY.
+
+config BATTERY_MT6357_F21
+	bool "MediaTek MT6357 fuel gauge on the Qin F21 Pro"
+	depends on MFD_MT6397 && OF && IIO
+	help
+	  Read MT6357 battery current, voltage and temperature on the Qin F21 Pro.
+
 config CHARGER_MT6370
 	tristate "MediaTek MT6370 Charger Driver"
 	depends on MFD_MT6370

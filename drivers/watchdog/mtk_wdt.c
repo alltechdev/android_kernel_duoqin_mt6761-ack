@@ -51,6 +51,7 @@
 #define WDT_MODE_AUTO_START	(1 << 4)
 #define WDT_MODE_DUAL_EN	(1 << 6)
 #define WDT_MODE_CNT_SEL	(1 << 8)
+#define WDT_MODE_DDR_RSVD	(1 << 7)
 #define WDT_MODE_KEY		0x22000000
 
 #define WDT_SWRST		0x14
@@ -60,6 +61,21 @@
 #define WDT_SWSYS_RST_KEY	0x88000000
 
 #define WDT_SWSYSRST_EN		0xfc
+
+/* MT6761 BSP reset IDs select RGU request sources, not SWSYSRST lines. */
+#define MT6761_WDT_REQ_MODE	0x30
+#define MT6761_WDT_REQ_KEY	0x33000000
+#define MT6761_WDT_REQ_COUNT	32
+#define MT6761_WDT_NONRST2	0x24
+#define MT6761_WDT_STAGE_SHIFT	29
+#define MT6761_WDT_STAGE_MASK	(7U << MT6761_WDT_STAGE_SHIFT)
+#define MT6761_WDT_STAGE_KERNEL	(3U << MT6761_WDT_STAGE_SHIFT)
+#define MT6761_WDT_LATCH_CTL2	0x48
+#define MT6761_WDT_DFD_EN		BIT(17)
+#define MT6761_WDT_DFD_THERMAL1_DIS BIT(18)
+#define MT6761_WDT_DFD_THERMAL2_DIS BIT(19)
+#define MT6761_WDT_DFD_TIMEOUT_MASK 0x1ffffU
+#define MT6761_WDT_LATCH_CTL2_KEY	0x95000000
 
 #define DRV_NAME		"mtk-wdt"
 #define DRV_VERSION		"1.0"
@@ -72,16 +88,25 @@ static unsigned int timeout;
 struct mtk_wdt_dev {
 	struct watchdog_device wdt_dev;
 	void __iomem *wdt_base;
-	spinlock_t lock; /* protects WDT_SWSYSRST reg */
+	spinlock_t lock; /* protects reset request/control register RMW */
 	struct reset_controller_dev rcdev;
 	bool disable_wdt_extrst;
 	bool reset_by_toprgu;
 	bool has_swsysrst_en;
+	bool mt6761;
+	bool secure_irq;
+	u32 dfd_timeout;
 };
 
 struct mtk_wdt_data {
 	int toprgu_sw_rst_num;
 	bool has_swsysrst_en;
+	bool mt6761;
+};
+
+static const struct mtk_wdt_data mt6761_data = {
+	.toprgu_sw_rst_num = MT6761_WDT_REQ_COUNT,
+	.mt6761 = true,
 };
 
 static const struct mtk_wdt_data mt2712_data = {
@@ -154,19 +179,25 @@ static int toprgu_reset_update(struct reset_controller_dev *rcdev,
 	unsigned long flags;
 	struct mtk_wdt_dev *data =
 		 container_of(rcdev, struct mtk_wdt_dev, rcdev);
+	u32 offset, key;
+
+	if (id >= rcdev->nr_resets)
+		return -EINVAL;
+	offset = data->mt6761 ? MT6761_WDT_REQ_MODE : WDT_SWSYSRST;
+	key = data->mt6761 ? MT6761_WDT_REQ_KEY : WDT_SWSYS_RST_KEY;
 
 	spin_lock_irqsave(&data->lock, flags);
 
 	if (assert && data->has_swsysrst_en)
 		toprgu_reset_sw_en_unlocked(data, id, true);
 
-	tmp = readl(data->wdt_base + WDT_SWSYSRST);
+	tmp = readl(data->wdt_base + offset);
 	if (assert)
 		tmp |= BIT(id);
 	else
 		tmp &= ~BIT(id);
-	tmp |= WDT_SWSYS_RST_KEY;
-	writel(tmp, data->wdt_base + WDT_SWSYSRST);
+	tmp |= key;
+	writel(tmp, data->wdt_base + offset);
 
 	if (!assert && data->has_swsysrst_en)
 		toprgu_reset_sw_en_unlocked(data, id, false);
@@ -206,17 +237,37 @@ static const struct reset_control_ops toprgu_reset_ops = {
 	.reset = toprgu_reset,
 };
 
+static int mt6761_reset_status(struct reset_controller_dev *rcdev,
+			       unsigned long id)
+{
+	struct mtk_wdt_dev *data = container_of(rcdev, struct mtk_wdt_dev, rcdev);
+	unsigned long flags;
+	u32 value;
+
+	if (id >= rcdev->nr_resets)
+		return -EINVAL;
+	spin_lock_irqsave(&data->lock, flags);
+	value = readl(data->wdt_base + MT6761_WDT_REQ_MODE);
+	spin_unlock_irqrestore(&data->lock, flags);
+	/* Normalize bit31: reset status must not become a negative errno. */
+	return !!(value & BIT(id));
+}
+
+static const struct reset_control_ops mt6761_reset_ops = {
+	.assert = toprgu_reset_assert,
+	.deassert = toprgu_reset_deassert,
+	.status = mt6761_reset_status,
+};
+
 static int toprgu_register_reset_controller(struct platform_device *pdev,
 					    int rst_num)
 {
 	int ret;
 	struct mtk_wdt_dev *mtk_wdt = platform_get_drvdata(pdev);
 
-	spin_lock_init(&mtk_wdt->lock);
-
 	mtk_wdt->rcdev.owner = THIS_MODULE;
 	mtk_wdt->rcdev.nr_resets = rst_num;
-	mtk_wdt->rcdev.ops = &toprgu_reset_ops;
+	mtk_wdt->rcdev.ops = mtk_wdt->mt6761 ? &mt6761_reset_ops : &toprgu_reset_ops;
 	mtk_wdt->rcdev.of_node = pdev->dev.of_node;
 	ret = devm_reset_controller_register(&pdev->dev, &mtk_wdt->rcdev);
 	if (ret != 0)
@@ -264,12 +315,17 @@ static int mtk_wdt_set_timeout(struct watchdog_device *wdt_dev,
 	void __iomem *wdt_base = mtk_wdt->wdt_base;
 	u32 reg;
 
+	if (mtk_wdt->mt6761 && (!timeout || timeout > WDT_MAX_TIMEOUT))
+		return -EINVAL;
+
 	wdt_dev->timeout = timeout;
 	/*
 	 * In dual mode, irq will be triggered at timeout / 2
 	 * the real timeout occurs at timeout
 	 */
-	if (wdt_dev->pretimeout)
+	if (mtk_wdt->secure_irq)
+		wdt_dev->pretimeout = 0;
+	else if (wdt_dev->pretimeout)
 		wdt_dev->pretimeout = timeout / 2;
 
 	/*
@@ -298,6 +354,65 @@ static void mtk_wdt_init(struct watchdog_device *wdt_dev)
 	}
 }
 
+static int mt6761_wdt_parse_firmware(struct device *dev,
+				    struct mtk_wdt_dev *wdt)
+{
+	struct device_node *np = dev->of_node;
+	const char *owner;
+	u32 value = 0, legacy = 0;
+	bool has_value = of_property_present(np, "mediatek,dfd-timeout");
+	bool has_legacy = of_property_present(np, "mediatek,rg_dfd_timeout");
+
+	/* The fitted firmware owns GIC115 as a secure FIQ. Never request it. */
+	if (of_property_count_strings(np, "mediatek,watchdog-irq-owner") != 1 ||
+	    of_property_read_string(np, "mediatek,watchdog-irq-owner", &owner) ||
+	    strcmp(owner, "secure-firmware"))
+		return dev_err_probe(dev, -EINVAL, "explicit secure-firmware IRQ owner required\n");
+	if (of_property_present(np, "mediatek,disable-extrst") ||
+	    of_property_present(np, "mediatek,reset-by-toprgu"))
+		return dev_err_probe(dev, -EINVAL, "MT6761 must preserve inherited reset routing\n");
+	if (has_value &&
+	    (of_property_count_u32_elems(np, "mediatek,dfd-timeout") != 1 ||
+	     of_property_read_u32(np, "mediatek,dfd-timeout", &value) || !value))
+		return -EINVAL;
+	if (has_legacy &&
+	    (of_property_count_u32_elems(np, "mediatek,rg_dfd_timeout") != 1 ||
+	     of_property_read_u32(np, "mediatek,rg_dfd_timeout", &legacy)))
+		return -EINVAL;
+	if (has_value && has_legacy && value != legacy)
+		return dev_err_probe(dev, -EINVAL, "conflicting DFD timeout properties\n");
+	if (!has_value)
+		value = legacy;
+	if (value > MT6761_WDT_DFD_TIMEOUT_MASK)
+		return -EINVAL;
+	if (has_legacy)
+		dev_warn(dev, "mediatek,rg_dfd_timeout is deprecated; use mediatek,dfd-timeout\n");
+	wdt->dfd_timeout = value;
+	wdt->secure_irq = true;
+	return 0;
+}
+
+static void mt6761_wdt_hw_init(struct mtk_wdt_dev *wdt)
+{
+	u32 reg;
+
+	/* Preserve reboot-mode low bits and all unrelated retained state. */
+	reg = readl(wdt->wdt_base + MT6761_WDT_NONRST2);
+	reg = (reg & ~MT6761_WDT_STAGE_MASK) | MT6761_WDT_STAGE_KERNEL;
+	writel(reg, wdt->wdt_base + MT6761_WDT_NONRST2);
+
+	if (wdt->dfd_timeout) {
+		reg = readl(wdt->wdt_base + MT6761_WDT_LATCH_CTL2);
+		reg &= ~(MT6761_WDT_DFD_THERMAL2_DIS | MT6761_WDT_DFD_TIMEOUT_MASK);
+		reg |= MT6761_WDT_DFD_EN | MT6761_WDT_DFD_THERMAL1_DIS |
+		       MT6761_WDT_LATCH_CTL2_KEY | wdt->dfd_timeout;
+		writel(reg, wdt->wdt_base + MT6761_WDT_LATCH_CTL2);
+	}
+
+	reg = readl(wdt->wdt_base + WDT_MODE);
+	writel(reg | WDT_MODE_DDR_RSVD | WDT_MODE_KEY, wdt->wdt_base + WDT_MODE);
+}
+
 static int mtk_wdt_stop(struct watchdog_device *wdt_dev)
 {
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
@@ -308,6 +423,8 @@ static int mtk_wdt_stop(struct watchdog_device *wdt_dev)
 	reg &= ~WDT_MODE_EN;
 	reg |= WDT_MODE_KEY;
 	iowrite32(reg, wdt_base + WDT_MODE);
+	if (mtk_wdt->mt6761)
+		clear_bit(WDOG_HW_RUNNING, &wdt_dev->status);
 
 	return 0;
 }
@@ -324,6 +441,9 @@ static int mtk_wdt_start(struct watchdog_device *wdt_dev)
 		return ret;
 
 	reg = ioread32(wdt_base + WDT_MODE);
+	/* Secure firmware owns first-stage delivery; retain the BSP MODE policy. */
+	if (mtk_wdt->secure_irq)
+		goto enable;
 	if (wdt_dev->pretimeout)
 		reg |= (WDT_MODE_IRQ_EN | WDT_MODE_DUAL_EN);
 	else
@@ -332,8 +452,11 @@ static int mtk_wdt_start(struct watchdog_device *wdt_dev)
 		reg &= ~WDT_MODE_EXRST_EN;
 	if (mtk_wdt->reset_by_toprgu)
 		reg |= WDT_MODE_CNT_SEL;
+enable:
 	reg |= (WDT_MODE_EN | WDT_MODE_KEY);
 	iowrite32(reg, wdt_base + WDT_MODE);
+	if (mtk_wdt->mt6761)
+		set_bit(WDOG_HW_RUNNING, &wdt_dev->status);
 
 	return 0;
 }
@@ -395,6 +518,15 @@ static const struct watchdog_ops mtk_wdt_ops = {
 	.restart	= mtk_wdt_restart,
 };
 
+/* Match the stock userspace ABI; no Linux pretimeout or guessed restart. */
+static const struct watchdog_ops mt6761_wdt_secure_ops = {
+	.owner = THIS_MODULE,
+	.start = mtk_wdt_start,
+	.stop = mtk_wdt_stop,
+	.ping = mtk_wdt_ping,
+	.set_timeout = mtk_wdt_set_timeout,
+};
+
 static int mtk_wdt_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -407,12 +539,21 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	platform_set_drvdata(pdev, mtk_wdt);
+	spin_lock_init(&mtk_wdt->lock);
+	wdt_data = of_device_get_match_data(dev);
+	mtk_wdt->mt6761 = wdt_data && wdt_data->mt6761;
+	if (mtk_wdt->mt6761) {
+		err = mt6761_wdt_parse_firmware(dev, mtk_wdt);
+		if (err)
+			return err;
+	}
 
 	mtk_wdt->wdt_base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(mtk_wdt->wdt_base))
 		return PTR_ERR(mtk_wdt->wdt_base);
 
-	irq = platform_get_irq_optional(pdev, 0);
+	/* A DT interrupt describes the resource, not permission to own its FIQ. */
+	irq = mtk_wdt->secure_irq ? 0 : platform_get_irq_optional(pdev, 0);
 	if (irq > 0) {
 		err = devm_request_irq(&pdev->dev, irq, mtk_wdt_isr, 0, "wdt_bark",
 				       &mtk_wdt->wdt_dev);
@@ -428,10 +569,15 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 		mtk_wdt->wdt_dev.info = &mtk_wdt_info;
 	}
 
-	mtk_wdt->wdt_dev.ops = &mtk_wdt_ops;
+	mtk_wdt->wdt_dev.ops = mtk_wdt->secure_irq ? &mt6761_wdt_secure_ops : &mtk_wdt_ops;
 	mtk_wdt->wdt_dev.timeout = WDT_MAX_TIMEOUT;
 	mtk_wdt->wdt_dev.max_hw_heartbeat_ms = WDT_MAX_TIMEOUT * 1000;
 	mtk_wdt->wdt_dev.min_timeout = WDT_MIN_TIMEOUT;
+	if (mtk_wdt->mt6761) {
+		mtk_wdt->wdt_dev.min_timeout = 1;
+		mtk_wdt->wdt_dev.max_timeout = WDT_MAX_TIMEOUT;
+		mtk_wdt->wdt_dev.max_hw_heartbeat_ms = 0;
+	}
 	mtk_wdt->wdt_dev.parent = dev;
 
 	watchdog_init_timeout(&mtk_wdt->wdt_dev, timeout, dev);
@@ -440,6 +586,8 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 
 	watchdog_set_drvdata(&mtk_wdt->wdt_dev, mtk_wdt);
 
+	if (mtk_wdt->mt6761)
+		mt6761_wdt_hw_init(mtk_wdt);
 	mtk_wdt_init(&mtk_wdt->wdt_dev);
 
 	watchdog_stop_on_reboot(&mtk_wdt->wdt_dev);
@@ -450,14 +598,12 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	dev_info(dev, "Watchdog enabled (timeout=%d sec, nowayout=%d)\n",
 		 mtk_wdt->wdt_dev.timeout, nowayout);
 
-	wdt_data = of_device_get_match_data(dev);
 	if (wdt_data) {
+		mtk_wdt->has_swsysrst_en = wdt_data->has_swsysrst_en;
 		err = toprgu_register_reset_controller(pdev,
 						       wdt_data->toprgu_sw_rst_num);
 		if (err)
 			return err;
-
-		mtk_wdt->has_swsysrst_en = wdt_data->has_swsysrst_en;
 	}
 
 	mtk_wdt->disable_wdt_extrst =
@@ -495,6 +641,7 @@ static const struct of_device_id mtk_wdt_dt_ids[] = {
 	{ .compatible = "mediatek,mt2712-wdt", .data = &mt2712_data },
 	{ .compatible = "mediatek,mt6589-wdt" },
 	{ .compatible = "mediatek,mt6735-wdt", .data = &mt6735_data },
+	{ .compatible = "mediatek,mt6761-wdt", .data = &mt6761_data },
 	{ .compatible = "mediatek,mt6795-wdt", .data = &mt6795_data },
 	{ .compatible = "mediatek,mt7986-wdt", .data = &mt7986_data },
 	{ .compatible = "mediatek,mt7988-wdt", .data = &mt7988_data },

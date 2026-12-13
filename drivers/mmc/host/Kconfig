@@ -1028,6 +1028,19 @@ config MMC_BCM2835
 
 	  If unsure, say N.
 
+# SPDX-License-Identifier: GPL-2.0-only
+config MMC_MTK_F21
+	tristate "MediaTek MT6761 F21 native MMC candidate"
+	depends on MMC && MMC_CRYPTO && OF && HAS_DMA
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	select MMC_HSQ
+	select MMC_CQHCI
+	help
+	  Native MT6761 register/DMA host with the non-CQHCI GP1 inline AES
+	  request path. This source candidate is not target-qualified. Stock
+	  fscrypt/DUN ABI, vendor tuning/DVFS and command-queue compatibility
+	  must be qualified before accessing existing encrypted filesystems.
+
 config MMC_MTK
 	tristate "MediaTek SD/MMC Card Interface support"
 	depends on HAS_DMA

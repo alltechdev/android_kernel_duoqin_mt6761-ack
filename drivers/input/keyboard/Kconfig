@@ -13,6 +13,8 @@ menuconfig INPUT_KEYBOARD
 
 if INPUT_KEYBOARD
 
+source "drivers/input/keyboard/Kconfig.mt6761"
+
 config KEYBOARD_ADC
 	tristate "ADC Ladder Buttons"
 	depends on IIO

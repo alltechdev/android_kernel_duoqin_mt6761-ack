@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config KEYBOARD_MT6761_F21
+	tristate "MediaTek MT6761 F21 flat matrix keypad"
+	depends on OF && (ARCH_MEDIATEK || COMPILE_TEST)
+	help
+	  Preserve the MT6761 vendor keypad's 72-position active-low scan map,
+	  raw debounce setting and mtk-kpd input interface. PMIC keys and
+	  gpio-keys use their own drivers and are not replaced here.

@@ -56,6 +56,7 @@ struct mtk_pmic_regs {
 	u32 pmic_rst_reg;
 	u32 rst_lprst_mask; /* Long-press reset timeout bitmask */
 	bool key_release_irq;
+	bool f21_split_irq;
 };
 
 static const struct mtk_pmic_regs mt6397_regs = {
@@ -91,6 +92,20 @@ static const struct mtk_pmic_regs mt6331_regs = {
 				   MTK_PMIC_MT6331_HOMEKEY_RST),
 	.pmic_rst_reg = MT6331_TOP_RST_MISC,
 	.rst_lprst_mask = MTK_PMIC_MT6331_RST_DU_MASK,
+};
+
+/* F21 stock OF-match data and split-edge IRQ contract, independently audited. */
+static const struct mtk_pmic_regs f21_mt6357_regs = {
+	.keys_regs[MTK_PMIC_PWRKEY_INDEX] =
+		MTK_PMIC_KEYS_REGS(MT6357_TOPSTATUS, 1,
+				   MT6357_PSC_TOP_INT_CON0, 1, BIT(9)),
+	.keys_regs[MTK_PMIC_HOMEKEY_INDEX] =
+		MTK_PMIC_KEYS_REGS(MT6357_TOPSTATUS, 1,
+				   MT6357_PSC_TOP_INT_CON0, 1, BIT(8)),
+	.pmic_rst_reg = MT6357_TOP_RST_MISC,
+	.rst_lprst_mask = GENMASK(13, 12),
+	.key_release_irq = true,
+	.f21_split_irq = true,
 };
 
 static const struct mtk_pmic_regs mt6357_regs = {
@@ -141,12 +156,15 @@ struct mtk_pmic_keys_info {
 	int irq;
 	int irq_r; /* optional: release irq if different */
 	bool wakeup:1;
+	bool wake_enabled;
+	bool release_wake_enabled;
 };
 
 struct mtk_pmic_keys {
 	struct input_dev *input_dev;
 	struct device *dev;
 	struct regmap *regmap;
+	bool f21_split_irq;
 	struct mtk_pmic_keys_info keys[MTK_PMIC_MAX_KEY_COUNT];
 };
 
@@ -202,16 +220,60 @@ static void mtk_pmic_keys_lp_reset_setup(struct mtk_pmic_keys *keys,
 	regmap_update_bits(keys->regmap, regs->pmic_rst_reg, mask, value);
 }
 
+/* Keep the stock three writes; restore the owned fields after a bus error. */
+static int mtk_pmic_keys_f21_lp_reset_setup(struct mtk_pmic_keys *keys,
+					 const struct mtk_pmic_regs *regs)
+{
+	u32 duration = 0, mode = LP_DISABLE, original, mask;
+	u32 power = regs->keys_regs[MTK_PMIC_PWRKEY_INDEX].rst_en_mask;
+	u32 home = regs->keys_regs[MTK_PMIC_HOMEKEY_INDEX].rst_en_mask;
+	int error, restore;
+
+	of_property_read_u32(keys->dev->of_node, "power-off-time-sec", &duration);
+	of_property_read_u32(keys->dev->of_node, "mediatek,long-press-mode", &mode);
+	if (duration > 3 || mode > LP_TWOKEY)
+		return -EINVAL;
+	mask = regs->rst_lprst_mask | power | home;
+	error = regmap_read(keys->regmap, regs->pmic_rst_reg, &original);
+	if (error)
+		return error;
+	error = regmap_update_bits(keys->regmap, regs->pmic_rst_reg,
+				   regs->rst_lprst_mask, duration << 12);
+	if (!error)
+		error = regmap_update_bits(keys->regmap, regs->pmic_rst_reg,
+					   power, mode == LP_DISABLE ? 0 : power);
+	if (!error)
+		error = regmap_update_bits(keys->regmap, regs->pmic_rst_reg,
+					   home, mode == LP_TWOKEY ? home : 0);
+	if (!error)
+		return 0;
+	restore = regmap_update_bits(keys->regmap, regs->pmic_rst_reg, mask, original & mask);
+	if (restore)
+		dev_err(keys->dev, "long-press rollback failed: %d\n", restore);
+	return error;
+}
+
+static irqreturn_t mtk_pmic_keys_f21_release_irq(int irq, void *data)
+{
+	struct mtk_pmic_keys_info *info = data;
+
+	input_report_key(info->keys->input_dev, info->keycode, 0);
+	input_sync(info->keys->input_dev);
+	return IRQ_HANDLED;
+}
+
 static irqreturn_t mtk_pmic_keys_irq_handler_thread(int irq, void *data)
 {
 	struct mtk_pmic_keys_info *info = data;
 	u32 key_deb, pressed;
 
-	regmap_read(info->keys->regmap, info->regs->deb_reg, &key_deb);
-
-	key_deb &= info->regs->deb_mask;
-
-	pressed = !key_deb;
+	if (info->keys->f21_split_irq) {
+		pressed = 1;
+	} else {
+		regmap_read(info->keys->regmap, info->regs->deb_reg, &key_deb);
+		key_deb &= info->regs->deb_mask;
+		pressed = !key_deb;
+	}
 
 	input_report_key(info->keys->input_dev, info->keycode, pressed);
 	input_sync(info->keys->input_dev);
@@ -247,6 +309,7 @@ static int mtk_pmic_key_setup(struct mtk_pmic_keys *keys,
 
 	if (info->irq_r > 0) {
 		ret = devm_request_threaded_irq(keys->dev, info->irq_r, NULL,
+						keys->f21_split_irq ? mtk_pmic_keys_f21_release_irq :
 						mtk_pmic_keys_irq_handler_thread,
 						IRQF_ONESHOT | IRQF_TRIGGER_HIGH,
 						"mtk-pmic-keys", info);
@@ -262,10 +325,77 @@ static int mtk_pmic_key_setup(struct mtk_pmic_keys *keys,
 	return 0;
 }
 
+static int mtk_pmic_keys_f21_disable_wake(struct mtk_pmic_keys *keys)
+{
+	int index, error, first_error = 0;
+
+	for (index = MTK_PMIC_MAX_KEY_COUNT - 1; index >= 0; index--) {
+		struct mtk_pmic_keys_info *info = &keys->keys[index];
+
+		if (info->release_wake_enabled) {
+			error = disable_irq_wake(info->irq_r);
+			if (!error)
+				info->release_wake_enabled = false;
+			else if (!first_error)
+				first_error = error;
+		}
+		if (info->wake_enabled) {
+			error = disable_irq_wake(info->irq);
+			if (!error)
+				info->wake_enabled = false;
+			else if (!first_error)
+				first_error = error;
+		}
+	}
+	return first_error;
+}
+
+static void mtk_pmic_keys_f21_release_wake(void *data)
+{
+	struct mtk_pmic_keys *keys = data;
+	int error = mtk_pmic_keys_f21_disable_wake(keys);
+
+	if (error)
+		dev_err(keys->dev, "IRQ-wake cleanup failed: %d\n", error);
+}
+
+static int mtk_pmic_keys_f21_enable_wake(struct mtk_pmic_keys *keys)
+{
+	int index, error, restore;
+
+	for (index = 0; index < MTK_PMIC_MAX_KEY_COUNT; index++) {
+		struct mtk_pmic_keys_info *info = &keys->keys[index];
+
+		if (!info->wakeup)
+			continue;
+		if (!info->wake_enabled) {
+			error = enable_irq_wake(info->irq);
+			if (error)
+				goto rollback;
+			info->wake_enabled = true;
+		}
+		if (info->irq_r > 0 && !info->release_wake_enabled) {
+			error = enable_irq_wake(info->irq_r);
+			if (error)
+				goto rollback;
+			info->release_wake_enabled = true;
+		}
+	}
+	return 0;
+rollback:
+	restore = mtk_pmic_keys_f21_disable_wake(keys);
+	if (restore)
+		dev_err(keys->dev, "IRQ-wake rollback failed: %d\n", restore);
+	return error;
+}
+
 static int mtk_pmic_keys_suspend(struct device *dev)
 {
 	struct mtk_pmic_keys *keys = dev_get_drvdata(dev);
 	int index;
+
+	if (keys->f21_split_irq)
+		return mtk_pmic_keys_f21_enable_wake(keys);
 
 	for (index = 0; index < MTK_PMIC_MAX_KEY_COUNT; index++) {
 		if (keys->keys[index].wakeup) {
@@ -283,6 +413,9 @@ static int mtk_pmic_keys_resume(struct device *dev)
 	struct mtk_pmic_keys *keys = dev_get_drvdata(dev);
 	int index;
 
+	if (keys->f21_split_irq)
+		return mtk_pmic_keys_f21_disable_wake(keys);
+
 	for (index = 0; index < MTK_PMIC_MAX_KEY_COUNT; index++) {
 		if (keys->keys[index].wakeup) {
 			disable_irq_wake(keys->keys[index].irq);
@@ -298,6 +431,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(mtk_pmic_keys_pm_ops, mtk_pmic_keys_suspend,
 				mtk_pmic_keys_resume);
 
 static const struct of_device_id of_mtk_pmic_keys_match_tbl[] = {
+	{ .compatible = "qin,f21-pro-mt6357-keys", .data = &f21_mt6357_regs },
 	{
 		.compatible = "mediatek,mt6397-keys",
 		.data = &mt6397_regs,
@@ -343,6 +477,7 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 	keys->dev = &pdev->dev;
 	keys->regmap = pmic_chip->regmap;
 	mtk_pmic_regs = of_id->data;
+	keys->f21_split_irq = mtk_pmic_regs->f21_split_irq;
 
 	keys->input_dev = input_dev = devm_input_allocate_device(keys->dev);
 	if (!input_dev) {
@@ -388,6 +523,9 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 			return error;
 		}
 
+		if (keys->f21_split_irq && keys->keys[index].keycode > KEY_MAX)
+			return -EINVAL;
+
 		if (of_property_read_bool(child, "wakeup-source"))
 			keys->keys[index].wakeup = true;
 
@@ -398,6 +536,12 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 		index++;
 	}
 
+	if (keys->f21_split_irq) {
+		error = devm_add_action_or_reset(keys->dev, mtk_pmic_keys_f21_release_wake, keys);
+		if (error)
+			return error;
+	}
+
 	error = input_register_device(input_dev);
 	if (error) {
 		dev_err(&pdev->dev,
@@ -405,7 +549,13 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 		return error;
 	}
 
-	mtk_pmic_keys_lp_reset_setup(keys, mtk_pmic_regs);
+	if (keys->f21_split_irq) {
+		error = mtk_pmic_keys_f21_lp_reset_setup(keys, mtk_pmic_regs);
+		if (error)
+			return error;
+	} else {
+		mtk_pmic_keys_lp_reset_setup(keys, mtk_pmic_regs);
+	}
 
 	platform_set_drvdata(pdev, keys);
 

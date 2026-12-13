@@ -148,6 +148,13 @@ config PINCTRL_MT2712
 	default ARM64 && ARCH_MEDIATEK
 	select PINCTRL_MTK
 
+config PINCTRL_MT6761
+	bool "MediaTek MT6761 pin control"
+	depends on OF && (ARM64 || COMPILE_TEST)
+	select PINCTRL_MTK_PARIS
+	help
+	  Support all MT6761 GPIO/IOCFG fields and the EINT controller.
+
 config PINCTRL_MT6765
 	tristate "MediaTek MT6765 pin control"
 	depends on OF

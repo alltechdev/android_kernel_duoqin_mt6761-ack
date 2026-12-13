@@ -5,13 +5,18 @@
 
 #include <linux/clk.h>
 #include <linux/iopoll.h>
+#include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
+#include <linux/spinlock.h>
 #include <linux/soc/mediatek/mtk-mmsys.h>
 #include <linux/soc/mediatek/mtk-mutex.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
+#include "mt6761-mutex/mt6761-mutex.h"
 
 #define MTK_MUTEX_MAX_HANDLES			10
 
@@ -48,6 +53,12 @@
 #define DISP_REG_MUTEX_SOF(mutex_sof_reg, n)	(mutex_sof_reg + 0x20 * (n))
 
 #define INT_MUTEX				BIT(1)
+
+#define MT6761_MUTEX_IRQ_MASK (GENMASK(3, 0) | GENMASK(13, 10))
+#define MT6761_MUTEX_INTEN 0x00
+#define MT6761_MUTEX_INTSTA 0x04
+#define MT6761_MUTEX_INTEN1 0x18
+#define MT6761_MUTEX_INTSTA1 0x1c
 
 #define MT8186_MUTEX_MOD_DISP_OVL0		0
 #define MT8186_MUTEX_MOD_DISP_OVL0_2L		1
@@ -333,6 +344,13 @@
 struct mtk_mutex {
 	u8 id;
 	bool claimed;
+	u32 mt6761_members;
+	u16 mt6761_dsi_sof;
+	unsigned int mt6761_prepare_count;
+	bool mt6761_needs_init;
+	bool mt6761_sof_wait;
+	bool mt6761_enabled;
+	unsigned int mt6761_cmdq_pending;
 };
 
 enum mtk_mutex_sof_id {
@@ -356,6 +374,7 @@ struct mtk_mutex_data {
 	const u16 mutex_mod1_reg;
 	const u16 mutex_sof_reg;
 	const bool no_clk;
+	const bool mt6761;
 };
 
 struct mtk_mutex_ctx {
@@ -366,7 +385,458 @@ struct mtk_mutex_ctx {
 	const struct mtk_mutex_data	*data;
 	phys_addr_t			addr;
 	struct cmdq_client_reg		cmdq_reg;
+	spinlock_t mt6761_lock;
+	struct mutex mt6761_pm_lock;
+	struct clk_bulk_data mt6761_clocks[7];
+	unsigned int mt6761_prepared_refs;
+	int mt6761_irq;
+	bool mt6761_power_held;
+	bool mt6761_irq_accessible;
+	bool mt6761_quarantined;
+	int mt6761_last_error;
+	u64 mt6761_irq_calls;
+	u64 mt6761_spurious;
+	u32 mt6761_last_status;
+	u32 mt6761_last_status1;
+	struct mt6761_mutex_irq_stats mt6761_stats[MT6761_DISPLAY_MUTEX_COUNT];
 };
+
+/* Physical display membership, not the separate 0x14016000 MDP mutex. */
+static const u8 mt6761_mutex_mod[DDP_COMPONENT_ID_MAX] = {
+	[DDP_COMPONENT_OVL0] = 7,
+	[DDP_COMPONENT_OVL_2L0] = 8,
+	[DDP_COMPONENT_RDMA0] = 9,
+	[DDP_COMPONENT_WDMA0] = 10,
+	[DDP_COMPONENT_COLOR0] = 11,
+	[DDP_COMPONENT_CCORR] = 12,
+	[DDP_COMPONENT_AAL0] = 13,
+	[DDP_COMPONENT_GAMMA] = 14,
+	[DDP_COMPONENT_DITHER0] = 15,
+	[DDP_COMPONENT_DSI0] = 16,
+	[DDP_COMPONENT_RSZ0] = 17,
+	[DDP_COMPONENT_PWM0] = 19,
+};
+
+static const u16 mt6761_mutex_sof[DDP_MUTEX_SOF_MAX] = {
+	[MUTEX_SOF_SINGLE_MODE] = 0,
+	[MUTEX_SOF_DSI0] = 1 | (1 << 6),
+};
+
+static const struct mtk_mutex_data mt6761_mutex_driver_data = {
+	.mutex_mod = mt6761_mutex_mod,
+	.mutex_sof = mt6761_mutex_sof,
+	.mutex_mod_reg = MT8183_MUTEX0_MOD0,
+	.mutex_sof_reg = MT8183_MUTEX0_SOF0,
+	.no_clk = true,
+	.mt6761 = true,
+};
+
+static irqreturn_t mt6761_mutex_irq(int irq, void *data)
+{
+	struct mtk_mutex_ctx *mtx = data;
+	unsigned long flags;
+	u32 raw, status, status1;
+	unsigned int i;
+
+	spin_lock_irqsave(&mtx->mt6761_lock, flags);
+	if (!mtx->mt6761_irq_accessible) {
+		spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+		return IRQ_NONE;
+	}
+	raw = readl(mtx->regs + MT6761_MUTEX_INTSTA);
+	status = raw & MT6761_MUTEX_IRQ_MASK;
+	status1 = readl(mtx->regs + MT6761_MUTEX_INTSTA1);
+	mtx->mt6761_irq_calls++;
+	mtx->mt6761_last_status = raw;
+	mtx->mt6761_last_status1 = status1;
+	for (i = 0; i < MT6761_DISPLAY_MUTEX_COUNT; i++) {
+		mtx->mt6761_stats[i].sof += !!(status & BIT(i));
+		mtx->mt6761_stats[i].eof += !!(status & BIT(i + 10));
+		mtx->mt6761_stats[i].reg_update += !!(status1 & BIT(i));
+		mtx->mt6761_stats[i].update_timeout += !!(status1 & BIT(i + 10));
+	}
+	/* Original MT6761 IRQ instructions prove write-zero-to-clear here. */
+	writel(~status, mtx->regs + MT6761_MUTEX_INTSTA);
+	writel(~status1, mtx->regs + MT6761_MUTEX_INTSTA1);
+	if (!status && !status1)
+		mtx->mt6761_spurious++;
+	spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+	return status || status1 ? IRQ_HANDLED : IRQ_NONE;
+}
+
+/* Called with PM lock held, CPU IRQ disabled and no prepared handle. */
+static int mt6761_mutex_quiesce(struct mtk_mutex_ctx *mtx)
+{
+	u32 enables, enables1, value, status, status1;
+	unsigned int i;
+	int ret;
+
+	enables = readl(mtx->regs + MT6761_MUTEX_INTEN);
+	enables1 = readl(mtx->regs + MT6761_MUTEX_INTEN1);
+	/* Reserved overlay/MDP contexts belong to their real owner. */
+	if ((enables | enables1) & ~MT6761_MUTEX_IRQ_MASK)
+		return -EBUSY;
+	writel(enables & ~MT6761_MUTEX_IRQ_MASK, mtx->regs + MT6761_MUTEX_INTEN);
+	writel(enables1 & ~MT6761_MUTEX_IRQ_MASK, mtx->regs + MT6761_MUTEX_INTEN1);
+	for (i = 0; i < MT6761_DISPLAY_MUTEX_COUNT; i++) {
+		writel(0, mtx->regs + DISP_REG_MUTEX_EN(i));
+		writel(1, mtx->regs + DISP_REG_MUTEX_RST(i));
+		writel(0, mtx->regs + DISP_REG_MUTEX_RST(i));
+		ret = readl_poll_timeout(mtx->regs + DISP_REG_MUTEX_EN(i), value,
+				 !(value & 1) && !(readl(mtx->regs + DISP_REG_MUTEX_RST(i)) & 1),
+				 1, 10000);
+		if (ret)
+			return ret;
+	}
+	status = readl(mtx->regs + MT6761_MUTEX_INTSTA) & MT6761_MUTEX_IRQ_MASK;
+	status1 = readl(mtx->regs + MT6761_MUTEX_INTSTA1);
+	writel(~status, mtx->regs + MT6761_MUTEX_INTSTA);
+	writel(~status1, mtx->regs + MT6761_MUTEX_INTSTA1);
+	return 0;
+}
+
+static int mt6761_mutex_context_get(struct mtk_mutex_ctx *mtx)
+{
+	int ret;
+
+	if (mtx->mt6761_power_held)
+		return 0;
+	if (!try_module_get(THIS_MODULE))
+		return -ENODEV;
+	ret = pm_runtime_resume_and_get(mtx->dev);
+	if (ret < 0) {
+		module_put(THIS_MODULE);
+		return ret;
+	}
+	ret = clk_bulk_prepare_enable(ARRAY_SIZE(mtx->mt6761_clocks), mtx->mt6761_clocks);
+	if (ret) {
+		pm_runtime_put(mtx->dev);
+		module_put(THIS_MODULE);
+		return ret;
+	}
+	mtx->mt6761_power_held = true;
+	return 0;
+}
+
+static void mt6761_mutex_context_put(struct mtk_mutex_ctx *mtx)
+{
+	clk_bulk_disable_unprepare(ARRAY_SIZE(mtx->mt6761_clocks), mtx->mt6761_clocks);
+	pm_runtime_put(mtx->dev);
+	mtx->mt6761_power_held = false;
+	module_put(THIS_MODULE);
+}
+
+static int mt6761_mutex_prepare_owner(struct mtk_mutex_ctx *mtx,
+				     struct mtk_mutex *mutex)
+{
+	unsigned long flags;
+	bool first;
+	int ret;
+
+	mutex_lock(&mtx->mt6761_pm_lock);
+	spin_lock_irqsave(&mtx->mt6761_lock, flags);
+	if (mutex->mt6761_prepare_count == ~0U || mtx->mt6761_prepared_refs == ~0U) {
+		spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+		ret = -EOVERFLOW;
+		goto out;
+	}
+	spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+	ret = mt6761_mutex_context_get(mtx);
+	if (ret)
+		goto out;
+	first = !mtx->mt6761_prepared_refs;
+	if (first) {
+		ret = mt6761_mutex_quiesce(mtx);
+		if (ret) {
+			/* Retain clocks/domain for bounded retry; IRQ stays disabled. */
+			spin_lock_irqsave(&mtx->mt6761_lock, flags);
+			mtx->mt6761_quarantined = true;
+			mtx->mt6761_last_error = ret;
+			spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+			goto out;
+		}
+	}
+	spin_lock_irqsave(&mtx->mt6761_lock, flags);
+	if (mutex->mt6761_prepare_count == ~0U || mtx->mt6761_prepared_refs == ~0U) {
+		ret = -EOVERFLOW;
+	} else {
+		if (!mutex->mt6761_prepare_count++) {
+			mutex->mt6761_members = 0;
+			mutex->mt6761_dsi_sof = 0x41;
+			mutex->mt6761_sof_wait = false;
+			mutex->mt6761_needs_init = true;
+		}
+		mtx->mt6761_prepared_refs++;
+		mtx->mt6761_quarantined = false;
+		mtx->mt6761_last_error = 0;
+		mtx->mt6761_irq_accessible = true;
+	}
+	spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+	if (!ret && first)
+		enable_irq(mtx->mt6761_irq);
+	else if (ret && first)
+		mt6761_mutex_context_put(mtx);
+out:
+	if (ret) {
+		spin_lock_irqsave(&mtx->mt6761_lock, flags);
+		mtx->mt6761_last_error = ret;
+		spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+	}
+	mutex_unlock(&mtx->mt6761_pm_lock);
+	return ret;
+}
+
+static void mt6761_mutex_unprepare_owner(struct mtk_mutex_ctx *mtx,
+					 struct mtk_mutex *mutex)
+{
+	unsigned long flags;
+	bool last;
+	int ret;
+
+	mutex_lock(&mtx->mt6761_pm_lock);
+	spin_lock_irqsave(&mtx->mt6761_lock, flags);
+	if (WARN_ON(!mutex->mt6761_prepare_count || !mtx->mt6761_prepared_refs) ||
+	    (mutex->mt6761_prepare_count == 1 &&
+	     (mutex->mt6761_enabled || mutex->mt6761_cmdq_pending))) {
+		mtx->mt6761_last_error = -EBUSY;
+		spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+		goto out;
+	}
+	mutex->mt6761_prepare_count--;
+	last = !--mtx->mt6761_prepared_refs;
+	spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+	if (!last)
+		goto out;
+	/* disable_irq synchronizes any handler while all power votes still exist. */
+	disable_irq(mtx->mt6761_irq);
+	spin_lock_irqsave(&mtx->mt6761_lock, flags);
+	mtx->mt6761_irq_accessible = false;
+	spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+	ret = mt6761_mutex_quiesce(mtx);
+	spin_lock_irqsave(&mtx->mt6761_lock, flags);
+	mtx->mt6761_last_error = ret;
+	mtx->mt6761_quarantined = !!ret;
+	spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+	if (!ret)
+		mt6761_mutex_context_put(mtx);
+out:
+	mutex_unlock(&mtx->mt6761_pm_lock);
+}
+
+static void mt6761_mutex_write_members(struct mtk_mutex_ctx *mtx,
+				      struct mtk_mutex *mutex)
+{
+	u32 members = mutex->mt6761_members;
+	u32 sof = members & BIT(16) ? mutex->mt6761_dsi_sof : 0;
+
+	/* Every fitted DSI scenario includes the independent PWM sync input. */
+	if (members & BIT(16))
+		members |= BIT(19);
+	if (mutex->mt6761_sof_wait)
+		sof |= BIT(5);
+	if (mutex->mt6761_needs_init) {
+		/* First add follows component clock enable, unlike prepare/probe. */
+		writel_relaxed(0, mtx->regs + 0x30 + 0x20 * mutex->id);
+		writel_relaxed(0, mtx->regs + 0x2c + 0x20 * mutex->id);
+		mutex->mt6761_needs_init = false;
+	}
+	writel_relaxed(members, mtx->regs + 0x30 + 0x20 * mutex->id);
+	writel_relaxed(sof, mtx->regs + 0x2c + 0x20 * mutex->id);
+}
+
+static void mt6761_mutex_update_member(struct mtk_mutex_ctx *mtx,
+				      struct mtk_mutex *mutex,
+				      enum mtk_ddp_comp_id id, bool add)
+{
+	unsigned long flags;
+	u32 bit;
+
+	if (WARN_ON(id < 0 || id >= DDP_COMPONENT_ID_MAX || !mt6761_mutex_mod[id]))
+		return;
+	bit = BIT(mt6761_mutex_mod[id]);
+	spin_lock_irqsave(&mtx->mt6761_lock, flags);
+	if (WARN_ON(!mutex->mt6761_prepare_count))
+		goto out;
+	if (add)
+		mutex->mt6761_members |= bit;
+	else
+		mutex->mt6761_members &= ~bit;
+	mt6761_mutex_write_members(mtx, mutex);
+out:
+	spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+}
+
+int mt6761_mutex_set_dsi_mode(struct mtk_mutex *mutex,
+			    enum mt6761_mutex_dsi_mode mode)
+{
+	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
+						 mutex[mutex->id]);
+	unsigned long flags;
+	int ret = 0;
+
+	if (!mtx->data->mt6761)
+		return -EOPNOTSUPP;
+	if (mode < MT6761_MUTEX_DSI_VIDEO || mode > MT6761_MUTEX_DSI_COMMAND_EOF)
+		return -EINVAL;
+	spin_lock_irqsave(&mtx->mt6761_lock, flags);
+	if (!mutex->mt6761_prepare_count || !(mutex->mt6761_members & BIT(16))) {
+		ret = -EINVAL;
+		goto out;
+	}
+	mutex->mt6761_dsi_sof = mode == MT6761_MUTEX_DSI_VIDEO ? 0x41 :
+		mode == MT6761_MUTEX_DSI_COMMAND_EOF ? 0x40 : 0;
+	mt6761_mutex_write_members(mtx, mutex);
+out:
+	spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt6761_mutex_set_dsi_mode);
+
+int mt6761_mutex_set_sof_wait(struct mtk_mutex *mutex, bool wait)
+{
+	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
+						 mutex[mutex->id]);
+	unsigned long flags;
+	int ret = 0;
+
+	if (!mtx->data->mt6761)
+		return -EOPNOTSUPP;
+	spin_lock_irqsave(&mtx->mt6761_lock, flags);
+	if (!mutex->mt6761_prepare_count || mutex->mt6761_needs_init) {
+		ret = -EINVAL;
+		goto out;
+	}
+	mutex->mt6761_sof_wait = wait;
+	mt6761_mutex_write_members(mtx, mutex);
+out:
+	spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt6761_mutex_set_sof_wait);
+
+int mt6761_mutex_get_irq_stats(struct mtk_mutex *mutex,
+			     struct mt6761_mutex_irq_stats *stats)
+{
+	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
+						 mutex[mutex->id]);
+	unsigned long flags;
+
+	if (!mtx->data->mt6761 || mutex->id >= MT6761_DISPLAY_MUTEX_COUNT)
+		return -EOPNOTSUPP;
+	if (!stats)
+		return -EINVAL;
+	spin_lock_irqsave(&mtx->mt6761_lock, flags);
+	*stats = mtx->mt6761_stats[mutex->id];
+	stats->irq_calls = mtx->mt6761_irq_calls;
+	stats->spurious = mtx->mt6761_spurious;
+	stats->last_status = mtx->mt6761_last_status;
+	stats->last_status1 = mtx->mt6761_last_status1;
+	stats->last_error = mtx->mt6761_last_error;
+	stats->quarantined = mtx->mt6761_quarantined;
+	spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mt6761_mutex_get_irq_stats);
+
+static void mt6761_mutex_irq_mask(struct mtk_mutex_ctx *mtx,
+				 struct mtk_mutex *mutex, bool enable)
+{
+	u32 mask = BIT(mutex->id) | BIT(mutex->id + 10);
+	u32 value;
+
+	value = readl(mtx->regs + MT6761_MUTEX_INTEN);
+	writel(enable ? value | mask : value & ~mask, mtx->regs + MT6761_MUTEX_INTEN);
+	value = readl(mtx->regs + MT6761_MUTEX_INTEN1);
+	writel(enable ? value | mask : value & ~mask, mtx->regs + MT6761_MUTEX_INTEN1);
+}
+
+static void mt6761_mutex_toggle_enable(struct mtk_mutex_ctx *mtx,
+				      struct mtk_mutex *mutex, bool enable)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&mtx->mt6761_lock, flags);
+	if (WARN_ON(!mutex->mt6761_prepare_count || !mtx->mt6761_irq_accessible))
+		goto out;
+	if (enable) {
+		if (WARN_ON(!mutex->mt6761_members))
+			goto out;
+		mt6761_mutex_irq_mask(mtx, mutex, true);
+	}
+	writel(enable, mtx->regs + DISP_REG_MUTEX_EN(mutex->id));
+	if (!enable)
+		mt6761_mutex_irq_mask(mtx, mutex, false);
+	mutex->mt6761_enabled = enable;
+out:
+	spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+}
+
+static int mt6761_mutex_enable_cmdq(struct mtk_mutex_ctx *mtx,
+				   struct mtk_mutex *mutex, struct cmdq_pkt *pkt)
+{
+	unsigned long flags;
+	u32 reg = DISP_REG_MUTEX_EN(mutex->id);
+	int ret;
+
+	if (!pkt || !mtx->cmdq_reg.size || reg + 4 > mtx->cmdq_reg.size ||
+	    (u32)mtx->cmdq_reg.offset + reg > 0xffff)
+		return -EINVAL;
+	mutex_lock(&mtx->mt6761_pm_lock);
+	spin_lock_irqsave(&mtx->mt6761_lock, flags);
+	if (!mutex->mt6761_prepare_count || !mtx->mt6761_irq_accessible ||
+	    !mutex->mt6761_members) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+	if (mutex->mt6761_cmdq_pending == ~0U) {
+		ret = -EOVERFLOW;
+		goto unlock;
+	}
+	mutex->mt6761_cmdq_pending++;
+	mt6761_mutex_irq_mask(mtx, mutex, true);
+	spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+	/* Packet append may allocate; never call it with the IRQ spinlock held. */
+	ret = cmdq_pkt_write(pkt, mtx->cmdq_reg.subsys, mtx->cmdq_reg.offset + reg, 1);
+	if (ret) {
+		spin_lock_irqsave(&mtx->mt6761_lock, flags);
+		mutex->mt6761_cmdq_pending--;
+		if (!mutex->mt6761_cmdq_pending && !mutex->mt6761_enabled)
+			mt6761_mutex_irq_mask(mtx, mutex, false);
+		spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+	}
+	mutex_unlock(&mtx->mt6761_pm_lock);
+	return ret;
+unlock:
+	spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+	mutex_unlock(&mtx->mt6761_pm_lock);
+	return ret;
+}
+
+int mt6761_mutex_cmdq_complete(struct mtk_mutex *mutex)
+{
+	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
+						 mutex[mutex->id]);
+	unsigned long flags;
+	int ret = 0;
+
+	if (!mtx->data->mt6761)
+		return -EOPNOTSUPP;
+	spin_lock_irqsave(&mtx->mt6761_lock, flags);
+	if (!mutex->mt6761_cmdq_pending || !mutex->mt6761_prepare_count ||
+	    !mtx->mt6761_irq_accessible) {
+		ret = -EINVAL;
+		goto out;
+	}
+	mutex->mt6761_cmdq_pending--;
+	/* A late accepted packet may have undone an earlier CPU disable. */
+	mutex->mt6761_enabled = !!(readl(mtx->regs + DISP_REG_MUTEX_EN(mutex->id)) & 1);
+	if (!mutex->mt6761_cmdq_pending && !mutex->mt6761_enabled)
+		mt6761_mutex_irq_mask(mtx, mutex, false);
+out:
+	spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt6761_mutex_cmdq_complete);
 
 static const u8 mt2701_mutex_mod[DDP_COMPONENT_ID_MAX] = {
 	[DDP_COMPONENT_BLS] = MT2701_MUTEX_MOD_DISP_BLS,
@@ -848,14 +1318,26 @@ static const struct mtk_mutex_data mt8365_mutex_driver_data = {
 struct mtk_mutex *mtk_mutex_get(struct device *dev)
 {
 	struct mtk_mutex_ctx *mtx = dev_get_drvdata(dev);
+	unsigned long flags = 0;
 	int i;
 
-	for (i = 0; i < MTK_MUTEX_MAX_HANDLES; i++)
+	if (mtx->data->mt6761)
+		spin_lock_irqsave(&mtx->mt6761_lock, flags);
+	for (i = 0; i < (mtx->data->mt6761 ? MT6761_DISPLAY_MUTEX_COUNT :
+			MTK_MUTEX_MAX_HANDLES); i++)
 		if (!mtx->mutex[i].claimed) {
+			if (mtx->data->mt6761 && !try_module_get(THIS_MODULE)) {
+				spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+				return ERR_PTR(-ENODEV);
+			}
 			mtx->mutex[i].claimed = true;
+			if (mtx->data->mt6761)
+				spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
 			return &mtx->mutex[i];
 		}
 
+	if (mtx->data->mt6761)
+		spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
 	return ERR_PTR(-EBUSY);
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_get);
@@ -864,8 +1346,21 @@ void mtk_mutex_put(struct mtk_mutex *mutex)
 {
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
+	unsigned long flags;
 
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
+	if (mtx->data->mt6761) {
+		spin_lock_irqsave(&mtx->mt6761_lock, flags);
+		if (WARN_ON(mutex->mt6761_prepare_count || mutex->mt6761_cmdq_pending ||
+			    !mutex->claimed)) {
+			spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+			return;
+		}
+		mutex->claimed = false;
+		spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+		module_put(THIS_MODULE);
+		return;
+	}
 
 	mutex->claimed = false;
 }
@@ -875,6 +1370,8 @@ int mtk_mutex_prepare(struct mtk_mutex *mutex)
 {
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
+	if (mtx->data->mt6761)
+		return mt6761_mutex_prepare_owner(mtx, mutex);
 	return clk_prepare_enable(mtx->clk);
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_prepare);
@@ -883,6 +1380,10 @@ void mtk_mutex_unprepare(struct mtk_mutex *mutex)
 {
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
+	if (mtx->data->mt6761) {
+		mt6761_mutex_unprepare_owner(mtx, mutex);
+		return;
+	}
 	clk_disable_unprepare(mtx->clk);
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_unprepare);
@@ -897,6 +1398,10 @@ void mtk_mutex_add_comp(struct mtk_mutex *mutex,
 	unsigned int offset;
 
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
+	if (mtx->data->mt6761) {
+		mt6761_mutex_update_member(mtx, mutex, id, true);
+		return;
+	}
 
 	switch (id) {
 	case DDP_COMPONENT_DSI0:
@@ -948,6 +1453,10 @@ void mtk_mutex_remove_comp(struct mtk_mutex *mutex,
 	unsigned int offset;
 
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
+	if (mtx->data->mt6761) {
+		mt6761_mutex_update_member(mtx, mutex, id, false);
+		return;
+	}
 
 	switch (id) {
 	case DDP_COMPONENT_DSI0:
@@ -980,6 +1489,10 @@ void mtk_mutex_enable(struct mtk_mutex *mutex)
 						 mutex[mutex->id]);
 
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
+	if (mtx->data->mt6761) {
+		mt6761_mutex_toggle_enable(mtx, mutex, true);
+		return;
+	}
 
 	writel(1, mtx->regs + DISP_REG_MUTEX_EN(mutex->id));
 }
@@ -997,6 +1510,8 @@ int mtk_mutex_enable_by_cmdq(struct mtk_mutex *mutex, void *pkt)
 		dev_err(mtx->dev, "mediatek,gce-client-reg hasn't been set");
 		return -ENODEV;
 	}
+	if (mtx->data->mt6761)
+		return mt6761_mutex_enable_cmdq(mtx, mutex, cmdq_pkt);
 
 	cmdq_pkt_write(cmdq_pkt, mtx->cmdq_reg.subsys,
 		       mtx->addr + DISP_REG_MUTEX_EN(mutex->id), 1);
@@ -1010,6 +1525,10 @@ void mtk_mutex_disable(struct mtk_mutex *mutex)
 						 mutex[mutex->id]);
 
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
+	if (mtx->data->mt6761) {
+		mt6761_mutex_toggle_enable(mtx, mutex, false);
+		return;
+	}
 
 	writel(0, mtx->regs + DISP_REG_MUTEX_EN(mutex->id));
 }
@@ -1019,13 +1538,29 @@ void mtk_mutex_acquire(struct mtk_mutex *mutex)
 {
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
+	unsigned long flags = 0;
 	u32 tmp;
 
+	if (mtx->data->mt6761) {
+		spin_lock_irqsave(&mtx->mt6761_lock, flags);
+		if (WARN_ON(!mutex->mt6761_prepare_count || !mtx->mt6761_irq_accessible ||
+			    !mutex->mt6761_members)) {
+			spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+			return;
+		}
+		mt6761_mutex_irq_mask(mtx, mutex, true);
+		mutex->mt6761_enabled = true;
+	}
 	writel(1, mtx->regs + DISP_REG_MUTEX_EN(mutex->id));
 	writel(1, mtx->regs + DISP_REG_MUTEX(mutex->id));
 	if (readl_poll_timeout_atomic(mtx->regs + DISP_REG_MUTEX(mutex->id),
-				      tmp, tmp & INT_MUTEX, 1, 10000))
+				      tmp, tmp & INT_MUTEX, 1, 10000)) {
 		pr_err("could not acquire mutex %d\n", mutex->id);
+		if (mtx->data->mt6761)
+			mtx->mt6761_last_error = -ETIMEDOUT;
+	}
+	if (mtx->data->mt6761)
+		spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_acquire);
 
@@ -1033,8 +1568,18 @@ void mtk_mutex_release(struct mtk_mutex *mutex)
 {
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
+	unsigned long flags = 0;
 
+	if (mtx->data->mt6761) {
+		spin_lock_irqsave(&mtx->mt6761_lock, flags);
+		if (WARN_ON(!mutex->mt6761_prepare_count || !mtx->mt6761_irq_accessible)) {
+			spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+			return;
+		}
+	}
 	writel(0, mtx->regs + DISP_REG_MUTEX(mutex->id));
+	if (mtx->data->mt6761)
+		spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_release);
 
@@ -1047,6 +1592,9 @@ int mtk_mutex_write_mod(struct mtk_mutex *mutex,
 	u32 offset, mod_id;
 
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
+	/* This display instance has no proved MDP table; do not index NULL. */
+	if (mtx->data->mt6761)
+		return -EOPNOTSUPP;
 
 	if (idx < MUTEX_MOD_IDX_MDP_RDMA0 ||
 	    idx >= MUTEX_MOD_IDX_MAX) {
@@ -1076,6 +1624,8 @@ int mtk_mutex_write_sof(struct mtk_mutex *mutex,
 						 mutex[mutex->id]);
 
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
+	if (mtx->data->mt6761)
+		return -EOPNOTSUPP;
 
 	if (idx < MUTEX_SOF_IDX_SINGLE_MODE ||
 	    idx >= MUTEX_SOF_IDX_MAX) {
@@ -1090,6 +1640,86 @@ int mtk_mutex_write_sof(struct mtk_mutex *mutex,
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_write_sof);
 
+static ssize_t mt6761_mutex_state_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct mtk_mutex_ctx *mtx = dev_get_drvdata(dev);
+	struct mt6761_mutex_irq_stats stats[MT6761_DISPLAY_MUTEX_COUNT];
+	unsigned long flags;
+	unsigned int refs, i;
+	int error, count;
+	bool quarantined;
+	u64 irqs, spurious;
+
+	spin_lock_irqsave(&mtx->mt6761_lock, flags);
+	for (i = 0; i < MT6761_DISPLAY_MUTEX_COUNT; i++)
+		stats[i] = mtx->mt6761_stats[i];
+	refs = mtx->mt6761_prepared_refs;
+	error = mtx->mt6761_last_error;
+	quarantined = mtx->mt6761_quarantined;
+	irqs = mtx->mt6761_irq_calls;
+	spurious = mtx->mt6761_spurious;
+	spin_unlock_irqrestore(&mtx->mt6761_lock, flags);
+	count = sysfs_emit(buf, "prepared=%u quarantined=%u error=%d irqs=%llu spurious=%llu\n",
+			   refs, quarantined, error, irqs, spurious);
+	for (i = 0; i < MT6761_DISPLAY_MUTEX_COUNT; i++)
+		count += sysfs_emit_at(buf, count, "%u sof=%llu eof=%llu update=%llu timeout=%llu\n",
+				       i, stats[i].sof, stats[i].eof, stats[i].reg_update,
+				       stats[i].update_timeout);
+	return count;
+}
+static DEVICE_ATTR_RO(mt6761_mutex_state);
+
+static struct attribute *mt6761_mutex_attrs[] = {
+	&dev_attr_mt6761_mutex_state.attr,
+	NULL,
+};
+static const struct attribute_group mt6761_mutex_group = {
+	.attrs = mt6761_mutex_attrs,
+};
+
+static void mt6761_mutex_runtime_disable(void *data)
+{
+	struct device *dev = data;
+	struct mtk_mutex_ctx *mtx = dev_get_drvdata(dev);
+
+	/* Claimed handles pin a loadable provider; explicit unbind is suppressed. */
+	WARN_ON(mtx->mt6761_power_held);
+	pm_runtime_disable(dev);
+}
+
+static int mt6761_mutex_setup(struct platform_device *pdev, struct mtk_mutex_ctx *mtx)
+{
+	static const char * const clocks[] = {
+		"smi-common", "gals0", "gals1", "larb0", "26m", "dsi-mm", "dsi-if",
+	};
+	struct device *dev = &pdev->dev;
+	unsigned int i;
+	int ret;
+
+	if (!dev->pm_domain)
+		return dev_err_probe(dev, -ENODEV, "display power-domain attachment required\n");
+	if (of_property_count_strings(dev->of_node, "clock-names") != ARRAY_SIZE(clocks))
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(clocks); i++)
+		mtx->mt6761_clocks[i].id = clocks[i];
+	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(clocks), mtx->mt6761_clocks);
+	if (ret)
+		return dev_err_probe(dev, ret, "display context clocks unavailable\n");
+	mtx->mt6761_irq = platform_get_irq(pdev, 0);
+	if (mtx->mt6761_irq < 0)
+		return mtx->mt6761_irq;
+	pm_runtime_enable(dev);
+	ret = devm_add_action_or_reset(dev, mt6761_mutex_runtime_disable, dev);
+	if (ret)
+		return ret;
+	ret = devm_request_irq(dev, mtx->mt6761_irq, mt6761_mutex_irq, IRQF_NO_AUTOEN,
+			       dev_name(dev), mtx);
+	if (ret)
+		return ret;
+	return devm_device_add_group(dev, &mt6761_mutex_group);
+}
+
 static int mtk_mutex_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1100,6 +1730,9 @@ static int mtk_mutex_probe(struct platform_device *pdev)
 	mtx = devm_kzalloc(dev, sizeof(*mtx), GFP_KERNEL);
 	if (!mtx)
 		return -ENOMEM;
+	mtx->dev = dev;
+	spin_lock_init(&mtx->mt6761_lock);
+	mutex_init(&mtx->mt6761_pm_lock);
 
 	for (i = 0; i < MTK_MUTEX_MAX_HANDLES; i++)
 		mtx->mutex[i].id = i;
@@ -1118,6 +1751,12 @@ static int mtk_mutex_probe(struct platform_device *pdev)
 		return PTR_ERR(mtx->regs);
 	}
 	mtx->addr = regs->start;
+	platform_set_drvdata(pdev, mtx);
+	if (mtx->data->mt6761) {
+		ret = mt6761_mutex_setup(pdev, mtx);
+		if (ret)
+			return ret;
+	}
 
 	/* CMDQ is optional */
 	ret = cmdq_dev_get_client_reg(dev, &mtx->cmdq_reg, 0);
@@ -1130,6 +1769,7 @@ static int mtk_mutex_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id mutex_driver_dt_match[] = {
+	{ .compatible = "mediatek,mt6761-disp-mutex", .data = &mt6761_mutex_driver_data },
 	{ .compatible = "mediatek,mt2701-disp-mutex", .data = &mt2701_mutex_driver_data },
 	{ .compatible = "mediatek,mt2712-disp-mutex", .data = &mt2712_mutex_driver_data },
 	{ .compatible = "mediatek,mt6795-disp-mutex", .data = &mt6795_mutex_driver_data },
@@ -1153,6 +1793,7 @@ static struct platform_driver mtk_mutex_driver = {
 	.driver		= {
 		.name	= "mediatek-mutex",
 		.of_match_table = mutex_driver_dt_match,
+		.suppress_bind_attrs = true,
 	},
 };
 module_platform_driver(mtk_mutex_driver);

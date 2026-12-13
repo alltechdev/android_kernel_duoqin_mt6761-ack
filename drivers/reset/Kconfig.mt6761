@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config RESET_MT6761_LCM
+	tristate "MediaTek MT6761 video-mode panel reset"
+	depends on OF && PM_GENERIC_DOMAINS
+	select MFD_SYSCON
+	help
+	  Control the fitted video-mode panel reset through its shared MMSYS
+	  syscon. Each operation acquires the real MM domain and display clocks.
+	  This does not replace the MMSYS clock, routing or module-reset drivers.

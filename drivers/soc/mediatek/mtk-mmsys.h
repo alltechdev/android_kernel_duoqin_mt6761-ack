@@ -109,6 +109,8 @@ struct mtk_mmsys_routes {
  * @routes: Routing table of the mmsys.
  *          It provides mux settings from one module to another.
  * @num_routes: Array size of the routes.
+ * @num_disconnect_routes: Initial output-enable entries cleared on disconnect.
+ *                         Zero clears every matching route.
  * @sw0_rst_offset: Register offset for the reset control.
  * @num_resets: Number of reset bits that are defined
  * @is_vppsys: Whether the mmsys is VPPSYS (Video Processing Pipe)
@@ -134,6 +136,7 @@ struct mtk_mmsys_driver_data {
 	const char *clk_driver;
 	const struct mtk_mmsys_routes *routes;
 	const unsigned int num_routes;
+	const unsigned int num_disconnect_routes;
 	const u16 sw0_rst_offset;
 	const u8 *rst_tb;
 	const u32 num_resets;

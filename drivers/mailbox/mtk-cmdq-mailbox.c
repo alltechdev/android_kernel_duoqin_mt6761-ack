@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/mailbox_client.h>
 #include <linux/mailbox_controller.h>
 #include <linux/mailbox/mtk-cmdq-mailbox.h>
 #include <linux/of.h>
@@ -38,6 +39,9 @@
 #define CMDQ_THR_END_ADDR		0x24
 #define CMDQ_THR_WAIT_TOKEN		0x30
 #define CMDQ_THR_PRIORITY		0x40
+
+#define CMDQ_TPR_MASK			0xd0
+#define CMDQ_TPR_EN			BIT(31)
 
 #define GCE_GCTL_VALUE			0x48
 #define GCE_CTRL_BY_SW				GENMASK(2, 0)
@@ -81,6 +85,7 @@ struct cmdq {
 	const struct gce_plat	*pdata;
 	struct cmdq_thread	*thread;
 	struct clk_bulk_data	*clocks;
+	unsigned int		clock_count;
 	bool			suspended;
 };
 
@@ -90,6 +95,10 @@ struct gce_plat {
 	bool control_by_sw;
 	bool sw_ddr_en;
 	u32 gce_num;
+	bool has_timer_clock;
+	bool complete_on_error;
+	const u16 *initial_tokens;
+	unsigned int token_count;
 };
 
 static inline u32 cmdq_convert_gce_addr(dma_addr_t addr, const struct gce_plat *pdata)
@@ -150,18 +159,30 @@ static void cmdq_thread_resume(struct cmdq_thread *thread)
 	writel(CMDQ_THR_RESUME, thread->base + CMDQ_THR_SUSPEND_TASK);
 }
 
-static void cmdq_init(struct cmdq *cmdq)
+static void cmdq_init_events(struct cmdq *cmdq)
 {
-	int i;
-
-	WARN_ON(clk_bulk_enable(cmdq->pdata->gce_num, cmdq->clocks));
-
-	cmdq_gctl_value_toggle(cmdq, true);
+	unsigned int i;
 
 	writel(CMDQ_THR_ACTIVE_SLOT_CYCLES, cmdq->base + CMDQ_THR_SLOT_CYCLES);
 	for (i = 0; i <= CMDQ_MAX_EVENT; i++)
 		writel(i, cmdq->base + CMDQ_SYNC_TOKEN_UPDATE);
-	clk_bulk_disable(cmdq->pdata->gce_num, cmdq->clocks);
+	for (i = 0; i < cmdq->pdata->token_count; i++)
+		writel(BIT(16) | cmdq->pdata->initial_tokens[i],
+		       cmdq->base + CMDQ_SYNC_TOKEN_UPDATE);
+}
+
+static int cmdq_init(struct cmdq *cmdq)
+{
+	int ret;
+
+	ret = clk_bulk_enable(cmdq->clock_count, cmdq->clocks);
+	if (ret)
+		return ret;
+
+	cmdq_gctl_value_toggle(cmdq, true);
+	cmdq_init_events(cmdq);
+	clk_bulk_disable(cmdq->clock_count, cmdq->clocks);
+	return 0;
 }
 
 static int cmdq_thread_reset(struct cmdq *cmdq, struct cmdq_thread *thread)
@@ -297,11 +318,12 @@ static void cmdq_thread_irq_handler(struct cmdq *cmdq,
 		cmdq_thread_disable(cmdq, thread);
 }
 
-static irqreturn_t cmdq_irq_handler(int irq, void *dev)
+static irqreturn_t cmdq_handle_active_irq(int irq, void *dev)
 {
 	struct cmdq *cmdq = dev;
 	unsigned long irq_status, flags = 0L;
 	int bit;
+	bool handled = false;
 
 	irq_status = readl(cmdq->base + CMDQ_CURR_IRQ_STATUS) & cmdq->irq_mask;
 	if (!(irq_status ^ cmdq->irq_mask))
@@ -310,14 +332,32 @@ static irqreturn_t cmdq_irq_handler(int irq, void *dev)
 	for_each_clear_bit(bit, &irq_status, cmdq->pdata->thread_nr) {
 		struct cmdq_thread *thread = &cmdq->thread[bit];
 
+		if (!READ_ONCE(thread->chan))
+			continue;
+		handled = true;
 		spin_lock_irqsave(&thread->chan->lock, flags);
 		cmdq_thread_irq_handler(cmdq, thread);
 		spin_unlock_irqrestore(&thread->chan->lock, flags);
 	}
 
-	pm_runtime_mark_last_busy(cmdq->mbox.dev);
+	if (handled)
+		pm_runtime_mark_last_busy(cmdq->mbox.dev);
 
-	return IRQ_HANDLED;
+	return handled ? IRQ_HANDLED : IRQ_NONE;
+}
+
+static irqreturn_t cmdq_irq_handler(int irq, void *data)
+{
+	struct cmdq *cmdq = data;
+	struct device *dev = cmdq->mbox.dev;
+	irqreturn_t ret;
+
+	if (IS_ENABLED(CONFIG_PM) && pm_runtime_get_if_active(dev) <= 0)
+		return IRQ_NONE;
+	ret = cmdq_handle_active_irq(irq, data);
+	if (IS_ENABLED(CONFIG_PM))
+		pm_runtime_put_autosuspend(dev);
+	return ret;
 }
 
 static int cmdq_runtime_resume(struct device *dev)
@@ -325,11 +365,15 @@ static int cmdq_runtime_resume(struct device *dev)
 	struct cmdq *cmdq = dev_get_drvdata(dev);
 	int ret;
 
-	ret = clk_bulk_enable(cmdq->pdata->gce_num, cmdq->clocks);
+	ret = clk_bulk_enable(cmdq->clock_count, cmdq->clocks);
 	if (ret)
 		return ret;
 
 	cmdq_gctl_value_toggle(cmdq, true);
+	if (cmdq->pdata->has_timer_clock) {
+		writel(CMDQ_TPR_EN, cmdq->base + CMDQ_TPR_MASK);
+		cmdq_init_events(cmdq);
+	}
 	return 0;
 }
 
@@ -337,55 +381,68 @@ static int cmdq_runtime_suspend(struct device *dev)
 {
 	struct cmdq *cmdq = dev_get_drvdata(dev);
 
+	if (cmdq->pdata->has_timer_clock)
+		writel(0, cmdq->base + CMDQ_TPR_MASK);
 	cmdq_gctl_value_toggle(cmdq, false);
-	clk_bulk_disable(cmdq->pdata->gce_num, cmdq->clocks);
+	clk_bulk_disable(cmdq->clock_count, cmdq->clocks);
 	return 0;
 }
 
 static int cmdq_suspend(struct device *dev)
 {
 	struct cmdq *cmdq = dev_get_drvdata(dev);
-	struct cmdq_thread *thread;
-	int i;
-	bool task_running = false;
+	unsigned long flags;
+	unsigned int i;
+	int ret;
 
-	cmdq->suspended = true;
-
+	WRITE_ONCE(cmdq->suspended, true);
 	for (i = 0; i < cmdq->pdata->thread_nr; i++) {
-		thread = &cmdq->thread[i];
-		if (!list_empty(&thread->task_busy_list)) {
-			task_running = true;
-			break;
+		struct cmdq_thread *thread = &cmdq->thread[i];
+		struct mbox_chan *chan = &cmdq->mbox.chans[i];
+		bool busy;
+
+		spin_lock_irqsave(&chan->lock, flags);
+		busy = !list_empty(&thread->task_busy_list);
+		spin_unlock_irqrestore(&chan->lock, flags);
+		if (busy) {
+			WRITE_ONCE(cmdq->suspended, false);
+			return -EBUSY;
 		}
 	}
 
-	if (task_running)
-		dev_warn(dev, "exist running task(s) in suspend\n");
-
-	return pm_runtime_force_suspend(dev);
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		WRITE_ONCE(cmdq->suspended, false);
+	return ret;
 }
 
 static int cmdq_resume(struct device *dev)
 {
 	struct cmdq *cmdq = dev_get_drvdata(dev);
+	int ret;
 
-	WARN_ON(pm_runtime_force_resume(dev));
-	cmdq->suspended = false;
-
-	return 0;
+	ret = pm_runtime_force_resume(dev);
+	if (!ret)
+		WRITE_ONCE(cmdq->suspended, false);
+	return ret;
 }
 
-static void cmdq_remove(struct platform_device *pdev)
+static void cmdq_unprepare_clocks(void *data)
 {
-	struct cmdq *cmdq = platform_get_drvdata(pdev);
+	struct cmdq *cmdq = data;
 
-	if (!IS_ENABLED(CONFIG_PM))
-		cmdq_runtime_suspend(&pdev->dev);
-
-	clk_bulk_unprepare(cmdq->pdata->gce_num, cmdq->clocks);
+	clk_bulk_unprepare(cmdq->clock_count, cmdq->clocks);
 }
 
-static int cmdq_mbox_send_data(struct mbox_chan *chan, void *data)
+static void cmdq_power_down(void *data)
+{
+	struct device *dev = data;
+
+	if (!IS_ENABLED(CONFIG_PM) || !pm_runtime_status_suspended(dev))
+		cmdq_runtime_suspend(dev);
+}
+
+static int cmdq_try_submit(struct mbox_chan *chan, void *data)
 {
 	struct cmdq_pkt *pkt = (struct cmdq_pkt *)data;
 	struct cmdq_thread *thread = (struct cmdq_thread *)chan->con_priv;
@@ -393,9 +450,17 @@ static int cmdq_mbox_send_data(struct mbox_chan *chan, void *data)
 	struct cmdq_task *task;
 	u32 gce_addr;
 	dma_addr_t curr_pa, end_pa;
+	int ret;
 
-	/* Client should not flush new tasks if suspended. */
-	WARN_ON(cmdq->suspended);
+	if (READ_ONCE(cmdq->suspended))
+		return -EBUSY;
+	if (!pkt || !pkt->va_base || !pkt->cmd_buf_size ||
+	    pkt->cmd_buf_size > pkt->buf_size || !IS_ALIGNED(pkt->cmd_buf_size, CMDQ_INST_SIZE) ||
+	    !IS_ALIGNED(pkt->pa_base, CMDQ_INST_SIZE))
+		return -EINVAL;
+	if (cmdq->pdata->has_timer_clock &&
+	    (pkt->pa_base > U32_MAX || pkt->cmd_buf_size > U32_MAX - pkt->pa_base))
+		return -ERANGE;
 
 	task = kzalloc(sizeof(*task), GFP_ATOMIC);
 	if (!task)
@@ -414,7 +479,11 @@ static int cmdq_mbox_send_data(struct mbox_chan *chan, void *data)
 		 * set CMDQ_THR_ENABLED to CMDQ_THR_ENABLE_TASK will enable
 		 * thread and make it running.
 		 */
-		WARN_ON(cmdq_thread_reset(cmdq, thread) < 0);
+		ret = cmdq_thread_reset(cmdq, thread);
+		if (ret) {
+			kfree(task);
+			return ret;
+		}
 
 		gce_addr = cmdq_convert_gce_addr(task->pa_base, cmdq->pdata);
 		writel(gce_addr, thread->base + CMDQ_THR_CURR_ADDR);
@@ -425,7 +494,12 @@ static int cmdq_mbox_send_data(struct mbox_chan *chan, void *data)
 		writel(CMDQ_THR_IRQ_EN, thread->base + CMDQ_THR_IRQ_ENABLE);
 		writel(CMDQ_THR_ENABLED, thread->base + CMDQ_THR_ENABLE_TASK);
 	} else {
-		WARN_ON(cmdq_thread_suspend(cmdq, thread) < 0);
+		ret = cmdq_thread_suspend(cmdq, thread);
+		if (ret) {
+			cmdq_thread_resume(thread);
+			kfree(task);
+			return ret;
+		}
 		gce_addr = readl(thread->base + CMDQ_THR_CURR_ADDR);
 		curr_pa = cmdq_revert_gce_addr(gce_addr, cmdq->pdata);
 		gce_addr = readl(thread->base + CMDQ_THR_END_ADDR);
@@ -449,6 +523,29 @@ static int cmdq_mbox_send_data(struct mbox_chan *chan, void *data)
 	return 0;
 }
 
+static int cmdq_mbox_send_data(struct mbox_chan *chan, void *data)
+{
+	struct cmdq *cmdq = dev_get_drvdata(chan->mbox->dev);
+	struct cmdq_cb_data failed;
+	int ret;
+
+	ret = cmdq_try_submit(chan, data);
+	if (!ret || !cmdq->pdata->complete_on_error || !chan->cl->rx_callback)
+		return ret;
+
+	/*
+	 * The mailbox core already queued this packet. Returning a controller
+	 * error leaves it on the software queue for retry. MT6761 clients
+	 * recycle DMA storage after flush, which only drains hardware tasks.
+	 * Consume the entry and deliver the error through the usual completion
+	 * path while the channel lock still excludes IRQ and shutdown.
+	 */
+	failed.sta = ret;
+	failed.pkt = data;
+	mbox_chan_received_data(chan, &failed);
+	return 0;
+}
+
 static int cmdq_mbox_startup(struct mbox_chan *chan)
 {
 	return 0;
@@ -461,7 +558,8 @@ static void cmdq_mbox_shutdown(struct mbox_chan *chan)
 	struct cmdq_task *task, *tmp;
 	unsigned long flags;
 
-	WARN_ON(pm_runtime_get_sync(cmdq->mbox.dev) < 0);
+	if (pm_runtime_resume_and_get(cmdq->mbox.dev) < 0)
+		return;
 
 	spin_lock_irqsave(&thread->chan->lock, flags);
 	if (list_empty(&thread->task_busy_list))
@@ -505,7 +603,7 @@ static int cmdq_mbox_flush(struct mbox_chan *chan, unsigned long timeout)
 	u32 enable;
 	int ret;
 
-	ret = pm_runtime_get_sync(cmdq->mbox.dev);
+	ret = pm_runtime_resume_and_get(cmdq->mbox.dev);
 	if (ret < 0)
 		return ret;
 
@@ -513,7 +611,11 @@ static int cmdq_mbox_flush(struct mbox_chan *chan, unsigned long timeout)
 	if (list_empty(&thread->task_busy_list))
 		goto out;
 
-	WARN_ON(cmdq_thread_suspend(cmdq, thread) < 0);
+	ret = cmdq_thread_suspend(cmdq, thread);
+	if (ret) {
+		cmdq_thread_resume(thread);
+		goto out;
+	}
 	if (!cmdq_thread_is_in_wfe(thread))
 		goto wait;
 
@@ -534,7 +636,7 @@ out:
 	pm_runtime_mark_last_busy(cmdq->mbox.dev);
 	pm_runtime_put_autosuspend(cmdq->mbox.dev);
 
-	return 0;
+	return ret;
 
 wait:
 	cmdq_thread_resume(thread);
@@ -544,6 +646,7 @@ wait:
 		dev_err(cmdq->mbox.dev, "Fail to wait GCE thread 0x%x done\n",
 			(u32)(thread->base - cmdq->base));
 
+		pm_runtime_put_autosuspend(cmdq->mbox.dev);
 		return -EFAULT;
 	}
 	pm_runtime_mark_last_busy(cmdq->mbox.dev);
@@ -561,15 +664,15 @@ static const struct mbox_chan_ops cmdq_mbox_chan_ops = {
 static struct mbox_chan *cmdq_xlate(struct mbox_controller *mbox,
 		const struct of_phandle_args *sp)
 {
-	int ind = sp->args[0];
+	unsigned int ind = sp->args[0];
 	struct cmdq_thread *thread;
 
-	if (ind >= mbox->num_chans)
+	if (sp->args_count != 2 || ind >= mbox->num_chans || sp->args[1] > 7)
 		return ERR_PTR(-EINVAL);
 
 	thread = (struct cmdq_thread *)mbox->chans[ind].con_priv;
 	thread->priority = sp->args[1];
-	thread->chan = &mbox->chans[ind];
+	WRITE_ONCE(thread->chan, &mbox->chans[ind]);
 
 	return &mbox->chans[ind];
 }
@@ -580,10 +683,17 @@ static int cmdq_get_clocks(struct device *dev, struct cmdq *cmdq)
 	struct device_node *node, *parent = dev->of_node->parent;
 	struct clk_bulk_data *clks;
 
-	cmdq->clocks = devm_kcalloc(dev, cmdq->pdata->gce_num,
+	cmdq->clock_count = cmdq->pdata->gce_num + cmdq->pdata->has_timer_clock;
+	cmdq->clocks = devm_kcalloc(dev, cmdq->clock_count,
 				    sizeof(*cmdq->clocks), GFP_KERNEL);
 	if (!cmdq->clocks)
 		return -ENOMEM;
+
+	if (cmdq->pdata->has_timer_clock) {
+		cmdq->clocks[0].id = "gce";
+		cmdq->clocks[1].id = "gce-timer";
+		return devm_clk_bulk_get(dev, cmdq->clock_count, cmdq->clocks);
+	}
 
 	if (cmdq->pdata->gce_num == 1) {
 		clks = &cmdq->clocks[0];
@@ -660,8 +770,9 @@ static int cmdq_probe(struct platform_device *pdev)
 	if (err)
 		return err;
 
-	dma_set_coherent_mask(dev,
-			      DMA_BIT_MASK(sizeof(u32) * BITS_PER_BYTE + cmdq->pdata->shift));
+	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32 + cmdq->pdata->shift));
+	if (err)
+		return err;
 
 	cmdq->mbox.dev = dev;
 	cmdq->mbox.chans = devm_kcalloc(dev, cmdq->pdata->thread_nr,
@@ -691,9 +802,16 @@ static int cmdq_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, cmdq);
 
-	WARN_ON(clk_bulk_prepare(cmdq->pdata->gce_num, cmdq->clocks));
+	err = clk_bulk_prepare(cmdq->clock_count, cmdq->clocks);
+	if (err)
+		return err;
+	err = devm_add_action_or_reset(dev, cmdq_unprepare_clocks, cmdq);
+	if (err)
+		return err;
 
-	cmdq_init(cmdq);
+	err = cmdq_init(cmdq);
+	if (err)
+		return err;
 
 	err = devm_request_irq(dev, cmdq->irq, cmdq_irq_handler, IRQF_SHARED,
 			       "mtk_cmdq", cmdq);
@@ -709,6 +827,9 @@ static int cmdq_probe(struct platform_device *pdev)
 			return err;
 	}
 
+	err = devm_add_action_or_reset(dev, cmdq_power_down, dev);
+	if (err)
+		return err;
 	err = devm_pm_runtime_enable(dev);
 	if (err)
 		return err;
@@ -730,6 +851,19 @@ static const struct dev_pm_ops cmdq_pm_ops = {
 	.resume = cmdq_resume,
 	SET_RUNTIME_PM_OPS(cmdq_runtime_suspend,
 			   cmdq_runtime_resume, NULL)
+};
+
+/* F21 mailbox defaults, including the five GPR resource tokens. */
+static const u16 mt6761_initial_tokens[] = { 700, 701, 702, 703, 704, 710, 711 };
+
+static const struct gce_plat gce_plat_mt6761 = {
+	.thread_nr = 16,
+	.shift = 0,
+	.gce_num = 1,
+	.has_timer_clock = true,
+	.complete_on_error = true,
+	.initial_tokens = mt6761_initial_tokens,
+	.token_count = ARRAY_SIZE(mt6761_initial_tokens),
 };
 
 static const struct gce_plat gce_plat_mt6779 = {
@@ -783,6 +917,7 @@ static const struct gce_plat gce_plat_mt8195 = {
 };
 
 static const struct of_device_id cmdq_of_ids[] = {
+	{ .compatible = "mediatek,mt6761-gce", .data = &gce_plat_mt6761 },
 	{.compatible = "mediatek,mt6779-gce", .data = (void *)&gce_plat_mt6779},
 	{.compatible = "mediatek,mt8173-gce", .data = (void *)&gce_plat_mt8173},
 	{.compatible = "mediatek,mt8183-gce", .data = (void *)&gce_plat_mt8183},
@@ -796,7 +931,6 @@ MODULE_DEVICE_TABLE(of, cmdq_of_ids);
 
 static struct platform_driver cmdq_drv = {
 	.probe = cmdq_probe,
-	.remove = cmdq_remove,
 	.driver = {
 		.name = "mtk_cmdq",
 		.pm = &cmdq_pm_ops,

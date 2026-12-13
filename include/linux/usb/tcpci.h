@@ -204,6 +204,13 @@ struct tcpci;
  *		swap following Discover Identity on SOP' occurs.
  *		Return true when the TCPM is allowed to request a Vconn swap
  *		after Discovery Identity on SOP.
+ * @vendor_alert_mask:
+ *		Additional standard alert bits handled by the chip IRQ handler,
+ *		for example vendor-specific VCONN fault recovery.
+ * @is_vbus_vsafe0v:
+ *		Optional; Read a chip-specific VSAFE0V status register. The chip driver
+ *		must notify TCPM of its vendor interrupt independently of standard
+ *		TCPCI extended-status interrupts. Errors must return false.
  * @set_orientation:
  *		Optional; Enable setting the connector orientation
  *		CONFIG_STANDARD_OUTPUT (0x18) bit0.
@@ -227,6 +234,8 @@ struct tcpci_data {
 					     bool capable);
 	void (*check_contaminant)(struct tcpci *tcpci, struct tcpci_data *data);
 	bool (*attempt_vconn_swap_discovery)(struct tcpci *tcpci, struct tcpci_data *data);
+	u16 vendor_alert_mask;
+	bool (*is_vbus_vsafe0v)(struct tcpci *tcpci, struct tcpci_data *data);
 };
 
 struct tcpci *tcpci_register_port(struct device *dev, struct tcpci_data *data);

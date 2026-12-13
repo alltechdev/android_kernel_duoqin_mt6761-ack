@@ -511,6 +511,9 @@ static bool tcpci_is_vbus_vsafe0v(struct tcpc_dev *tcpc)
 	unsigned int reg;
 	int ret;
 
+	if (tcpci->data->is_vbus_vsafe0v)
+		return tcpci->data->is_vbus_vsafe0v(tcpci, tcpci->data);
+
 	ret = regmap_read(tcpci->regmap, TCPC_EXTENDED_STATUS, &reg);
 	if (ret < 0)
 		return false;
@@ -704,6 +707,7 @@ static int tcpci_init(struct tcpc_dev *tcpc)
 			return ret;
 	}
 
+	reg |= tcpci->data->vendor_alert_mask;
 	tcpci->alert_mask = reg;
 
 	return 0;
@@ -873,7 +877,7 @@ struct tcpci *tcpci_register_port(struct device *dev, struct tcpci_data *data)
 				   TCPC_POWER_CTRL_BLEED_DISCHARGE);
 	}
 
-	if (tcpci->data->vbus_vsafe0v)
+	if (tcpci->data->vbus_vsafe0v || tcpci->data->is_vbus_vsafe0v)
 		tcpci->tcpc.is_vbus_vsafe0v = tcpci_is_vbus_vsafe0v;
 
 	if (tcpci->data->set_orientation)

@@ -1338,6 +1338,14 @@ config SPI_SPIDEV
 	help
 	  This supports user mode SPI protocol drivers.
 
+# SPDX-License-Identifier: GPL-2.0-only
+config SPI_SPIDEV_F21_IR
+	bool "Qin F21 Pro SPI3 consumer infrared support"
+	depends on SPI_SPIDEV=y && SPI_MT65XX=y && OF && REGULATOR
+	help
+	  Enable the F21 Pro transmitter on SPI3 CS0, including power management,
+	  the 32 KiB Android transfer buffer and factory diagnostic controls.
+
 config SPI_LOOPBACK_TEST
 	tristate "spi loopback test framework support"
 	depends on m

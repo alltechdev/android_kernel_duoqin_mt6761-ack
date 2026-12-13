@@ -20,14 +20,32 @@ properties:
   compatible:
     enum:
       - mediatek,mt6370-tcpc
+      - mediatek,mt6371-tcpc
 
   interrupts:
     maxItems: 1
+
+  charger:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Charger supply owning sink detection and OTG boost policy.
+
+  vbus-supply:
+    description: Charger OTG boost supply controlled by the Type-C policy.
 
   connector:
     type: object
     $ref: /schemas/connector/usb-connector.yaml#
     unevaluatedProperties: false
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: mediatek,mt6371-tcpc
+    then:
+      required:
+        - vbus-supply
+        - charger
 
 additionalProperties: false
 

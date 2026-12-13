@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/mmc/mediatek,mt6761-mmc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6761 MSDC with native GP1 inline AES
+
+maintainers:
+  - alltechdev <github@alltech.dev>
+
+description: |
+  MT6761 uses separate controller and TOP pad banks. The measured F21 board
+  uses the GP1 AES engine and software command queue, not a CQHCI MMIO block.
+  Source/host/AES clock IDs are preserved from its running device tree. The
+  stock eMMC node provides VEMC but no VQMMC supply, so no fictional rail or
+  reset controller is required by this binding. Their electrical/lifecycle
+  qualification remains a board integration obligation.
+
+allOf:
+  - $ref: mmc-controller.yaml#
+
+properties:
+  compatible:
+    const: mediatek,mt6761-mmc
+  reg:
+    items:
+      - description: MSDC controller registers
+      - description: TOP pad registers
+  interrupts:
+    maxItems: 1
+  clocks:
+    items:
+      - description: MSDC functional gate
+      - description: MSDC host bus gate
+      - description: GP1 AES gate
+  clock-names:
+    items:
+      - const: source
+      - const: hclk
+      - const: crypto
+  pinctrl-names:
+    items:
+      - const: default
+      - const: state_uhs
+  pinctrl-0: true
+  pinctrl-1: true
+  mediatek,tuning-step:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Number of combined receive delay-line scan positions.
+    enum: [32, 64]
+  mediatek,hs400-ds-dly3:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Third data-strobe input delay-line stage for HS400.
+    maximum: 31
+  supports-cqe: false
+  vmmc-supply: true
+  vqmmc-supply: true
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - clock-names
+  - pinctrl-names
+  - pinctrl-0
+  - pinctrl-1
+  - vmmc-supply
+
+unevaluatedProperties: false

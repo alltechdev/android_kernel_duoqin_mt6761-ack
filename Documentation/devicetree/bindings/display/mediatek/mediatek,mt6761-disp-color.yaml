@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/mediatek/mediatek,mt6761-disp-color.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6761 display COLOR2.0 processor
+
+maintainers:
+  - alltechdev <github@alltech.dev>
+
+description: |
+  COLOR0 performs indexed or cached-register picture quality processing,
+  RGB/YUV wrapper conversion, partial updates and split-window bypass. The
+  measured stock resource is 0x1400f000 and its dedicated MMSYS clock is12.
+  The stock driver does not register a COLOR IRQ handler. An optional measured
+  interrupt resource is recorded but is not unmasked by this provider. No
+  acknowledgement semantics or IRQ-driven completion is assumed.
+
+properties:
+  compatible:
+    const: mediatek,mt6761-disp-color
+
+  reg:
+    maxItems: 1
+
+  clocks:
+    maxItems: 1
+
+  power-domains:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+    description: Measured COLOR interrupt, retained masked by Linux.
+
+  mediatek,gce-client-reg:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      items:
+        - description: GCE provider
+        - description: GCE subsystem identifier
+        - description: Register offset
+        - description: Register size
+    description: GCE provider, subsystem, register offset and size.
+
+required:
+  - compatible
+  - reg
+  - clocks
+  - power-domains
+
+additionalProperties: false
+
+examples:
+  - |
+    color@1400f000 {
+        compatible = "mediatek,mt6761-disp-color";
+        reg = <0x1400f000 0x1000>;
+        clocks = <&mmsys 12>;
+        power-domains = <&scpsys 3>;
+    };
+...

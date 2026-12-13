@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/mediatek,mt6761-keypad.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+title: MediaTek MT6761 flat matrix keypad
+maintainers:
+  - alltechdev <github@alltech.dev>
+description: |
+  The MT6761 F21 vendor interface exposes 72 active-low scan positions in
+  five 16-bit status words. Firmware-established matrix selection is retained.
+  The raw debounce field and flat map preserve the measured device contract;
+  electrical matrix dimensions are not inferred from the keycode array.
+properties:
+  compatible:
+    const: mediatek,mt6761-keypad
+  reg:
+    maxItems: 1
+  interrupts:
+    maxItems: 1
+  clocks:
+    maxItems: 1
+  clock-names:
+    const: kpd
+  wakeup-source: true
+  mediatek,kpd-key-debounce:
+    description: Raw 14-bit debounce register value.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 16383
+  mediatek,kpd-hw-map-num:
+    description: Number of valid entries in the flat hardware keymap.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 72
+  mediatek,kpd-hw-init-map:
+    description: Linux keycodes indexed by hardware scan position; zero is unused.
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 1
+    maxItems: 72
+    items:
+      minimum: 0
+      maximum: 767
+  mediatek,kpd-sw-pwrkey:
+    description: Measured firmware metadata retained separately from Linux matrix reporting.
+    $ref: /schemas/types.yaml#/definitions/uint32
+  mediatek,kpd-hw-pwrkey:
+    description: Measured firmware metadata retained separately from Linux matrix reporting.
+    $ref: /schemas/types.yaml#/definitions/uint32
+  mediatek,kpd-sw-rstkey:
+    description: Measured firmware metadata retained separately from Linux matrix reporting.
+    $ref: /schemas/types.yaml#/definitions/uint32
+  mediatek,kpd-hw-rstkey:
+    description: Measured firmware metadata retained separately from Linux matrix reporting.
+    $ref: /schemas/types.yaml#/definitions/uint32
+  mediatek,kpd-use-extend-type:
+    description: Measured firmware metadata retained separately from Linux matrix reporting.
+    $ref: /schemas/types.yaml#/definitions/uint32
+  mediatek,kpd-pwrkey-eint-gpio:
+    description: Measured firmware metadata retained separately from Linux matrix reporting.
+    $ref: /schemas/types.yaml#/definitions/uint32
+  mediatek,kpd-pwkey-gpio-din:
+    description: Measured firmware metadata retained separately from Linux matrix reporting.
+    $ref: /schemas/types.yaml#/definitions/uint32
+  mediatek,kpd-hw-dl-key0:
+    description: Measured firmware metadata retained separately from Linux matrix reporting.
+    $ref: /schemas/types.yaml#/definitions/uint32
+  mediatek,kpd-hw-recovery-key:
+    description: Measured firmware metadata retained separately from Linux matrix reporting.
+    $ref: /schemas/types.yaml#/definitions/uint32
+  mediatek,kpd-hw-factory-key:
+    description: Measured firmware metadata retained separately from Linux matrix reporting.
+    $ref: /schemas/types.yaml#/definitions/uint32
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - clock-names
+  - pinctrl-names
+  - pinctrl-0
+  - mediatek,kpd-key-debounce
+  - mediatek,kpd-hw-map-num
+  - mediatek,kpd-hw-init-map
+additionalProperties: false

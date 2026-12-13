@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/reset/mediatek,mt6761-lcm-reset.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6761 video-mode panel reset
+
+maintainers:
+  - alltechdev <github@alltech.dev>
+
+description: |
+  The fitted video-mode panel uses the dedicated MMSYS LCM_RST_B word at
+  offset 0x150. Zero asserts reset and one deasserts it. This controller is
+  a consumer of the existing MT6761 MMSYS syscon and clock provider. It does
+  not replace that provider or expose the separate MMSYS module-reset banks.
+  Each operation temporarily holds the MM domain and the stock-established
+  display-top and DSI digital clock gates. The panel owns sequence delays.
+  The target MMSYS syscon must describe the actual MT6761 register layout.
+
+properties:
+  compatible:
+    const: mediatek,mt6761-lcm-reset
+
+  mediatek,mmsys:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Phandle of the shared MT6761 MMSYS syscon and clock controller.
+
+  '#reset-cells':
+    const: 0
+
+  power-domains:
+    maxItems: 1
+    description: Real MM display power domain.
+
+  clocks:
+    minItems: 7
+    maxItems: 7
+
+  clock-names:
+    items:
+      - const: smi-common
+      - const: gals0
+      - const: gals1
+      - const: larb0
+      - const: 26m
+      - const: dsi-mm
+      - const: dsi-if
+
+required:
+  - compatible
+  - mediatek,mmsys
+  - '#reset-cells'
+  - power-domains
+  - clocks
+  - clock-names
+
+additionalProperties: false

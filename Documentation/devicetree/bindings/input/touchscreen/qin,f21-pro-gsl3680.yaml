@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/touchscreen/qin,f21-pro-gsl3680.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qin F21 Pro Silead GSL3680 touchscreen
+
+maintainers:
+  - alltechdev <github@alltech.dev>
+
+description: |
+  The controller uses the F21 Pro panel-specific firmware, point filters,
+  and legacy 480 by 640 Android input interface. The expected interrupt
+  is a rising edge. The reset input is active low.
+
+allOf:
+  - $ref: touchscreen.yaml#
+
+properties:
+  compatible:
+    const: qin,f21-pro-gsl3680
+
+  reg:
+    const: 0x40
+
+  interrupts:
+    maxItems: 1
+
+  reset-gpios:
+    maxItems: 1
+
+  vtouch-supply:
+    description: MT6357 VLDO28 supply at 2.8 V.
+
+  panel: true
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - reset-gpios
+  - vtouch-supply
+  - panel
+
+unevaluatedProperties: false

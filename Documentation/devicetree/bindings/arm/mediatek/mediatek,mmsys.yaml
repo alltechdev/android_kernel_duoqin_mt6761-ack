@@ -23,6 +23,7 @@ properties:
           - enum:
               - mediatek,mt2701-mmsys
               - mediatek,mt2712-mmsys
+              - mediatek,mt6761-mmsys
               - mediatek,mt6765-mmsys
               - mediatek,mt6779-mmsys
               - mediatek,mt6795-mmsys
@@ -60,6 +61,9 @@ properties:
           - const: syscon
 
   reg:
+    maxItems: 1
+
+  interrupts:
     maxItems: 1
 
   power-domains:
@@ -125,6 +129,19 @@ required:
   - compatible
   - reg
   - "#clock-cells"
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6761-mmsys
+    then:
+      required:
+        - interrupts
+    else:
+      properties:
+        interrupts: false
 
 additionalProperties: false
 

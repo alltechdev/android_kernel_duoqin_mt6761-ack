@@ -1,0 +1,176 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/leds/backlight/mediatek,mt6371-f21-backlight.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MT6371 F21 backlight current and legacy LED interfaces
+
+maintainers:
+  - alltechdev <github@alltech.dev>
+
+description: |
+  The F21 uses MT6371 WLED current control with an independent external
+  display PWM signal. The profile describes the complete PMIC cold startup.
+  The native class exposes raw current codes with zero meaning off. The
+  legacy LED class preserves the 8-bit double-floor maximum-code mapping.
+  Neither interface controls the separate display PWM signal.
+
+allOf:
+  - $ref: common.yaml#
+  - if:
+      properties:
+        mediatek,external-enable:
+          const: 1
+    then:
+      required:
+        - enable-gpios
+    else:
+      properties:
+        enable-gpios: false
+
+properties:
+  compatible:
+    const: mediatek,mt6371-f21-backlight
+
+  enable-gpios:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  interrupt-names:
+    const: bled_ocp
+
+  mediatek,external-enable:
+    description: External enable-pin selection in BLED enable bit 7.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 1
+
+  mediatek,channel-mask:
+    description: Four-channel selection mask written into BLED enable bits 5 through 2.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 15
+
+  mediatek,linear-map:
+    description: Linear mapping selection. Zero clears the stock mapping bit 1.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 1
+
+  mediatek,ovp-level:
+    description: Over-voltage protection selector in boost-control bits 6 through 5.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 3
+
+  mediatek,ocp-level:
+    description: Over-current protection selector in boost-control bits 2 through 1.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 3
+
+  mediatek,pwm-enable:
+    description: External display PWM input enable in the PWM control byte bit 7.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 1
+
+  mediatek,pwm-sample:
+    description: PWM sample selector in bits 4 through 3.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 3
+
+  mediatek,pwm-deglitch:
+    description: PWM deglitch selector in bits 6 through 5.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 3
+
+  mediatek,pwm-hysteresis-enable:
+    description: PWM input hysteresis enable in bit 2.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 1
+
+  mediatek,pwm-hysteresis:
+    description: PWM input hysteresis selector in bits 1 through 0.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 3
+
+  mediatek,pwm-average-cycle:
+    description: Averaging selector ORed into the original 0xff initialization byte.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 7
+
+  mediatek,ramp-time:
+    description: Current ramp selector in the ramp-control upper nibble.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 15
+
+  mediatek,flash-ramp:
+    description: Flash ramp selector in bits 5 through 3 of the flash control byte.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 7
+
+  mediatek,maximum-code:
+    description: Maximum code used by both integer floors of the legacy LED mapping.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 2047
+
+  mediatek,current-scale:
+    description: Current scale selector in mode-control bits 5 through 4.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 3
+
+  mediatek,pwm-filter-coefficient:
+    description: PWM low-pass filter coefficient in mode-control bits 3 through 2.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 3
+
+  mediatek,pwm-filter-enable:
+    description: PWM low-pass filter enable in mode-control bit 1.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 1
+
+  mediatek,current-mode:
+    description: Current mode selector in mode-control bit 0.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 1
+
+required:
+  - compatible
+  - interrupts
+  - interrupt-names
+  - mediatek,external-enable
+  - mediatek,channel-mask
+  - mediatek,linear-map
+  - mediatek,ovp-level
+  - mediatek,ocp-level
+  - mediatek,pwm-enable
+  - mediatek,pwm-sample
+  - mediatek,pwm-deglitch
+  - mediatek,pwm-hysteresis-enable
+  - mediatek,pwm-hysteresis
+  - mediatek,pwm-average-cycle
+  - mediatek,ramp-time
+  - mediatek,flash-ramp
+  - mediatek,maximum-code
+  - mediatek,current-scale
+  - mediatek,pwm-filter-coefficient
+  - mediatek,pwm-filter-enable
+  - mediatek,current-mode
+
+additionalProperties: false

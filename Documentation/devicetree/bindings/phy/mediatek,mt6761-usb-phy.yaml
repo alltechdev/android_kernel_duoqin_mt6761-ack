@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/phy/mediatek,mt6761-usb-phy.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6761 USB2 PHY
+
+maintainers:
+  - alltechdev <github@alltech.dev>
+
+description: |
+  The MT6761 USB2 PHY uses the SIF register window and one dedicated USB
+  SRAM configuration register in the infrastructure MBIST block. Device
+  calibration comes from word 107 of the firmware device information array.
+
+properties:
+  compatible:
+    const: mediatek,mt6761-usb-phy
+  reg:
+    items:
+      - description: SIF including the USB2 register bank and frequency meter
+      - description: USB SRAM configuration word at infra_mbist offset 0x2c
+  reg-names:
+    items:
+      - const: sif
+      - const: sram
+  "#phy-cells":
+    const: 0
+  clocks:
+    items:
+      - description: Infrastructure ICUSB gate
+      - description: USB top clock selector
+      - description: UNIVPLL3 divided by four
+  clock-names:
+    items:
+      - const: main
+      - const: mcu
+      - const: univpll
+  nvmem-cells:
+    maxItems: 1
+  nvmem-cell-names:
+    const: efuse_idx107
+  mediatek,vrt-ref:
+    description: USB2 voltage reference selector
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 7
+  mediatek,term-ref:
+    description: USB2 termination reference selector
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 7
+  mediatek,enhance:
+    description: USB2 PHY revision tuning bits 7 and 6
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 3
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - "#phy-cells"
+  - clocks
+  - clock-names
+  - nvmem-cells
+  - nvmem-cell-names
+
+additionalProperties: false

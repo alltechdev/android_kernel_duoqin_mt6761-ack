@@ -1303,6 +1303,8 @@ patternProperties:
     description: QiaoDian XianShi Corporation
   "^qihua,.*":
     description: Chengdu Kaixuan Information Technology Co., Ltd.
+  "^qin,.*":
+    description: Qin
   "^qishenglong,.*":
     description: Shenzhen QiShenglong Industrialist Co., Ltd.
   "^qnap,.*":

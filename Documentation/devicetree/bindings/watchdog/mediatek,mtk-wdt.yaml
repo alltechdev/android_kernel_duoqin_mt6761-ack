@@ -15,6 +15,23 @@ description:
 
 allOf:
   - $ref: watchdog.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6761-wdt
+    then:
+      properties:
+        mediatek,disable-extrst: false
+        mediatek,reset-by-toprgu: false
+      required:
+        - mediatek,watchdog-irq-owner
+        - interrupts
+    else:
+      properties:
+        mediatek,watchdog-irq-owner: false
+        mediatek,dfd-timeout: false
+        reboot-mode: false
 
 properties:
   compatible:
@@ -31,6 +48,12 @@ properties:
           - mediatek,mt8188-wdt
           - mediatek,mt8192-wdt
           - mediatek,mt8195-wdt
+      - items:
+          - const: mediatek,mt6761-wdt
+          - const: mediatek,mt6589-wdt
+          - const: mediatek,toprgu
+          - const: syscon
+          - const: simple-mfd
       - items:
           - enum:
               - mediatek,mt2701-wdt
@@ -51,6 +74,19 @@ properties:
   interrupts:
     items:
       - description: Watchdog pre-timeout (bark) interrupt
+
+  mediatek,watchdog-irq-owner:
+    description: Firmware routing of the watchdog first-stage interrupt.
+    const: secure-firmware
+
+  mediatek,dfd-timeout:
+    description: Debug fault dump timeout in TOPRGU latch counter ticks.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 131071
+
+  reboot-mode:
+    $ref: /schemas/power/reset/syscon-reboot-mode.yaml#
 
   mediatek,disable-extrst:
     description: Disable sending output reset signal

@@ -46,6 +46,7 @@ properties:
               - mediatek,mt8516-pwrap
       - items:
           - enum:
+              - mediatek,mt6761-pwrap
               - mediatek,mt8186-pwrap
               - mediatek,mt8195-pwrap
           - const: syscon
@@ -83,7 +84,7 @@ properties:
     items:
       - const: spi
       - const: wrap
-      - const: sys
+      - enum: [sys, ulposc]
       - const: tmr
 
   resets:
@@ -116,6 +117,32 @@ dependentRequired:
   resets: [reset-names]
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6761-pwrap
+    then:
+      properties:
+        clocks:
+          minItems: 3
+          maxItems: 3
+        clock-names:
+          items:
+            - const: spi
+            - const: wrap
+            - const: ulposc
+        resets: false
+        reset-names: false
+    else:
+      properties:
+        clock-names:
+          items:
+            - const: spi
+            - const: wrap
+            - const: sys
+            - const: tmr
+
   - if:
       properties:
         compatible:

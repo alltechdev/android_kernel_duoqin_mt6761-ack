@@ -15,7 +15,83 @@ description: |
 
 properties:
   compatible:
-    const: mediatek,mt6370-charger
+    enum:
+      - mediatek,mt6370-charger
+      - mediatek,mt6371-charger
+
+  mediatek,bc12-source:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Real MT6357 charger-type detector selected by fitted bc12_sel1.
+
+  mediatek,charge-current-microamp:
+    minimum: 500000
+    maximum: 5000000
+    description: Initial constant charge current; fitted stock is 2A.
+
+  mediatek,input-current-limit-microamp:
+    minimum: 100000
+    maximum: 3250000
+    description: Initial input current limit; fitted stock is 500mA.
+
+  mediatek,input-voltage-limit-microvolt:
+    minimum: 3900000
+    maximum: 13400000
+    description: Initial minimum input voltage regulation threshold.
+
+  mediatek,charge-voltage-microvolt:
+    minimum: 3900000
+    maximum: 4710000
+    description: Initial battery constant charge voltage.
+
+  mediatek,termination-current-microamp:
+    minimum: 100000
+    maximum: 850000
+    description: Initial charge termination current.
+
+  mediatek,safety-timer-hours:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 4
+    maximum: 20
+    description: Stock fast charge safety timer request, rounded down to its selector.
+
+  mediatek,direct-charge-watchdog-microsecond:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 125000, 250000, 500000, 1000000, 2000000, 4000000, 8000000]
+    description: Direct charge watchdog period, separate from boost watchdog enable.
+
+  mediatek,ir-compensation-micro-ohms:
+    minimum: 0
+    maximum: 175000
+    description: IR compensation resistor, in micro-ohms.
+
+  mediatek,ir-voltage-clamp-microvolt:
+    minimum: 0
+    maximum: 224000
+    description: IR compensation voltage clamp.
+
+  mediatek,boost-low-battery-hysteresis:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 1
+    description: Actual low-battery hysteresis selector, not an assumed voltage.
+
+  mediatek,boost-low-battery-debounce:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 3
+    description: Actual low-battery debounce selector, not an assumed duration.
+
+  mediatek,termination-enable:
+    type: boolean
+    description: Enable hardware charge termination as in fitted stock enable_te.
+
+  mediatek,disable-vlgc:
+    type: boolean
+    description: Disable the stock VLGC comparator function.
+
+  mediatek,fast-unknown-ta-detection:
+    type: boolean
+    description: Enable the stock fast unknown travel-adapter detection bit.
 
   interrupts:
     description: |
@@ -30,16 +106,20 @@ properties:
       a workaround needs to be applied at this time.
       In summary, "MT6370_IRQ_OVPCTRL_UVP_D", "MT6370_IRQ_ATTACH" and
       "MT6370_IRQ_CHG_MIVR" are required in this charger driver.
+    minItems: 3
     items:
       - description: irq of "USB is plugged in"
       - description: irq of "BC1.2 is done"
       - description: irq of "Minimum Input Voltage Regulation loop is active"
+      - description: MT6371 watchdog timer service event35
 
   interrupt-names:
+    minItems: 3
     items:
       - const: uvp_d_evt
       - const: attach_i
       - const: mivr
+      - const: wdtmr
 
   io-channels:
     description: |
@@ -90,6 +170,39 @@ required:
   - interrupts
   - interrupt-names
   - io-channels
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: mediatek,mt6371-charger
+    then:
+      required:
+        - mediatek,bc12-source
+        - mediatek,charge-current-microamp
+        - mediatek,input-current-limit-microamp
+        - mediatek,input-voltage-limit-microvolt
+        - mediatek,charge-voltage-microvolt
+        - mediatek,termination-current-microamp
+        - mediatek,safety-timer-hours
+        - mediatek,direct-charge-watchdog-microsecond
+        - mediatek,ir-compensation-micro-ohms
+        - mediatek,ir-voltage-clamp-microvolt
+        - mediatek,boost-low-battery-hysteresis
+        - mediatek,boost-low-battery-debounce
+      properties:
+        interrupts:
+          minItems: 4
+          maxItems: 4
+        interrupt-names:
+          minItems: 4
+          maxItems: 4
+    else:
+      properties:
+        interrupts:
+          maxItems: 3
+        interrupt-names:
+          maxItems: 3
 
 additionalProperties: false
 

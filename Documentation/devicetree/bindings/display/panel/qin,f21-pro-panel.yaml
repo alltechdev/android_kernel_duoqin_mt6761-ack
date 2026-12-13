@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/panel/qin,f21-pro-panel.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qin F21 Pro 480x640 two-lane MIPI DSI panel
+
+maintainers:
+  - alltechdev <github@alltech.dev>
+
+description: |
+  The F21 Pro uses a video-mode RGB888 display with external bias supplies
+  and backlight. The display subsystem drives the panel reset line.
+
+allOf:
+  - $ref: panel-common.yaml#
+
+properties:
+  compatible:
+    const: qin,f21-pro-panel
+
+  reg:
+    const: 0
+
+  resets:
+    maxItems: 1
+
+  avdd-supply:
+    description: Positive 5.4 V display bias.
+
+  avee-supply:
+    description: Negative 5.4 V display bias.
+
+  backlight: true
+  port: true
+
+required:
+  - compatible
+  - reg
+  - resets
+  - avdd-supply
+  - avee-supply
+  - backlight
+  - port
+
+unevaluatedProperties: false

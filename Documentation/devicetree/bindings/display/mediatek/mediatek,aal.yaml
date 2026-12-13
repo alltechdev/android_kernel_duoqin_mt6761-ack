@@ -22,6 +22,7 @@ properties:
   compatible:
     oneOf:
       - enum:
+          - mediatek,mt6761-disp-aal
           - mediatek,mt8173-disp-aal
           - mediatek,mt8183-disp-aal
           - mediatek,mt8195-mdp3-aal
@@ -66,6 +67,13 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle-array
     maxItems: 1
 
+  pwms:
+    description: Display PWM controlled by the adaptive backlight engine.
+    maxItems: 1
+
+  pwm-names:
+    const: backlight
+
   ports:
     $ref: /schemas/graph.yaml#/properties/ports
     description:
@@ -93,6 +101,21 @@ required:
   - interrupts
   - power-domains
   - clocks
+
+dependencies:
+  pwms: [pwm-names]
+  pwm-names: [pwms]
+
+if:
+  properties:
+    compatible:
+      contains:
+        const: mediatek,mt6761-disp-aal
+then: true
+else:
+  properties:
+    pwms: false
+    pwm-names: false
 
 additionalProperties: false
 

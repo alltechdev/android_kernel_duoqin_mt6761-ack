@@ -11,12 +11,23 @@ maintainers:
 
 allOf:
   - $ref: pwm.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6761-disp-pwm
+    then: true
+    else:
+      properties:
+        "#pwm-cells":
+          const: 2
 
 properties:
   compatible:
     oneOf:
       - enum:
           - mediatek,mt2701-disp-pwm
+          - mediatek,mt6761-disp-pwm
           - mediatek,mt6595-disp-pwm
           - mediatek,mt8173-disp-pwm
           - mediatek,mt8183-disp-pwm
@@ -39,7 +50,11 @@ properties:
     maxItems: 1
 
   "#pwm-cells":
-    const: 2
+    description: |
+      The first cell selects the PWM channel. The second specifies a period
+      in nanoseconds. MT6761 may omit the period when the display engine
+      controls timing directly in input clock cycles.
+    enum: [1, 2]
 
   interrupts:
     maxItems: 1

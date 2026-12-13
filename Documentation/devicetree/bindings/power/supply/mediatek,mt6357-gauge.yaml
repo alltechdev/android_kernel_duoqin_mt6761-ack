@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/mediatek,mt6357-gauge.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6357 battery fuel gauge
+
+maintainers:
+  - alltechdev <github@alltech.dev>
+
+description: |
+  The MT6357 fuel gauge reads battery current through the parent PMIC.
+  Its auxiliary ADC supplies the battery sense voltage, thermistor voltage
+  and the thermistor pull-up voltage.
+
+properties:
+  compatible:
+    const: mediatek,mt6357-gauge
+
+  io-channels:
+    items:
+      - description: Battery voltage at the ISENSE pin
+      - description: Battery thermistor voltage
+      - description: VBIF pull-up voltage for the thermistor
+
+  io-channel-names:
+    items:
+      - const: isense
+      - const: thermistor
+      - const: vbif
+
+required:
+  - compatible
+  - io-channels
+  - io-channel-names
+
+additionalProperties: false
+...

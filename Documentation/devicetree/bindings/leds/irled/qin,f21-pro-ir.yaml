@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/leds/irled/qin,f21-pro-ir.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qin F21 Pro SPI consumer infrared transmitter
+
+maintainers:
+  - alltechdev <github@alltech.dev>
+
+description: |
+  The F21 Pro infrared output uses the MOSI signal as a modulated
+  waveform. Stock keeps the other three pads in non-SPI modes.
+  The MT6357 VCN33 Wi-Fi rail supplies the circuit.
+
+allOf:
+  - $ref: /schemas/spi/spi-peripheral-props.yaml#
+
+properties:
+  compatible:
+    const: qin,f21-pro-ir
+
+  reg:
+    const: 0
+
+  spi-max-frequency:
+    maximum: 19200000
+
+  ir-supply:
+    description: Power supply for the infrared transmitter.
+
+required:
+  - compatible
+  - reg
+  - spi-max-frequency
+  - ir-supply
+
+unevaluatedProperties: false
+...

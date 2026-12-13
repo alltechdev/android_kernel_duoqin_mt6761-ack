@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/nvmem/mediatek,devinfo.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek boot firmware device information
+
+maintainers:
+  - alltechdev <github@alltech.dev>
+
+description: |
+  Read-only four-byte-stride device information passed by MediaTek boot firmware
+  in /chosen atag,devinfo. The firmware payload is a little-endian word count
+  followed by that many data words. The reference MT6761 provider consumes this
+  payload rather than reading the legacy node's physical reg range. Calibration
+  values are device specific and are never compiled into the kernel or DT.
+
+allOf:
+  - $ref: nvmem.yaml#
+  - $ref: nvmem-deprecated-cells.yaml#
+
+properties:
+  compatible:
+    const: mediatek,devinfo
+  reg:
+    maxItems: 1
+    description: Legacy EFUSE resource retained from firmware, not read by this provider.
+
+required:
+  - compatible
+
+unevaluatedProperties: false

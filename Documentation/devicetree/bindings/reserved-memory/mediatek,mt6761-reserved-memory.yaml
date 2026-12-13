@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/reserved-memory/mediatek,mt6761-reserved-memory.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6761 firmware and peripheral reserved regions
+
+maintainers:
+  - alltechdev <github@alltech.dev>
+
+description: |
+  These legacy compatible strings identify the firmware and peripheral memory
+  reservations declared by the F21 Pro boot chain. Static regions must retain
+  their measured addresses and sizes; dynamic pools retain allocation bounds.
+  This schema specifies reservation format only. It does not implement modem,
+  SCP, SSPM, connectivity, display, secure-memory or crash-log consumers.
+
+allOf:
+  - $ref: reserved-memory.yaml#
+
+properties:
+  compatible:
+    enum:
+      - mediatek,SCP-reserved
+      - mediatek,SPM-reserved
+      - mediatek,SSPM-reserved
+      - mediatek,ap_md_c_smem
+      - mediatek,ap_md_nc_smem
+      - mediatek,atf-log-reserved
+      - mediatek,atf-ramdump-reserved
+      - mediatek,atf-reserved
+      - mediatek,ccci_tag_mem
+      - mediatek,consys-reserve-memory
+      - mediatek,dramc-rk0
+      - mediatek,dramc-rk1
+      - mediatek,framebuffer
+      - mediatek,log_store
+      - mediatek,md_mem_usage
+      - mediatek,minirdump
+      - mediatek,pstore
+      - mediatek,ram_console
+      - mediatek,reserve-memory-scp_share
+      - mediatek,reserve-memory-sspm_share
+
+required:
+  - compatible
+
+unevaluatedProperties: false

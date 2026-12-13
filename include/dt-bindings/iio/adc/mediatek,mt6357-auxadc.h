@@ -18,4 +18,7 @@
 #define MT6357_AUXADC_VPROC_TEMP	11
 #define MT6357_AUXADC_VBAT		12
 
+/* Preserve all existing index values; append the fitted VBIF channel. */
+#define MT6357_AUXADC_VBIF		13
+
 #endif

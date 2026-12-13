@@ -18,7 +18,9 @@ description: |
 
 properties:
   compatible:
-    const: mediatek,mt6370
+    enum:
+      - mediatek,mt6370
+      - mediatek,mt6371
 
   reg:
     maxItems: 1
@@ -43,7 +45,9 @@ properties:
 
     properties:
       compatible:
-        const: mediatek,mt6370-adc
+        enum:
+          - mediatek,mt6370-adc
+          - mediatek,mt6371-adc
 
       "#io-channel-cells":
         const: 1
@@ -54,7 +58,9 @@ properties:
 
   backlight:
     type: object
-    $ref: /schemas/leds/backlight/mediatek,mt6370-backlight.yaml#
+    oneOf:
+      - $ref: /schemas/leds/backlight/mediatek,mt6370-backlight.yaml#
+      - $ref: /schemas/leds/backlight/mediatek,mt6371-f21-backlight.yaml#
 
   charger:
     type: object
@@ -79,6 +85,84 @@ properties:
       List all supported regulators, which support the control for DisplayBias
       voltages and one general purpose LDO which commonly used to drive the
       vibrator.
+
+    properties:
+      mediatek,dsv-external-enable:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 1
+        description: MT6371 display bias external enable register control.
+
+      mediatek,dsv-periodic-fix:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 1
+        description: MT6371 display bias periodic fix register control.
+
+      mediatek,dsv-single-pin:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 1
+        description: MT6371 display bias single pin register control.
+
+      mediatek,dsv-frequency-pm:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 1
+        description: MT6371 display bias frequency pm register control.
+
+      mediatek,dsv-periodic-mode:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 1
+        description: MT6371 display bias periodic mode register control.
+
+      mediatek,dsv-startup:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 1
+        description: MT6371 display bias startup register control.
+
+      mediatek,dsv-negative-20ms:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 1
+        description: MT6371 display bias negative 20ms register control.
+
+      mediatek,dsv-negative-discharge:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 1
+        description: MT6371 display bias negative discharge register control.
+
+      mediatek,dsv-positive-20ms:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 1
+        description: MT6371 display bias positive 20ms register control.
+
+      mediatek,dsv-positive-discharge:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 1
+        description: MT6371 display bias positive discharge register control.
+
+      mediatek,dsv-boost-delay:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 3
+        description: MT6371 display bias boost delay selector.
+
+      mediatek,dsv-positive-slew:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 3
+        description: MT6371 display bias positive slew selector.
+
+      mediatek,dsv-negative-slew:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 3
+        description: MT6371 display bias negative slew selector.
+
+      mediatek,dsv-boost-microvolt:
+        minimum: 4000000
+        maximum: 6200000
+        description: Initial display bias boost voltage; hardware steps are 50000 microvolts.
+
+      mediatek,ldo-range-limit:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 3
+        description: |
+          Initial MT6371 LDO range-limit selector in bits4:3 of register0x80.
+          This fitted stock parser setting replaces earlier LDO policy fields.
 
     patternProperties:
       "^(dsvbst|vibldo)$":
@@ -108,6 +192,35 @@ required:
   - tcpc
   - charger
   - flashlight
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: mediatek,mt6371
+    then:
+      properties:
+        regulators:
+          required:
+            - mediatek,dsv-external-enable
+            - mediatek,dsv-periodic-fix
+            - mediatek,dsv-single-pin
+            - mediatek,dsv-frequency-pm
+            - mediatek,dsv-periodic-mode
+            - mediatek,dsv-startup
+            - mediatek,dsv-negative-20ms
+            - mediatek,dsv-negative-discharge
+            - mediatek,dsv-positive-20ms
+            - mediatek,dsv-positive-discharge
+            - mediatek,dsv-boost-delay
+            - mediatek,dsv-boost-microvolt
+            - mediatek,dsv-positive-slew
+            - mediatek,dsv-negative-slew
+            - mediatek,ldo-range-limit
+            - dsvbst
+            - dsvpos
+            - dsvneg
+            - vibldo
 
 additionalProperties: false
 

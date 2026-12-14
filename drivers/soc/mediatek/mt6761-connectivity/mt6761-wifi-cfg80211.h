@@ -12,11 +12,14 @@
 
 struct f21_phy {
 	struct f21_conn *conn;
+	u8 alpha2[2];
 	struct wireless_dev station;
 	struct ieee80211_supported_band band;
 	struct ieee80211_channel channels[13];
 	struct ieee80211_rate rates[12];
 };
+
+static void f21_reg_notify(struct wiphy *wiphy, struct regulatory_request *req);
 
 static struct wiphy *f21_phy_register(struct device *dev, const u8 *addr,
 				      struct f21_conn *conn, const struct cfg80211_ops *ops)
@@ -50,6 +53,7 @@ static struct wiphy *f21_phy_register(struct device *dev, const u8 *addr,
 	phy->band.n_channels = ARRAY_SIZE(phy->channels);
 	phy->band.bitrates = phy->rates;
 	phy->band.n_bitrates = ARRAY_SIZE(phy->rates);
+	wiphy->reg_notifier = f21_reg_notify;
 	wiphy->bands[NL80211_BAND_2GHZ] = &phy->band;
 	wiphy->flags |= WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL;
 	wiphy->max_remain_on_channel_duration = 4000;

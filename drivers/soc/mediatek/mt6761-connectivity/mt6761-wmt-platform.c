@@ -641,6 +641,59 @@ static struct f21_conn *f21_station_conn(struct net_device *dev)
 	return phy->conn;
 }
 
+/* Called with AXI ownership. cfg80211 applies its channel rules first. */
+static int f21_domain_submit(struct f21_conn *c)
+{
+	struct f21_phy *phy = wiphy_priv(c->wiphy);
+	struct mt6761_wifi_channel entries[ARRAY_SIZE(phy->channels)];
+	size_t count = 0;
+	int ret;
+
+	lockdep_assert_held(&c->lock);
+	for (unsigned int i = 0; i < ARRAY_SIZE(phy->channels); i++) {
+		struct ieee80211_channel *ch = &phy->channels[i];
+		u32 flags = READ_ONCE(ch->flags);
+
+		if (flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ |
+			     IEEE80211_CHAN_RADAR | IEEE80211_CHAN_PSD))
+			continue;
+		entries[count].channel = ch->hw_value;
+		entries[count++].flags = flags;
+	}
+	ret = mt6761_wifi_domain(&c->pdma, &c->sequence, phy->alpha2, entries, count);
+	if (!ret)
+		dev_info(c->hif->dev, "WLAN domain queued for %zu channels\n", count);
+	return ret;
+}
+
+static void f21_reg_notify(struct wiphy *wiphy, struct regulatory_request *req)
+{
+	struct f21_phy *phy = wiphy_priv(wiphy);
+	struct f21_conn *c = phy->conn;
+	int ret;
+
+	mutex_lock(&c->lock);
+	/* An intersection is not necessarily the requesting country's domain. */
+	if (req && !req->intersect)
+		memcpy(phy->alpha2, req->alpha2, sizeof(phy->alpha2));
+	else
+		memset(phy->alpha2, 0, sizeof(phy->alpha2));
+	if (c->wiphy != wiphy || !c->station_up || !c->servicing || c->shutdown)
+		goto out;
+	ret = f21_own(c, true);
+	if (!ret) {
+		ret = f21_domain_submit(c);
+		if (f21_own(c, false)) {
+			f21_stop(c);
+			ret = -EIO;
+		}
+	}
+	if (ret)
+		dev_warn(c->hif->dev, "WLAN domain update failed: %d\n", ret);
+out:
+	mutex_unlock(&c->lock);
+}
+
 static int f21_station_bss(struct f21_conn *c, bool active)
 {
 	int ret, release;
@@ -649,7 +702,13 @@ static int f21_station_bss(struct f21_conn *c, bool active)
 	ret = f21_own(c, true);
 	if (ret)
 		return ret;
+	if (active) {
+		ret = f21_domain_submit(c);
+		if (ret)
+			goto release;
+	}
 	ret = mt6761_wifi_station_bss(&c->pdma, &c->sequence, c->netdev->dev_addr, active);
+release:
 	release = f21_own(c, false);
 	return release ?: ret;
 }

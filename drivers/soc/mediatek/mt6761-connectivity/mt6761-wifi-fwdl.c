@@ -372,6 +372,86 @@ int mt6761_wifi_roc(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel, u
 }
 
 /*
+ * gen4m mgmt/rlm_domain.c rlmDomainSendPassiveScanInfoCmd followed by
+ * rlmDomainSendDomainInfoCmd. This F21 firmware does not advertise the
+ * single SKU capability. Each legacy command holds six 8-byte subbands.
+ * Split at holes so a disabled channel is never included in a range.
+ */
+static int n9_subbands(u8 *body, const struct mt6761_wifi_channel *channels,
+		       size_t count, bool passive)
+{
+	u8 *row = NULL;
+	unsigned int rows = 0;
+	u8 prev = 0;
+
+	body[2] = passive;
+	body[52] = 1; /* 20 MHz only */
+	body[53] = 1;
+	for (size_t i = 0; i < count; i++) {
+		u8 ch = channels[i].channel;
+		u32 flags = channels[i].flags;
+
+		if (!ch || ch > 13 || (i && ch <= channels[i - 1].channel))
+			return -EINVAL;
+		if (flags & (BIT(0) | BIT(2) | BIT(3) | BIT(11)))
+			return -EPERM;
+		if (passive && !(flags & BIT(1))) /* IEEE80211_CHAN_NO_IR */
+			continue;
+		if (!row || ch != prev + 1) {
+			if (rows == 6)
+				return -E2BIG;
+			row = body + 4 + rows++ * 8;
+			row[0] = 81; /* 2.4 GHz operating class */
+			row[1] = 1; /* BAND_2G4 */
+			row[2] = 1; /* CHNL_SPAN_5 */
+			row[3] = ch;
+		}
+		row[4]++;
+		prev = ch;
+	}
+	return 0;
+}
+
+int mt6761_wifi_domain(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *alpha2,
+		       const struct mt6761_wifi_channel *channels, size_t count)
+{
+	u8 cmd[2][N9_HEADER + 56] = {};
+	int ret;
+
+	if (!p || !seq || !alpha2 || !channels || !count || count > 13)
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	if (p->caps.single_sku)
+		return -EOPNOTSUPP;
+	if (alpha2[0] != '0' || alpha2[1] != '0') {
+		for (int i = 0; i < 2; i++)
+			if (alpha2[i] < 'A' || alpha2[i] > 'Z')
+				return -EINVAL;
+	}
+	/* Both bodies must fit before posting either command. COUNTRY_CODE_US
+	 * is 0x5553 in the legacy interface, transported little endian.
+	 */
+	for (int i = 0; i < 2; i++) {
+		u8 *body = cmd[i] + N9_HEADER;
+
+		body[0] = alpha2[1];
+		body[1] = alpha2[0];
+		ret = n9_subbands(body, channels, count, !i);
+		if (ret)
+			return ret;
+	}
+	for (int i = 0; i < 2; i++) {
+		n9_header(cmd[i], sizeof(cmd[i]), 0x0f, true, *seq + 1);
+		ret = mt6761_wifi_pdma_command(p, false, cmd[i], sizeof(cmd[i]));
+		if (ret)
+			return ret;
+		*seq = cmd[i][39];
+	}
+	return 0;
+}
+
+/*
  * gen4m nic/nic.c nicActivateNetwork and nicDeactivateNetwork,
  * mgmt/cnm.c cnmGetBssInfoAndInit and mgmt/privacy.c secPrivacySeekForBcEntry
  * at 9e222acca6c03c28372ff303dbb2b50cb412dbe5. First AIS uses BSS 0,

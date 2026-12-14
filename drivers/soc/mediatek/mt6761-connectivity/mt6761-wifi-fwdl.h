@@ -19,6 +19,15 @@ int mt6761_wifi_fwdl(struct mt6761_wifi_pdma *p, struct mt6761_wmt_wifi *wifi,
 
 int mt6761_wifi_nvram(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *record, size_t len);
 
+/* Ordered 2.4 GHz entries from the current cfg80211 regulatory domain. */
+struct mt6761_wifi_channel {
+	u8 channel;
+	u32 flags;
+};
+
+int mt6761_wifi_domain(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *alpha2,
+		       const struct mt6761_wifi_channel *channels, size_t count);
+
 /* Channel 0 releases the outstanding firmware privilege. */
 int mt6761_wifi_roc(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel, u32 duration);
 

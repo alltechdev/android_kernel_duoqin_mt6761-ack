@@ -312,8 +312,17 @@ static int md1_release(struct inode *inode, struct file *file)
 {
 	struct md1_port *port = file->private_data;
 
+	/* Serialize the final purge with the controller's opened check and
+	 * enqueue. A new opener must not inherit a packet from this session.
+	 */
+	down_read(&port->ports->access);
+	if (!port->ports->dead)
+		mutex_lock(&port->ports->ctrl->lock);
 	skb_queue_purge(&port->rx);
-	atomic_set(&port->opened, 0);
+	atomic_set_release(&port->opened, MD1_FREE);
+	if (!port->ports->dead)
+		mutex_unlock(&port->ports->ctrl->lock);
+	up_read(&port->ports->access);
 	md1_resume(port);
 	md1_put(port->ports);
 	return 0;
@@ -412,9 +421,11 @@ static ssize_t md1_read(struct file *file, char __user *buf, size_t count, loff_
 		return -ERESTARTSYS;
 	for (;;) {
 		ret = -EIO;
-		if (READ_ONCE(p->dead) || generation != atomic_read(&p->generation))
-			goto out;
 		spin_lock_bh(&port->rx.lock);
+		if (READ_ONCE(p->dead) || generation != atomic_read(&p->generation)) {
+			spin_unlock_bh(&port->rx.lock);
+			goto out;
+		}
 		skb = skb_peek(&port->rx);
 		if (skb)
 			skb_get(skb);
@@ -436,7 +447,7 @@ static ssize_t md1_read(struct file *file, char __user *buf, size_t count, loff_
 	if (!copy_to_user(buf, skb->data, count)) {
 		ret = -EIO;
 		spin_lock_bh(&port->rx.lock);
-		if (skb == skb_peek(&port->rx)) {
+		if (generation == atomic_read(&p->generation) && skb == skb_peek(&port->rx)) {
 			ret = count;
 			skb_pull(skb, count);
 			if (!skb->len) {

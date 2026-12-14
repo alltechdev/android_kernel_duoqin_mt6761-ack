@@ -35,6 +35,9 @@ struct mt6761_md1_ports {
 	struct mt6761_md1_controller *ctrl;
 	struct device *dev;
 	struct md1_port port[MD1_PORT_COUNT];
+	struct md1_port monitor;
+	int (*control)(void *data, bool start);
+	bool monitor_registered;
 	unsigned int registered;
 	atomic_t generation;
 	bool dead;
@@ -47,6 +50,7 @@ static void md1_free(struct kref *ref)
 
 	for (i = 0; i < MD1_PORT_COUNT; i++)
 		skb_queue_purge(&p->port[i].rx);
+	skb_queue_purge(&p->monitor.rx);
 	kfree(p);
 }
 
@@ -61,7 +65,8 @@ static int md1_open(struct inode *inode, struct file *file)
 {
 	struct md1_port *port = container_of(file->private_data, struct md1_port, misc);
 
-	if (READ_ONCE(port->ports->dead))
+	if (READ_ONCE(port->ports->dead) ||
+	    !smp_load_acquire(&port->ports->monitor_registered))
 		return -ENODEV;
 	if (atomic_cmpxchg(&port->opened, 0, 1))
 		return -EBUSY;
@@ -298,18 +303,134 @@ static __poll_t md1_poll(struct file *file, poll_table *wait)
 	return mask;
 }
 
+int mt6761_md1_monitor_send(struct mt6761_md1_ports *p, u32 message)
+{
+	struct md1_port *port = &p->monitor;
+	struct sk_buff *skb;
+
+	if (READ_ONCE(p->dead) || !smp_load_acquire(&p->monitor_registered))
+		return -ENODEV;
+	skb = alloc_skb(MD1_PORT_HDR, GFP_KERNEL);
+	if (!skb)
+		return -ENOMEM;
+	md1_monitor_encode(skb_put(skb, MD1_PORT_HDR), message, 0);
+	spin_lock_bh(&port->rx.lock);
+	if (port->rx.qlen >= 1024) {
+		spin_unlock_bh(&port->rx.lock);
+		kfree_skb(skb);
+		return -ENOSPC;
+	}
+	__skb_queue_tail(&port->rx, skb);
+	spin_unlock_bh(&port->rx.lock);
+	wake_up_interruptible(&port->wait);
+	return 0;
+}
+
+static int md1_monitor_control(struct mt6761_md1_ports *p, bool start)
+{
+	int ret;
+
+	down_read(&p->access);
+	if (p->dead || !smp_load_acquire(&p->monitor_registered))
+		ret = -ENODEV;
+	else
+		ret = p->control(p->ctrl->data, start);
+	up_read(&p->access);
+	return ret;
+}
+
+static int md1_monitor_release(struct inode *inode, struct file *file)
+{
+	struct md1_port *port = file->private_data;
+	int ret;
+
+	ret = md1_monitor_control(port->ports, false);
+	if (ret && ret != -ENODEV && ret != -ESHUTDOWN)
+		pr_warn_ratelimited("MD1 monitor close: stop failed (%d)\n", ret);
+	skb_queue_purge(&port->rx);
+	atomic_set(&port->opened, 0);
+	md1_put(port->ports);
+	return 0;
+}
+
+static ssize_t md1_monitor_read(struct file *file, char __user *buf, size_t count,
+				loff_t *pos)
+{
+	struct md1_port *port = file->private_data;
+	struct sk_buff *skb;
+	int ret;
+
+	if (mutex_lock_interruptible(&port->reader))
+		return -EINTR;
+	for (;;) {
+		if (READ_ONCE(port->ports->dead)) {
+			ret = -ENODEV;
+			break;
+		}
+		skb = skb_dequeue(&port->rx);
+		if (skb) {
+			ret = count < skb->len || copy_to_user(buf, skb->data, skb->len) ?
+				-EFAULT : (int)skb->len;
+			kfree_skb(skb);
+			break;
+		}
+		if (file->f_flags & O_NONBLOCK) {
+			ret = -EAGAIN;
+			break;
+		}
+		if (wait_event_interruptible(port->wait, READ_ONCE(port->ports->dead) ||
+					     !skb_queue_empty_lockless(&port->rx))) {
+			ret = -EINTR;
+			break;
+		}
+	}
+	mutex_unlock(&port->reader);
+	return ret;
+}
+
+static ssize_t md1_monitor_write(struct file *file, const char __user *buf, size_t count,
+				 loff_t *pos)
+{
+	return -EACCES;
+}
+
+static __poll_t md1_monitor_poll(struct file *file, poll_table *wait)
+{
+	struct md1_port *port = file->private_data;
+
+	poll_wait(file, &port->wait, wait);
+	if (READ_ONCE(port->ports->dead))
+		return EPOLLHUP | EPOLLERR;
+	return skb_queue_empty_lockless(&port->rx) ? 0 : EPOLLIN | EPOLLRDNORM;
+}
+
 static long md1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct md1_port *port = file->private_data;
 	struct mt6761_md1_ports *p = port->ports;
 	void __user *ptr = (void __user *)arg;
-	u32 state = 0;
+	u32 state = 0, request = md1_monitor_request(cmd);
 
 	if (READ_ONCE(p->dead))
 		return -ENODEV;
+	if (request)
+		return mt6761_md1_monitor_send(p, request);
 	switch (cmd) {
+	case _IO('C', 12):
+		if (copy_from_user(&state, ptr, sizeof(state)))
+			return -EFAULT;
+		/* Flight shutdown needs a separate modem sleep handshake. */
+		if (state)
+			return -EOPNOTSUPP;
+		return md1_monitor_control(p, false);
+	case _IO('C', 13):
+		if (strncmp(current->comm, "ccci_mdinit", strlen("ccci_mdinit")))
+			return -EACCES;
+		return md1_monitor_control(p, true);
 	case _IO('C', 112):
 	case _IO('C', 113):
+		if (port == &p->monitor)
+			return -ENOTTY;
 		WRITE_ONCE(port->header, cmd == _IO('C', 112));
 		return 0;
 	case _IOR('C', 42, char[16]):
@@ -341,6 +462,17 @@ static long md1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	}
 }
 
+static const struct file_operations md1_monitor_ops = {
+	.owner = THIS_MODULE,
+	.open = md1_open,
+	.release = md1_monitor_release,
+	.read = md1_monitor_read,
+	.write = md1_monitor_write,
+	.poll = md1_monitor_poll,
+	.unlocked_ioctl = md1_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+};
+
 static const struct file_operations md1_port_ops = {
 	.owner = THIS_MODULE,
 	.open = md1_open,
@@ -360,6 +492,10 @@ static void md1_unregister(void *data)
 	down_write(&p->access);
 	WRITE_ONCE(p->dead, true);
 	up_write(&p->access);
+	if (p->monitor_registered) {
+		wake_up_interruptible(&p->monitor.wait);
+		misc_deregister(&p->monitor.misc);
+	}
 	while (p->registered) {
 		i = --p->registered;
 		wake_up_interruptible(&p->port[i].wait);
@@ -382,6 +518,14 @@ struct mt6761_md1_ports *mt6761_md1_ports_alloc(struct device *dev,
 	init_rwsem(&p->access);
 	p->ctrl = c;
 	p->dev = dev;
+	p->monitor.ports = p;
+	p->monitor.misc.parent = dev;
+	p->monitor.misc.name = "ccci_monitor";
+	p->monitor.misc.minor = MISC_DYNAMIC_MINOR;
+	p->monitor.misc.fops = &md1_monitor_ops;
+	skb_queue_head_init(&p->monitor.rx);
+	init_waitqueue_head(&p->monitor.wait);
+	mutex_init(&p->monitor.reader);
 	for (i = 0; i < MD1_PORT_COUNT; i++) {
 		struct md1_port *port = &p->port[i];
 
@@ -400,12 +544,13 @@ struct mt6761_md1_ports *mt6761_md1_ports_alloc(struct device *dev,
 	return ret ? ERR_PTR(ret) : p;
 }
 
-int mt6761_md1_ports_register(struct mt6761_md1_ports *p)
+int mt6761_md1_ports_register(struct mt6761_md1_ports *p, int (*control)(void *, bool))
 {
 	int ret;
 
-	if (!p->ctrl->bound || p->registered || p->dead)
+	if (!p->ctrl->bound || p->registered || p->dead || !control)
 		return -EINVAL;
+	p->control = control;
 	while (p->registered < MD1_PORT_COUNT) {
 		ret = misc_register(&p->port[p->registered].misc);
 		if (ret) {
@@ -414,5 +559,17 @@ int mt6761_md1_ports_register(struct mt6761_md1_ports *p)
 		}
 		p->registered++;
 	}
-	return devm_add_action_or_reset(p->dev, md1_unregister, p);
+	ret = misc_register(&p->monitor.misc);
+	if (ret) {
+		md1_unregister(p);
+		return ret;
+	}
+	ret = devm_add_action(p->dev, md1_unregister, p);
+	if (ret) {
+		misc_deregister(&p->monitor.misc);
+		md1_unregister(p);
+		return ret;
+	}
+	smp_store_release(&p->monitor_registered, true);
+	return 0;
 }

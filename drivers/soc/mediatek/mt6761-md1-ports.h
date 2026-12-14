@@ -9,6 +9,7 @@
 #define MT6761_MD1_PORTS_H
 
 #include <linux/errno.h>
+#include <linux/ioctl.h>
 #include <linux/types.h>
 #include <linux/kernel.h>
 #include <linux/unaligned.h>
@@ -126,6 +127,39 @@ static inline void md1_port_encode(const struct mt6761_md1_route *r, u8 *frame,
 	put_unaligned_le16(seq, frame + 10);
 }
 
+/* The FSM monitor receives local control messages, never HIF packets.
+ * MediaTek eccci/fsm/{ccci_fsm_internal.h,ccci_fsm_monitor.c,ccci_fsm_ioctl.c}.
+ */
+#define MD1_MONITOR_EXCEPTION	0xfaf50006U
+
+static inline u32 md1_monitor_request(unsigned int cmd)
+{
+	switch (cmd) {
+	case _IO('C', 10):
+		return 0xfaf50001;
+	case _IO('C', 14):
+	case _IO('C', 123):
+		return 0xfaf50002;
+	case _IO('C', 11):
+		return 0xfaf50003;
+	case _IO('C', 15):
+	case _IO('C', 124):
+		return 0xfaf50004;
+	case _IO('C', 0):
+		return 0xfaf50005;
+	default:
+		return 0;
+	}
+}
+
+static inline void md1_monitor_encode(u8 *frame, u32 message, u32 reserved)
+{
+	put_unaligned_le32(0xffffffff, frame);
+	put_unaligned_le32(message, frame + 4);
+	put_unaligned_le32(0xf0000000, frame + 8);
+	put_unaligned_le32(reserved, frame + 12);
+}
+
 #ifdef __KERNEL__
 struct device;
 struct mt6761_md1_controller;
@@ -133,7 +167,8 @@ struct mt6761_md1_ports;
 
 struct mt6761_md1_ports *mt6761_md1_ports_alloc(struct device *dev,
 						struct mt6761_md1_controller *c);
-int mt6761_md1_ports_register(struct mt6761_md1_ports *p);
+int mt6761_md1_ports_register(struct mt6761_md1_ports *p, int (*control)(void *, bool));
+int mt6761_md1_monitor_send(struct mt6761_md1_ports *p, u32 message);
 int mt6761_md1_ports_frame(void *data, u32 queue, const u8 *frame, u32 bytes);
 int mt6761_md1_ports_rpc_tx_locked(struct mt6761_md1_ports *p, u8 *frame, u32 bytes);
 void mt6761_md1_ports_flush(void *data);

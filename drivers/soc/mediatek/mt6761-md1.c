@@ -88,7 +88,22 @@ static void md1_flush(void *data)
 	mt6761_md1_rpc_reset(&md->rpc);
 }
 
+static int md1_control(void *data, bool on);
+
+static void md1_signal(void *data, u32 bits)
+{
+	struct mt6761_md1 *md = data;
+	int ret;
+
+	if (!(bits & BIT(16)) || md->ctrl.ee != MD1_EE_IDLE)
+		return;
+	ret = mt6761_md1_monitor_send(md->ports, MD1_MONITOR_EXCEPTION);
+	if (ret)
+		dev_warn_ratelimited(md->res.dev, "MD1 exception notification: %d\n", ret);
+}
+
 static const struct mt6761_md1_controller_ops md1_ops = {
+	.signal = md1_signal,
 	.frame = md1_dispatch,
 	.packet = md1_packet,
 	.ready = md1_ready,
@@ -161,13 +176,13 @@ static int mt6761_md1_probe(struct platform_device *pdev)
 	md->net = mt6761_md1_net_register(dev, &md->ctrl.hif, &md->rpc);
 	if (IS_ERR(md->net))
 		return dev_err_probe(dev, PTR_ERR(md->net), "MD1 networking unavailable\n");
-	ret = mt6761_md1_ports_register(md->ports);
-	if (ret)
-		return dev_err_probe(dev, ret, "MD1 character ports unavailable\n");
 	mutex_init(&md->lifecycle);
 	ret = md1_status_register(dev, md);
 	if (ret)
 		return dev_err_probe(dev, ret, "CCCI status registration failed\n");
+	ret = mt6761_md1_ports_register(md->ports, md1_control);
+	if (ret)
+		return dev_err_probe(dev, ret, "MD1 character ports unavailable\n");
 	platform_set_drvdata(pdev, md);
 	dev_info(dev, "MD1 bank4 cache offset %#x, DFD %u, UDC %u + %u bytes\n",
 		 md->features.bank.cache_offset, md->features.bank.dfd,
@@ -203,6 +218,22 @@ static int md1_start(struct mt6761_md1 *md)
 	return mt6761_md1_controller_start(&md->ctrl, &inputs);
 }
 
+static int md1_control(void *data, bool on)
+{
+	struct mt6761_md1 *md = data;
+	int ret;
+
+	mutex_lock(&md->lifecycle);
+	if (md->shutdown)
+		ret = -ESHUTDOWN;
+	else if (on)
+		ret = md1_start(md);
+	else
+		ret = mt6761_md1_controller_stop(&md->ctrl);
+	mutex_unlock(&md->lifecycle);
+	return ret;
+}
+
 /* Exercise the boot handshake separately from the Android radio service. */
 static ssize_t modem_power_store(struct device *dev, struct device_attribute *attr,
 				 const char *buf, size_t count)
@@ -214,14 +245,7 @@ static ssize_t modem_power_store(struct device *dev, struct device_attribute *at
 	ret = kstrtobool(buf, &on);
 	if (ret)
 		return ret;
-	mutex_lock(&md->lifecycle);
-	if (md->shutdown)
-		ret = -ESHUTDOWN;
-	else if (on)
-		ret = md1_start(md);
-	else
-		ret = mt6761_md1_controller_stop(&md->ctrl);
-	mutex_unlock(&md->lifecycle);
+	ret = md1_control(md, on);
 	return ret ? ret : count;
 }
 static DEVICE_ATTR_WO(modem_power);

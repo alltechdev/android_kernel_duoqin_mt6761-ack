@@ -44,6 +44,8 @@ struct mt6761_md1_ports {
 	struct md1_port monitor;
 	struct mutex config_lock;
 	u32 user_boot_mode;
+	u16 ipc_seq;
+	bool ipc_ready;
 	u32 sim_setting[3];
 	struct md1_status_node status[2];
 	struct list_head subscribers;
@@ -109,6 +111,8 @@ static void md1_broadcast(struct mt6761_md1_ports *p, int type, const char *reas
 
 void mt6761_md1_ports_status(struct mt6761_md1_ports *p, int type)
 {
+	WRITE_ONCE(p->ipc_ready, type == MD1_EVENT_READY);
+	wake_up_interruptible_all(&p->events_wait);
 	md1_broadcast(p, type, NULL);
 }
 
@@ -316,8 +320,12 @@ int mt6761_md1_ports_frame(void *data, u32 queue, const u8 *frame, u32 bytes)
 	port = &p->port[index];
 	rx = port->route->rx;
 	if (!atomic_read(&port->opened) && rx != 4 && rx != 10 &&
-	    !md1_boot_port(port->route))
+	    rx != MD1_PORT_IPC && !md1_boot_port(port->route))
 		return 0;
+	if (rx == MD1_PORT_IPC && skb_queue_empty(&port->rx))
+		dev_info_ratelimited(p->dev, "MD1 IPC task %u src %#x msg %#x bytes %u\n",
+				     port->route->task, get_unaligned_le32(frame + 16),
+				     get_unaligned_le32(frame + 28), bytes);
 	if (READ_ONCE(port->header)) {
 		if (get_unaligned_le32(frame) == 0xffffffff)
 			bytes = MD1_PORT_HDR;
@@ -348,6 +356,8 @@ void mt6761_md1_ports_flush(void *data)
 	struct mt6761_md1_ports *p = data;
 	int i;
 
+	p->ipc_seq = 0;
+	WRITE_ONCE(p->ipc_ready, false);
 	atomic_inc(&p->generation);
 	for (i = 0; i < MD1_PORT_COUNT; i++) {
 		struct md1_port *port = &p->port[i];
@@ -420,6 +430,7 @@ static int md1_send_locked(struct md1_port *port, u8 *frame, u32 bytes, bool hea
 {
 	struct mt6761_md1_controller *c = port->ports->ctrl;
 	const struct mt6761_md1_route *r = port->route;
+	u16 *seq = r->rx == MD1_PORT_IPC ? &port->ports->ipc_seq : &port->seq;
 	int state = c->power.shmem->state;
 	u8 queue = state == MD1_SM_EXCEPTION ? r->exception : r->queue;
 	int ret;
@@ -427,10 +438,12 @@ static int md1_send_locked(struct md1_port *port, u8 *frame, u32 bytes, bool hea
 	if (!c->active || queue >= 7 || (state != MD1_SM_READY && state != MD1_SM_EXCEPTION &&
 					 (state != MD1_SM_WAIT_HS2 || !md1_boot_port(r))))
 		return -ESHUTDOWN;
-	md1_port_encode(r, frame, bytes, header, port->seq, state == MD1_SM_WAIT_HS2);
+	ret = md1_port_encode(r, frame, bytes, header, *seq, state == MD1_SM_WAIT_HS2);
+	if (ret)
+		return ret;
 	ret = mt6761_md1_controller_tx_locked(c, queue, frame, bytes);
 	if (!ret)
-		port->seq++;
+		(*seq)++;
 	return ret;
 }
 
@@ -649,6 +662,20 @@ static long md1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	if (READ_ONCE(p->dead))
 		return -ENODEV;
+	if (port->route && port->route->rx == MD1_PORT_IPC) {
+		int ret;
+
+		switch (cmd) {
+		case _IO('P', 0):
+			skb_queue_purge(&port->rx);
+			md1_resume(port);
+			return 0;
+		case _IO('P', 2):
+			ret = wait_event_interruptible(p->events_wait,
+					READ_ONCE(p->ipc_ready) || READ_ONCE(p->dead));
+			return ret ?: (READ_ONCE(p->dead) ? -ENODEV : 0);
+		}
+	}
 	if (request) {
 		int ret = mt6761_md1_monitor_send(p, request);
 
@@ -777,7 +804,8 @@ static void md1_unregister(void *data)
 	while (p->registered) {
 		i = --p->registered;
 		wake_up_interruptible(&p->port[i].wait);
-		misc_deregister(&p->port[i].misc);
+		if (p->port[i].route->name)
+			misc_deregister(&p->port[i].misc);
 	}
 }
 
@@ -843,6 +871,10 @@ int mt6761_md1_ports_register(struct mt6761_md1_ports *p, int (*control)(void *,
 		return -EINVAL;
 	p->control = control;
 	while (p->registered < MD1_PORT_COUNT) {
+		if (!p->port[p->registered].route->name) {
+			p->registered++;
+			continue;
+		}
 		ret = misc_register(&p->port[p->registered].misc);
 		if (ret) {
 			md1_unregister(p);

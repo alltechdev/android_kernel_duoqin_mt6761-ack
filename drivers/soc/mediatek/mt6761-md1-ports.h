@@ -3,6 +3,7 @@
  * Copyright (C) 2016-2019 MediaTek Inc.
  * F21 Pro 4.19, 032680ae0e12609682d8338738559392d79cbb1b
  * drivers/misc/mediatek/eccci/{inc/ccci_core.h,port/port_cfg.c,
+ * ccci_ipc_task_ID.h,port/port_ipc.c,
  * port/port_proxy.c,port/port_rpc.c,port/port_char.c,hif/ccci_hif_internal.h}
  */
 #ifndef MT6761_MD1_PORTS_H
@@ -20,6 +21,10 @@
 #define MD1_PORT_FS	14
 #define MD1_PORT_RPC	32
 
+#define MD1_PORT_IPC	34
+#define MD1_IPC_ILM	24U
+#define MD1_IPC_AP	0x80000000U
+
 struct mt6761_md1_route {
 	const char *name;
 	u8 rx;
@@ -27,37 +32,48 @@ struct mt6761_md1_route {
 	u8 queue;
 	u8 exception;
 	bool header;
+	u8 task;
 };
 
 /* Order follows the MD1 character minors 1..27. Zero RX is ioctl-only. */
 static const struct mt6761_md1_route md1_routes[] = {
-	{ "ccci_aud",          4,   5, 0, 0xff, true },
-	{ "ccci_md_log_ctrl",  6,   8, 1, 6, false },
-	{ "ttyC0",            10,  12, 5, 0xff, false },
-	{ "ccci_fs",          14,  15, 4, 1, true },
-	{ "ttyC2",            38,  40, 1, 0xff, false },
-	{ "ttyC3",            60,  61, 1, 0xff, false },
-	{ "ttyC1",            42,  43, 2, 2, false },
-	{ "ccci_imsv",        53,  52, 6, 0xff, false },
-	{ "ccci_imsc",        55,  54, 6, 0xff, false },
-	{ "ccci_imsa",        57,  56, 6, 0xff, false },
-	{ "ccci_imsdc",       59,  58, 6, 0xff, false },
-	{ "ccci_ioctl0", 0, 0, 0, 0, false },
-	{ "ccci_ioctl1", 0, 0, 0, 0, false },
-	{ "ccci_ioctl2", 0, 0, 0, 0, false },
-	{ "ccci_ioctl3", 0, 0, 0, 0, false },
-	{ "ccci_ioctl4", 0, 0, 0, 0, false },
-	{ "ccci_it",          50,  51, 0, 0xff, true },
-	{ "ccci_lb_it",       62,  63, 0, 0xff, false },
-	{ "ccci_mdl_monitor", 94,  95, 1, 0xff, false },
-	{ "ccci_rpc",         32,  33, 1, 1, true },
-	{ "ccci_imsem",      102, 101, 6, 0xff, false },
-	{ "ccci_imsm",       169, 170, 1, 0xff, false },
-	{ "ccci_woa",        171, 172, 1, 0xff, false },
-	{ "ccci_c2k_ppp",    165, 166, 3, 0xff, false },
-	{ "ccci_c2k_agps",   167, 168, 1, 0xff, false },
-	{ "ccci_ss_xcap",    173, 174, 1, 0xff, false },
-	{ "ccci_bip",        175, 176, 1, 0xff, false },
+	{ "ccci_aud",          4,   5, 0, 0xff, true, 0 },
+	{ "ccci_md_log_ctrl",  6,   8, 1, 6, false, 0 },
+	{ "ttyC0",            10,  12, 5, 0xff, false, 0 },
+	{ "ccci_fs",          14,  15, 4, 1, true, 0 },
+	{ "ttyC2",            38,  40, 1, 0xff, false, 0 },
+	{ "ttyC3",            60,  61, 1, 0xff, false, 0 },
+	{ "ttyC1",            42,  43, 2, 2, false, 0 },
+	{ "ccci_imsv",        53,  52, 6, 0xff, false, 0 },
+	{ "ccci_imsc",        55,  54, 6, 0xff, false, 0 },
+	{ "ccci_imsa",        57,  56, 6, 0xff, false, 0 },
+	{ "ccci_imsdc",       59,  58, 6, 0xff, false, 0 },
+	{ "ccci_ioctl0", 0, 0, 0, 0, false, 0 },
+	{ "ccci_ioctl1", 0, 0, 0, 0, false, 0 },
+	{ "ccci_ioctl2", 0, 0, 0, 0, false, 0 },
+	{ "ccci_ioctl3", 0, 0, 0, 0, false, 0 },
+	{ "ccci_ioctl4", 0, 0, 0, 0, false, 0 },
+	{ "ccci_it",          50,  51, 0, 0xff, true, 0 },
+	{ "ccci_lb_it",       62,  63, 0, 0xff, false, 0 },
+	{ "ccci_mdl_monitor", 94,  95, 1, 0xff, false, 0 },
+	{ "ccci_rpc",         32,  33, 1, 1, true, 0 },
+	{ "ccci_imsem",      102, 101, 6, 0xff, false, 0 },
+	{ "ccci_imsm",       169, 170, 1, 0xff, false, 0 },
+	{ "ccci_woa",        171, 172, 1, 0xff, false, 0 },
+	{ "ccci_c2k_ppp",    165, 166, 3, 0xff, false, 0 },
+	{ "ccci_c2k_agps",   167, 168, 1, 0xff, false, 0 },
+	{ "ccci_ss_xcap",    173, 174, 1, 0xff, false, 0 },
+	{ "ccci_bip",        175, 176, 1, 0xff, false, 0 },
+	/* NULL names reserve kernel tasks without exposing them to userspace. */
+	{ "ccci_ipc_1220_0", 34, 36, 1, 0xff, false, 0 },
+	{ "ccci_ipc_2",      34, 36, 1, 0xff, false, 2 },
+	{ NULL,              34, 36, 1, 0xff, false, 3 },
+	{ "ccci_ipc_4",      34, 36, 1, 0xff, false, 4 },
+	{ "ccci_ipc_5",      34, 36, 1, 0xff, false, 5 },
+	{ NULL,              34, 36, 1, 0xff, false, 6 },
+	{ NULL,              34, 36, 1, 0xff, false, 7 },
+	{ NULL,              34, 36, 1, 0xff, false, 8 },
+	{ "ccci_ipc_9",      34, 36, 1, 0xff, false, 9 },
 };
 
 #define MD1_PORT_COUNT ARRAY_SIZE(md1_routes)
@@ -77,6 +93,9 @@ static inline int md1_route_rx(u32 queue, const u8 *frame, u32 bytes, bool excep
 	channel = get_unaligned_le16(frame + 8);
 	if (!channel)
 		return -ENOENT;
+	if (channel == MD1_PORT_IPC &&
+	    (bytes < MD1_PORT_HDR + MD1_IPC_ILM || get_unaligned_le32(frame + 4) != bytes))
+		return -EBADMSG;
 	if (channel == MD1_PORT_RPC) {
 		/* Only IPC_RPC_QUERY_AP_SYS_PROPERTY belongs to cccirpcd. */
 		if (bytes < MD1_PORT_HDR + 8)
@@ -87,6 +106,9 @@ static inline int md1_route_rx(u32 queue, const u8 *frame, u32 bytes, bool excep
 	for (i = 0; i < MD1_PORT_COUNT; i++) {
 		const struct mt6761_md1_route *r = &md1_routes[i];
 
+		if (channel == MD1_PORT_IPC &&
+		    get_unaligned_le32(frame + 12) != (MD1_IPC_AP | r->task))
+			continue;
 		if (r->rx == channel)
 			return queue == (exception ? r->exception : r->queue) ?
 				(int)i : -EPROTO;
@@ -99,6 +121,12 @@ static inline int md1_port_count(const struct mt6761_md1_route *r, bool header,
 {
 	if (!r->tx)
 		return -EOPNOTSUPP;
+	if (r->rx == MD1_PORT_IPC) {
+		if (count < MD1_IPC_ILM + (header ? MD1_PORT_HDR : 0))
+			return -EINVAL;
+		if (count > MD1_PORT_MTU + (header ? MD1_PORT_HDR : 0))
+			return -EMSGSIZE;
+	}
 	if (!header)
 		return count > MD1_PORT_MTU ? MD1_PORT_MTU : count;
 	if (count < MD1_PORT_HDR)
@@ -109,12 +137,23 @@ static inline int md1_port_count(const struct mt6761_md1_route *r, bool header,
 }
 
 /* Caller has copied the validated write into frame at offset 0 or 16. */
-static inline void md1_port_encode(const struct mt6761_md1_route *r, u8 *frame,
+static inline int md1_port_encode(const struct mt6761_md1_route *r, u8 *frame,
 				   u32 bytes, bool header, u16 seq, bool hs2)
 {
 	if (!header) {
 		put_unaligned_le32(0, frame);
 		put_unaligned_le32(0, frame + 12);
+	}
+	if (r->rx == MD1_PORT_IPC) {
+		u32 dest;
+
+		if (bytes < MD1_PORT_HDR + MD1_IPC_ILM)
+			return -EINVAL;
+		dest = get_unaligned_le32(frame + MD1_PORT_HDR + 4);
+		/* USBCLASS (11) is defined but absent from the MD task map. */
+		if (dest > 13 || dest == 11)
+			return -EINVAL;
+		put_unaligned_le32(dest, frame + 12);
 	}
 	if (header && bytes == MD1_PORT_HDR)
 		put_unaligned_le32(0xffffffff, frame);
@@ -125,6 +164,7 @@ static inline void md1_port_encode(const struct mt6761_md1_route *r, u8 *frame,
 	if (!md1_boot_port(r) || hs2)
 		seq |= 0x8000;
 	put_unaligned_le16(seq, frame + 10);
+	return 0;
 }
 
 /* The FSM monitor receives local control messages, never HIF packets.

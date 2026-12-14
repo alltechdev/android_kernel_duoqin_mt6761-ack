@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/mediatek,mt6761-dvfsrc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6761 core voltage and DRAM frequency controller
+
+maintainers:
+  - alltechdev <github@alltech.dev>
+
+description: |
+  A single always-on domain aggregates minimum core voltage requests.
+  Performance states 1 through 4 select firmware gears 0 through 3.
+  State 0 drops the vote. This implementation requires the legacy LK
+  single-channel LPDDR3 handoff on the EMI and DRAMC nodes.
+
+properties:
+  compatible:
+    const: mediatek,mt6761-dvfsrc
+
+  reg:
+    items:
+      - description: DVFSRC controller
+      - description: Channel A always-on DRAMC shuffle status
+      - description: Channel A always-on DDR PHY clock configuration
+
+  reg-names:
+    items:
+      - const: dvfsrc
+      - const: dramc
+      - const: ddrphy
+
+  '#power-domain-cells':
+    const: 0
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - '#power-domain-cells'
+
+additionalProperties: false

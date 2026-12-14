@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config MTK_SCPSYS_MT6761
-	bool "MediaTek MT6761 MM power domain"
+	bool "MediaTek MT6761 MM, GPU, modem and connectivity power domains"
 	depends on OF && PM
 	select PM_GENERIC_DOMAINS
 	select MFD_SYSCON
 	help
-	  Reconstruct the fitted MT6761 MM power domain3 with exact dual power
+	  Support the MT6761 MM, GPU, modem and connectivity domains with dual power
 	  acknowledgements, SRAM sequencing and ordered INFRACFG protection.
 	  Other original domains remain unsupported and are rejected explicitly.

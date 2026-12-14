@@ -17,6 +17,8 @@
 #include <soc/mediatek/mt6761-smi.h>
 
 #include "mt6761-mm-seq.h"
+#include "mt6761-mfg-domain.h"
+#include "mt6761-radio-domain.h"
 
 #define MT6761_MM_ID 3
 #define MT6761_DOMAIN_COUNT 10
@@ -200,9 +202,9 @@ static struct generic_pm_domain *mt6761_mm_xlate(
 
 	if (spec->args_count != 1 || spec->args[0] >= MT6761_DOMAIN_COUNT)
 		return ERR_PTR(-EINVAL);
-	if (spec->args[0] != MT6761_MM_ID)
+	if (!domains->domains[spec->args[0]])
 		return ERR_PTR(-EOPNOTSUPP);
-	return domains->domains[MT6761_MM_ID];
+	return domains->domains[spec->args[0]];
 }
 
 static void mt6761_mm_put_clock(void *data)
@@ -287,12 +289,17 @@ static int mt6761_mm_probe(struct platform_device *pdev)
 	mm->infra = syscon_regmap_lookup_by_phandle(dev->of_node, "access-controllers");
 	if (IS_ERR(mm->infra))
 		return dev_err_probe(dev, PTR_ERR(mm->infra), "INFRACFG_AO unavailable\n");
-	if (of_get_available_child_count(dev->of_node) != 1)
-		return dev_err_probe(dev, -EOPNOTSUPP, "Only reconstructed MM domain3 is supported\n");
-	child = of_get_next_available_child(dev->of_node, NULL);
-	ret = of_property_read_u32(child, "reg", &id);
-	if (!ret && id != MT6761_MM_ID)
-		ret = -EOPNOTSUPP;
+	count = of_get_available_child_count(dev->of_node);
+	if (!count || count > 6)
+		return -EOPNOTSUPP;
+	child = NULL;
+	while ((child = of_get_next_available_child(dev->of_node, child))) {
+		ret = of_property_read_u32(child, "reg", &id);
+		if (ret || id == MT6761_MM_ID)
+			break;
+	}
+	if (!child)
+		return -EOPNOTSUPP;
 	if (!ret)
 		ret = mt6761_mm_get_clocks(mm, child);
 	of_node_put(child);
@@ -348,6 +355,25 @@ static int mt6761_mm_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	mm->domains[MT6761_MM_ID] = &mm->genpd;
+	for_each_available_child_of_node_scoped(dev->of_node, radio) {
+		ret = of_property_read_u32(radio, "reg", &id);
+		if (ret)
+			return ret;
+		if (id > 1)
+			continue;
+		ret = mt6761_radio_register(dev, mm->spm, mm->infra,
+					     mm->domains, id);
+		if (ret)
+			return dev_err_probe(dev, ret, "Radio domain %u failed\n", id);
+		count--;
+	}
+	if (count != 1 && count != 4)
+		return -EINVAL;
+	if (count == 4) {
+		ret = mt6761_mfg_register(dev, mm->spm, mm->infra, mm->domains);
+		if (ret)
+			return dev_err_probe(dev, ret, "GPU domain registration failed\n");
+	}
 	mm->data.domains = mm->domains;
 	mm->data.num_domains = MT6761_DOMAIN_COUNT;
 	mm->data.xlate = mt6761_mm_xlate;

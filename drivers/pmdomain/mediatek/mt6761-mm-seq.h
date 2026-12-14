@@ -47,7 +47,7 @@ static inline int mt6761_mm_poll(struct regmap *map, unsigned int reg,
 }
 
 /* One cleared acknowledgement is a transition, never proof of power-off. */
-static inline int mt6761_mm_state(struct regmap *spm)
+static inline int mt6761_spm_state(struct regmap *spm, unsigned int mask)
 {
 	unsigned int a, b;
 	int ret;
@@ -58,24 +58,25 @@ static inline int mt6761_mm_state(struct regmap *spm)
 	ret = regmap_read(spm, MT6761_MM_STATUS2, &b);
 	if (ret)
 		return ret;
-	a = !!(a & MT6761_MM_STATUS_MASK);
-	b = !!(b & MT6761_MM_STATUS_MASK);
+	a = !!(a & mask);
+	b = !!(b & mask);
 	if (a != b)
 		return -EAGAIN;
 	return a;
 }
 
-static inline int mt6761_mm_wait_power(struct regmap *spm, bool on)
+static inline int mt6761_spm_wait(struct regmap *spm, unsigned int mask, bool on)
 {
 	int state, ret;
 
-	ret = read_poll_timeout(mt6761_mm_state, state,
+	ret = read_poll_timeout(mt6761_spm_state, state,
 		state == on || (state < 0 && state != -EAGAIN),
-		MT6761_MM_POLL_US, MT6761_MM_TIMEOUT_US, false, spm);
+		MT6761_MM_POLL_US, MT6761_MM_TIMEOUT_US, false, spm, mask);
 	return ret ? ret : state < 0 ? state : 0;
 }
 
-static inline int mt6761_mm_power_sequence(struct regmap *spm, bool on)
+static inline int mt6761_spm_power(struct regmap *spm, unsigned int reg,
+				   unsigned int mask, bool on)
 {
 	static const unsigned int on_masks[] = { BIT(2), BIT(3), BIT(4), BIT(1), BIT(0) };
 	static const unsigned int off_masks[] = { BIT(1), BIT(4), BIT(0), BIT(2), BIT(3) };
@@ -85,16 +86,26 @@ static inline int mt6761_mm_power_sequence(struct regmap *spm, bool on)
 
 	for (i = 0; i < 5; i++) {
 		value = on ? (i < 2 || i == 4 ? masks[i] : 0) : (i < 2 ? masks[i] : 0);
-		ret = mt6761_mm_update(spm, MT6761_MM_PWR_CON, masks[i], value);
+		ret = mt6761_mm_update(spm, reg, masks[i], value);
 		if (ret)
 			return ret;
 		if (on && i == 1) {
-			ret = mt6761_mm_wait_power(spm, true);
+			ret = mt6761_spm_wait(spm, mask, true);
 			if (ret)
 				return ret;
 		}
 	}
-	return on ? 0 : mt6761_mm_wait_power(spm, false);
+	return on ? 0 : mt6761_spm_wait(spm, mask, false);
+}
+
+static inline int mt6761_mm_state(struct regmap *spm)
+{
+	return mt6761_spm_state(spm, MT6761_MM_STATUS_MASK);
+}
+
+static inline int mt6761_mm_power_sequence(struct regmap *spm, bool on)
+{
+	return mt6761_spm_power(spm, MT6761_MM_PWR_CON, MT6761_MM_STATUS_MASK, on);
 }
 
 static inline int mt6761_mm_isolate(struct regmap *spm, struct regmap *infra)

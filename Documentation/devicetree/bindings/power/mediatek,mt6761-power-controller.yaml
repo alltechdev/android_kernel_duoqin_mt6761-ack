@@ -4,19 +4,21 @@
 $id: http://devicetree.org/schemas/power/mediatek,mt6761-power-controller.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: MediaTek MT6761 reconstructed MM power domain
+title: MediaTek MT6761 multimedia, GPU and radio power domains
 
 maintainers:
   - alltechdev <github@alltech.dev>
 
 description: |
-  This native provider implements the original MM domain ID3 only. The
-  remaining original domains remain required porting work and are rejected
-  explicitly. Control/status/SRAM words live in the parent SPM syscon;
-  access-controllers references INFRACFG_AO bus-protection registers.
+  Control, status and SRAM registers live in the parent SPM syscon.
+  The access controller supplies INFRACFG_AO bus protection registers.
   The basic MM clock precedes power-up. Four subsystem clocks precede SRAM
   and bus release. Their clock provider must not attach to this same MM
   power domain, which would create a circular supplier dependency.
+
+  GPU power is sequenced from MFG_ASYNC (7) through MFG (4) to MFG_CORE0
+  (6). The MFG clock must be running before powering up MFG_ASYNC. The
+  three domains are described and enabled together.
 
 properties:
   $nodename:
@@ -38,6 +40,26 @@ properties:
     minItems: 1
     maxItems: 1
     description: The existing MT6761 INFRACFG_AO syscon.
+
+  power-domain@0:
+    type: object
+    description: MD1 cellular modem.
+    properties:
+      reg:
+        const: 0
+    required:
+      - reg
+    additionalProperties: false
+
+  power-domain@1:
+    type: object
+    description: Shared wireless connectivity.
+    properties:
+      reg:
+        const: 1
+    required:
+      - reg
+    additionalProperties: false
 
   power-domain@3:
     type: object
@@ -63,6 +85,77 @@ properties:
       - clock-names
 
     additionalProperties: false
+
+  power-domain@4:
+    type: object
+    description: MFG graphics logic and bus protection.
+    properties:
+      reg:
+        const: 4
+    required:
+      - reg
+    additionalProperties: false
+
+  power-domain@6:
+    type: object
+    description: MFG_CORE0 graphics core.
+    properties:
+      reg:
+        const: 6
+      mediatek,hw-apm:
+        type: boolean
+        description: Hardware controls CORE0 while the MFG domain is active.
+    required:
+      - reg
+    additionalProperties: false
+
+  power-domain@7:
+    type: object
+    description: MFG_ASYNC interface.
+    properties:
+      reg:
+        const: 7
+
+      clocks:
+        maxItems: 1
+
+      clock-names:
+        const: mfg
+
+    required:
+      - reg
+      - clocks
+      - clock-names
+    additionalProperties: false
+
+dependencies:
+  power-domain@4: [ power-domain@7 ]
+  power-domain@6: [ power-domain@7 ]
+  power-domain@7: [ power-domain@4, power-domain@6 ]
+
+if:
+  properties:
+    power-domain@7:
+      type: object
+      properties:
+        status:
+          const: disabled
+      required:
+        - status
+then:
+  patternProperties:
+    '^power-domain@[46]$':
+      properties:
+        status:
+          const: disabled
+      required:
+        - status
+else:
+  patternProperties:
+    '^power-domain@[46]$':
+      properties:
+        status:
+          const: okay
 
 required:
   - compatible

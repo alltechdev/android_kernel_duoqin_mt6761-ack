@@ -1,0 +1,55 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Copyright (C) 2016 MediaTek Inc.
+ * Adapted from kernel-f21 9e222acca6c03c28372ff303dbb2b50cb412dbe5
+ * gen4m/include/{chips/connac.h,nic/nic_rx.h,nic_cmd_event.h}, nic/nic_rx.c.
+ */
+#ifndef MT6761_WIFI_EVENT_H
+#define MT6761_WIFI_EVENT_H
+
+#ifdef __KERNEL__
+#include <linux/errno.h>
+#include <linux/types.h>
+#include <linux/unaligned.h>
+#endif
+
+struct mt6761_wifi_event {
+	const u8 *payload;
+	u16 len;
+	u8 id;
+	u8 seq;
+	u8 version;
+	u8 ext;
+};
+
+/* CONNAC IP set 1. Payload is borrowed until PDMA reposts this slot. */
+static inline int mt6761_wifi_event_decode(const u8 *frame, size_t bytes,
+					  struct mt6761_wifi_event *event)
+{
+	const u8 *header;
+	u16 count, length;
+
+	if (!frame || !event || bytes < 16 + 12)
+		return -EINVAL;
+	count = get_unaligned_le16(frame);
+	if (count < 16 + 12 || count > bytes)
+		return -EMSGSIZE;
+	if ((get_unaligned_le16(frame + 2) & 0xe00f) != 0xe000)
+		return -ENOMSG;
+	header = frame + 16;
+	length = get_unaligned_le16(header);
+	if (length < 12 || length > count - 16)
+		return -EMSGSIZE;
+	if (get_unaligned_le16(header + 2) != 0xe000)
+		return -EPROTO;
+
+	event->id = header[4];
+	event->seq = header[5];
+	event->version = header[6];
+	event->ext = header[8];
+	event->payload = header + 12;
+	event->len = length - 12;
+	return 0;
+}
+
+#endif

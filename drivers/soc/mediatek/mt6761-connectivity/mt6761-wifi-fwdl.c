@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (C) 2016 MediaTek Inc.
+ * F21 CONNAC AXI N9 download. Adapted under GPLv2 from kernel-f21
+ * 9e222acca6c03c28372ff303dbb2b50cb412dbe5, drivers/misc/mediatek/connectivity/
+ * wlan/gen4m/{chips/common/{cmm_asic_connac,fw_dl}.c,chips/connac/connac.c,
+ * include/{nic_init_cmd_event,wsys_cmd_handler_fw,nic/connac_dmashdl}.h,
+ * nic/nic_tx.c,common/wlan_lib.c}.
+ */
+#ifdef __KERNEL__
+#include <crypto/sha2.h>
+#include <linux/crc32.h>
+#include <linux/delay.h>
+#include <linux/firmware.h>
+#include <linux/hex.h>
+#include <linux/io.h>
+#include <linux/jiffies.h>
+#include <linux/module.h>
+#include <linux/slab.h>
+#include <linux/unaligned.h>
+#include "mt6761-wmt-wifi.h"
+#endif
+#include "mt6761-wifi-fwdl.h"
+
+#define F21_N9_NAME	"WIFI_RAM_CODE_soc1_0_1_1.bin"
+#define F21_N9_SIZE	622360U
+#define N9_HEADER	64U
+#define N9_CHUNK	2048U
+#define N9_CONFIG	1
+#define N9_START	2
+#define N9_EMI		BIT(7)
+#define N9_BYPASS	BIT(9)
+#define N9_READY	(BIT(2) | BIT(1))
+
+/* Immutable stock CONNAC v2 layout. No generic destination addresses. */
+static const struct {
+	u32 address;
+	u32 size;
+	u8 features;
+} regions[] = {
+	{ 0x00057000, 0x00f90, 0x07 },
+	{ 0x02010000, 0x00150, 0x07 },
+	{ 0x40100200, 0x02590, 0x07 },
+	{ 0xf0177000, 0x72d30, N9_EMI },
+	{ 0xf01fe000, 0x21a10, N9_EMI },
+};
+
+static int n9_validate(const struct firmware *fw, const struct mt6761_wmt_wifi *wifi)
+{
+	static const char digest[] =
+		"ab2db134ae93a062dd6325b296418375c5e823e8bfc5de130dd0f9f6c5a1d0f4";
+	const struct mt6761_consys_resources *res = &wifi->link->power.res;
+	u8 expected[SHA256_DIGEST_SIZE], actual[SHA256_DIGEST_SIZE];
+	const u8 *common, *region;
+	unsigned int i, used = 0;
+
+	if (!fw || !fw->data || fw->size != F21_N9_SIZE)
+		return -EINVAL;
+	common = fw->data + fw->size - 36;
+	if (common[0] != 7 || common[1] || common[2] != ARRAY_SIZE(regions) ||
+	    common[3] != 2 || common[4] != 1)
+		return -EBADMSG;
+	region = common - 40 * ARRAY_SIZE(regions);
+	for (i = 0; i < ARRAY_SIZE(regions); i++, region += 40) {
+		u32 address = get_unaligned_le32(region + 16);
+		u32 size = get_unaligned_le32(region + 20);
+		u32 off = address & 0xffffff;
+
+		if (address != regions[i].address || size != regions[i].size ||
+		    region[24] != regions[i].features)
+			return -EBADMSG;
+		used += size;
+		if (!(region[24] & N9_EMI))
+			continue;
+		if (!res->emi_base || res->emi_size != SZ_4M || off + size > res->emi_size)
+			return -ERANGE;
+		if (wifi->wifi_size && wifi->wifi_offset < off + size &&
+		    off < (u64)wifi->wifi_offset + wifi->wifi_size)
+			return -EBUSY;
+	}
+	/* The final 124 bytes before the region table contain release info. */
+	if (fw->data + used + 124 != common - 40 * ARRAY_SIZE(regions))
+		return -EBADMSG;
+	if ((crc32_le(~0U, fw->data, fw->size - 4) ^ ~0U) != get_unaligned_le32(common + 32))
+		return -EBADMSG;
+	if (hex2bin(expected, digest, sizeof(expected)))
+		return -EINVAL;
+	sha256(fw->data, fw->size, actual);
+	return memcmp(actual, expected, sizeof(actual)) ? -EBADMSG : 0;
+}
+
+int mt6761_wifi_scheduler(struct mt6761_wifi_pdma *p)
+{
+	struct mt6761_wifi_hif *h = p->hif;
+	unsigned int i;
+	u32 val;
+	int ret;
+
+	if (!h || p->armed)
+		return -EBUSY;
+	ret = mt6761_wifi_hif_write(h, 0x7008, BIT(0));
+	if (ret)
+		return ret;
+	ret = mt6761_wifi_hif_read(h, 0x601c, &val);
+	if (ret)
+		return ret;
+	/* PLE 1 page, PSE 24 pages. Preserve the reserved nibbles. */
+	ret = mt6761_wifi_hif_write(h, 0x601c, (val & 0xf000f000) | 0x00180001);
+	if (ret)
+		return ret;
+	/* Single data ring. Only group zero refills. Preserve group 15 quota. */
+	ret = mt6761_wifi_hif_write(h, 0x6010, 0xfffe0000);
+	if (ret)
+		return ret;
+	for (i = 0; i < 15; i++) {
+		ret = mt6761_wifi_hif_write(h, 0x6020 + i * 4, i ? 0 : 0x0fff0003);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+struct n9_transfer {
+	struct mt6761_wifi_pdma *pdma;
+	const struct mt6761_wifi_pdma_ops *owner;
+	void *ctx;
+	u8 *packet;
+	u8 *seq;
+	unsigned long deadline;
+	u16 slot;
+	bool done;
+	bool ack;
+	int error;
+};
+
+static void n9_rx(void *ctx, bool event, const void *frame, size_t len)
+{
+	struct n9_transfer *x = ctx;
+	const u8 *pkt = frame;
+
+	/* 16-byte RX descriptor, 8-byte INIT_WIFI_EVENT, 4-byte result. */
+	if (!event || x->ack || len != 28 || pkt[20] != 1 || pkt[21] != *x->seq)
+		x->error = -EPROTO;
+	else if (pkt[24])
+		x->error = -EREMOTEIO;
+	else
+		x->ack = true;
+}
+
+static void n9_done(void *ctx, enum mt6761_wifi_ring_id ring, u16 slot)
+{
+	struct n9_transfer *x = ctx;
+
+	if (ring != MT6761_TX_FWDL || slot != x->slot || x->done)
+		x->error = -EPROTO;
+	else
+		x->done = true;
+}
+
+static void n9_recovery(void *ctx, u32 status)
+{
+	struct n9_transfer *x = ctx;
+
+	x->owner->recovery(x->ctx, status);
+}
+
+/* IRQ delivery is disabled and synchronized for the entire download.
+ * Service takes one disable reference per batch and returns it on success.
+ * Its error path retains that reference for pdma_stop().
+ */
+static int n9_poll(struct n9_transfer *x)
+{
+	struct mt6761_wifi_pdma *p = x->pdma;
+	unsigned long end = jiffies + msecs_to_jiffies(1000);
+	u32 status;
+	int ret;
+
+	do {
+		ret = mt6761_wifi_hif_read(p->hif, 0x4200, &status);
+		if (ret)
+			return ret;
+		if (status) {
+			disable_irq_nosync(p->hif->irq);
+			atomic_set(&p->masked, 1);
+			ret = mt6761_wifi_pdma_service(p);
+			if (ret || x->error)
+				return ret ?: x->error;
+			if (x->done && x->ack)
+				return 0;
+		}
+		usleep_range(100, 200);
+	} while (time_before(jiffies, end) && time_before(jiffies, x->deadline));
+	return -ETIMEDOUT;
+}
+
+static int n9_send(struct n9_transfer *x, u8 cid, const void *payload, u32 size)
+{
+	u8 *pkt = x->packet;
+	int ret;
+
+	if (!size || size > N9_CHUNK || !IS_ALIGNED(size, 4))
+		return -EINVAL;
+	/* Pending hardware TXD, INIT_HIF_TX_HEADER and then payload. */
+	memset(pkt, 0, N9_HEADER);
+	put_unaligned_le16(N9_HEADER + size, pkt);
+	put_unaligned_le16(cid ? 0x8000 : 0xf800, pkt + 2);
+	pkt[5] = 0xa0;
+	pkt[7] = cid ? 2 : 3;
+	put_unaligned_le16(32 + size, pkt + 32);
+	pkt[36] = cid;
+	pkt[37] = 0xa0;
+	pkt[39] = ++*x->seq;
+	memcpy(pkt + N9_HEADER, payload, size);
+	x->slot = x->pdma->rings[MT6761_TX_FWDL].producer;
+	x->done = false;
+	x->ack = !cid;
+	ret = mt6761_wifi_pdma_command(x->pdma, true, pkt, N9_HEADER + size);
+	return ret ?: n9_poll(x);
+}
+
+static int n9_region(struct n9_transfer *x, unsigned int id, const u8 *data)
+{
+	u32 size = regions[id].size, addr = regions[id].address;
+	const struct mt6761_consys_resources *r = &x->pdma->hif->power->res;
+	u8 config[12];
+	u32 pos;
+	int ret;
+
+	if (regions[id].features & N9_EMI) {
+		void __iomem *dst = ioremap(r->emi_base + (addr & 0xffffff), size);
+
+		if (!dst)
+			return -ENOMEM;
+		memcpy_toio(dst, data, size);
+		/* Both EMI sections must be visible to N9 before WIFI_START. */
+		wmb();
+		iounmap(dst);
+		return 0;
+	}
+	put_unaligned_le32(addr, config);
+	put_unaligned_le32(size, config + 4);
+	/* Stock feature 7, encryption + key selection, IV reset and ACK. */
+	put_unaligned_le32(BIT(31) | BIT(3) | regions[id].features, config + 8);
+	ret = n9_send(x, N9_CONFIG, config, sizeof(config));
+	if (ret)
+		return ret;
+	for (pos = 0; pos < size; pos += N9_CHUNK) {
+		ret = n9_send(x, 0, data + pos, min(size - pos, N9_CHUNK));
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int n9_ready(struct mt6761_wifi_hif *h, bool *ready)
+{
+	u32 word;
+	int ret = mt6761_wifi_hif_read(h, 0x7000, &word);
+
+	if (ret)
+		return ret;
+	if (!h->driver_owned)
+		return -EACCES;
+	/* SW_SYNC0 belongs to the shared CONSYS MISC_ON window. */
+	word = readl(h->power->misc_on + 0x140);
+	if (word == 0xdeadfeed || word == U32_MAX)
+		return -EIO;
+	*ready = (word & N9_READY) == N9_READY;
+	return 0;
+}
+
+static int n9_bypass(struct mt6761_wifi_hif *h, bool on)
+{
+	u32 word;
+	int ret = mt6761_wifi_hif_read(h, 0x4208, &word);
+
+	if (ret)
+		return ret;
+	word = on ? word | N9_BYPASS : word & ~N9_BYPASS;
+	ret = mt6761_wifi_hif_write(h, 0x4208, word);
+	if (ret)
+		return ret;
+	ret = mt6761_wifi_hif_read(h, 0x4208, &word);
+	return ret ?: (!!(word & N9_BYPASS) == on ? 0 : -EIO);
+}
+
+static int n9_run(struct n9_transfer *x, const u8 *image, bool delay_cal)
+{
+	struct mt6761_wifi_hif *h = x->pdma->hif;
+	u8 start[8] = {};
+	unsigned int i;
+	bool ready;
+	int ret, cleanup;
+
+	ret = n9_ready(h, &ready);
+	if (ret || ready)
+		return ret ?: -EALREADY;
+	ret = n9_bypass(h, true);
+	for (i = 0; !ret && i < ARRAY_SIZE(regions); i++) {
+		ret = n9_region(x, i, image);
+		image += regions[i].size;
+	}
+	/* No override address in this image. N9 uses its default entry. */
+	if (!ret) {
+		put_unaligned_le32(delay_cal ? BIT(1) : 0, start);
+		ret = n9_send(x, N9_START, start, sizeof(start));
+	}
+	cleanup = n9_bypass(h, false);
+	if (ret || cleanup)
+		return ret ?: cleanup;
+	for (i = 0; i < 200 && time_before(jiffies, x->deadline); i++) {
+		ret = n9_ready(h, &ready);
+		if (ret || ready)
+			return ret;
+		usleep_range(5000, 5500);
+	}
+	return -ETIMEDOUT;
+}
+
+int mt6761_wifi_fwdl(struct mt6761_wifi_pdma *p, struct mt6761_wmt_wifi *wifi,
+		      u8 *sequence, bool delay_cal)
+{
+	struct mt6761_wifi_hif *h = p->hif;
+	struct mt6761_wifi_pdma_ops ops;
+	const struct firmware *fw;
+	struct n9_transfer x = { .pdma = p, .seq = sequence, .owner = p->ops, .ctx = p->ctx };
+	int ret;
+
+	if (!h || !p->running || !sequence || !wifi || !wifi->link || !wifi->calibrated ||
+	    h->power != &wifi->link->power || !h->power->misc_on || h->cookie != p)
+		return -EINVAL;
+	ret = request_firmware(&fw, F21_N9_NAME, h->dev);
+	if (ret)
+		return ret;
+	ret = n9_validate(fw, wifi);
+	if (ret)
+		goto out;
+	x.packet = kmalloc(N9_HEADER + N9_CHUNK, GFP_KERNEL);
+	if (!x.packet) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	disable_irq(h->irq);
+	if (atomic_read(&p->masked)) {
+		ret = -EBUSY;
+		goto enable;
+	}
+	ops = *p->ops;
+	ops.rx = n9_rx;
+	ops.done = n9_done;
+	ops.recovery = n9_recovery;
+	p->ops = &ops;
+	p->ctx = &x;
+	x.deadline = jiffies + msecs_to_jiffies(4000);
+	ret = n9_run(&x, fw->data, delay_cal);
+	p->ctx = x.ctx;
+	p->ops = x.owner;
+enable:
+	enable_irq(h->irq);
+	kfree(x.packet);
+out:
+	release_firmware(fw);
+	return ret;
+}
+
+MODULE_FIRMWARE(F21_N9_NAME);

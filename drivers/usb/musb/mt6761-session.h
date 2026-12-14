@@ -10,6 +10,7 @@ struct musb;
 struct mt6761_session {
 	struct mt6761_port port;
 	struct musb *musb;
+	struct wakeup_source *wake;
 	bool pm_held;
 	bool started;
 	bool disconnected;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* MT6761 MUSB powered data sessions. Copyright 2026 alltechdev */
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include "mt6761-session.h"
 #include "mt6761-irq.h"
 #include "mt6761-fifo.h"
@@ -41,6 +42,8 @@ static int session_start(void *data, enum usb_role role)
 	ret = pm_runtime_resume_and_get(m->controller);
 	if (ret < 0)
 		return ret;
+	/* System suspend masks MUSB interrupts even with runtime PM held. */
+	__pm_stay_awake(s->wake);
 	s->pm_held = true;
 	spin_lock_irqsave(&m->lock, flags);
 	if (m->f21_irq_live || m->f21_irq_busy || m->f21_quiescing ||
@@ -152,6 +155,7 @@ out:
 		pm_runtime_mark_last_busy(m->controller);
 		pm_runtime_put_autosuspend(m->controller);
 		s->pm_held = false;
+		__pm_relax(s->wake);
 	}
 	return ret;
 }
@@ -209,9 +213,17 @@ int mt6761_session_publish(struct mt6761_session *s, struct musb *m,
 	    IS_ERR_OR_NULL(m->dma_controller) || m->isr != mt6761_musb_irq ||
 	    m->nr_endpoints != MT6761_FIFO_EPS + 1 || !m->is_initialized)
 		return -EINVAL;
+	if (!dev)
+		return -EINVAL;
+	s->wake = wakeup_source_register(dev, "mt6761-usb-data");
+	if (!s->wake)
+		return -ENOMEM;
 	ret = mt6761_port_init(&s->port, dev, phy, charger, &session_ops, s);
-	if (ret)
+	if (ret) {
+		wakeup_source_unregister(s->wake);
+		s->wake = NULL;
 		return ret;
+	}
 	s->musb = m;
 	spin_lock_irq(&m->lock);
 	m->f21_session = s;
@@ -239,7 +251,10 @@ int mt6761_session_close(struct mt6761_session *s)
 	m->f21_session = NULL;
 	spin_unlock_irq(&m->lock);
 	ret = mt6761_port_close(&s->port);
-	if (!ret)
+	if (!ret) {
+		wakeup_source_unregister(s->wake);
+		s->wake = NULL;
 		s->musb = NULL;
+	}
 	return ret;
 }

@@ -16,6 +16,27 @@
 #include "mt6761-wifi-cfg80211.h"
 #include "mt6761-wifi-nvram.h"
 
+enum f21_join_state {
+	F21_IDLE,
+	F21_WAIT_CHANNEL,
+	F21_WAIT_AUTH,
+	F21_WAIT_ASSOC,
+	F21_WAIT_PEER,
+	F21_CONNECTED,
+};
+
+struct f21_join {
+	enum f21_join_state state;
+	struct mt6761_wifi_ap ap;
+	struct mt6761_wifi_link link;
+	u8 ssid[IEEE80211_MAX_SSID_LEN];
+	unsigned long deadline;
+	u8 peer_seq;
+	u8 pid;
+	u8 token;
+	bool granted;
+};
+
 struct f21_conn {
 	struct mt6761_wmt_link link;
 	struct mt6761_btif_port *port;
@@ -29,6 +50,10 @@ struct f21_conn {
 	struct cfg80211_scan_request *scan_req;
 	struct sk_buff_head tx_queue;
 	struct work_struct tx_work;
+	struct f21_join join;
+	struct delayed_work join_timeout;
+	bool join_fault;
+	u8 pid;
 	struct mt6761_wifi_peer ap;
 	bool station_up;
 	bool station_power;
@@ -181,6 +206,140 @@ static void f21_roc_event(struct f21_conn *c, const struct mt6761_wifi_event *ev
 	mod_delayed_work(system_wq, &c->roc_timeout, delay);
 }
 
+/* The transport mutex serializes cfg80211, the IRQ worker and timeouts.
+ * Never retain pointers into a borrowed RX descriptor or a cfg80211 IE.
+ */
+static void f21_join_finish(struct f21_conn *c, u16 status, u16 reason, bool local)
+{
+	struct f21_join *j = &c->join;
+
+	lockdep_assert_held(&c->lock);
+	if (j->state == F21_IDLE)
+		return;
+	cancel_delayed_work(&c->join_timeout);
+	netif_tx_disable(c->netdev);
+	netif_carrier_off(c->netdev);
+	skb_queue_purge(&c->tx_queue);
+	if (j->state == F21_CONNECTED)
+		cfg80211_disconnected(c->netdev, reason, NULL, 0, local, GFP_KERNEL);
+	else
+		cfg80211_connect_result(c->netdev, j->ap.bssid, NULL, 0, NULL, 0,
+					status ?: WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
+	kfree(j->ap.ies);
+	memset(j, 0, sizeof(*j));
+}
+
+/* AXI is already owned. Request a full transport stop on cleanup failure
+ * after returning from the PDMA callback, never from inside it.
+ */
+static void f21_join_abort(struct f21_conn *c, u16 status, u16 reason, bool local)
+{
+	struct f21_join *j = &c->join;
+
+	if (j->state == F21_IDLE)
+		return;
+	if (j->state >= F21_WAIT_PEER && mt6761_wifi_station_link(&c->pdma, &c->sequence, NULL))
+		c->join_fault = true;
+	if (j->state >= F21_WAIT_AUTH && mt6761_wifi_station_peer(&c->pdma, &c->sequence, NULL))
+		c->join_fault = true;
+	if ((j->granted || j->state == F21_WAIT_CHANNEL) &&
+	    mt6761_wifi_roc(&c->pdma, &c->sequence, j->token, 0, 0))
+		c->join_fault = true;
+	f21_join_finish(c, status, reason, local);
+}
+
+static u8 f21_next_pid(struct f21_conn *c)
+{
+	c->pid = c->pid % 127 + 1;
+	return c->pid;
+}
+
+static void f21_join_event(struct f21_conn *c, const struct mt6761_wifi_event *msg)
+{
+	struct f21_join *j = &c->join;
+	int ret;
+
+	if (j->state == F21_WAIT_CHANNEL) {
+		ret = mt6761_wifi_join_grant(msg, j->token, j->link.channel);
+		if (ret == -ENOENT || ret == -ENOMSG)
+			return;
+		if (ret <= 10 || time_after_eq(jiffies, j->deadline))
+			goto failed;
+		j->granted = true;
+		j->deadline = jiffies + msecs_to_jiffies(ret - 10);
+		mod_delayed_work(system_wq, &c->join_timeout, msecs_to_jiffies(ret - 10));
+		ret = mt6761_wifi_station_peer(&c->pdma, &c->sequence, &j->ap);
+		if (ret)
+			goto failed;
+		j->state = F21_WAIT_AUTH;
+		j->pid = f21_next_pid(c);
+		ret = mt6761_wifi_station_auth(&c->pdma, j->pid, c->netdev->dev_addr, &j->ap);
+		if (ret)
+			goto failed;
+		netdev_info(c->netdev, "join granted, authentication queued\n");
+	} else if (j->state == F21_WAIT_AUTH || j->state == F21_WAIT_ASSOC) {
+		if (mt6761_wifi_mgmt_done(msg, j->pid) == -EIO)
+			goto failed;
+	} else if (j->state == F21_WAIT_PEER) {
+		if (mt6761_wifi_peer_active(msg, j->peer_seq, j->ap.bssid))
+			return;
+		if (time_after_eq(jiffies, j->deadline) ||
+		    mt6761_wifi_roc(&c->pdma, &c->sequence, j->token, 0, 0))
+			goto failed;
+		j->granted = false;
+		cancel_delayed_work(&c->join_timeout);
+		j->state = F21_CONNECTED;
+		c->ap = (struct mt6761_wifi_peer){ .wlan_idx = 3, .own_mac = 1 };
+		cfg80211_connect_result(c->netdev, j->ap.bssid, NULL, 0, NULL, 0,
+					WLAN_STATUS_SUCCESS, GFP_KERNEL);
+		netif_carrier_on(c->netdev);
+		netif_wake_queue(c->netdev);
+		netdev_info(c->netdev, "station activated\n");
+	}
+	return;
+failed:
+	f21_join_abort(c, 0, 0, true);
+}
+
+static void f21_join_reply(struct f21_conn *c, const struct mt6761_wifi_bss *rx)
+{
+	struct f21_join *j = &c->join;
+	const u8 *addr = c->netdev->dev_addr;
+	int ret;
+
+	if (j->state == F21_CONNECTED && (rx->frame[0] == 0xa0 || rx->frame[0] == 0xc0) &&
+	    rx->channel == j->link.channel && rx->length >= 26 &&
+	    ether_addr_equal(rx->frame + 4, addr) &&
+	    ether_addr_equal(rx->frame + 10, j->ap.bssid) &&
+	    ether_addr_equal(rx->frame + 16, j->ap.bssid)) {
+		f21_join_abort(c, 0, get_unaligned_le16(rx->frame + 24), false);
+		return;
+	}
+	if (j->state != F21_WAIT_AUTH && j->state != F21_WAIT_ASSOC)
+		return;
+	ret = mt6761_wifi_join_reply(rx, addr, j->ap.bssid, j->link.channel,
+				      j->state == F21_WAIT_ASSOC, &j->ap.aid);
+	if (ret < 0)
+		return;
+	if (ret > 0 || time_after_eq(jiffies, j->deadline)) {
+		f21_join_abort(c, ret, 0, false);
+		return;
+	}
+	if (j->state == F21_WAIT_AUTH) {
+		j->state = F21_WAIT_ASSOC;
+		j->pid = f21_next_pid(c);
+		ret = mt6761_wifi_station_assoc(&c->pdma, j->pid, addr, &j->link);
+	} else {
+		j->state = F21_WAIT_PEER;
+		ret = mt6761_wifi_station_link(&c->pdma, &c->sequence, &j->link);
+		if (!ret)
+			ret = mt6761_wifi_station_peer(&c->pdma, &c->sequence, &j->ap);
+		j->peer_seq = c->sequence;
+	}
+	if (ret)
+		f21_join_abort(c, 0, 0, true);
+}
+
 static void f21_rx(void *data, bool event, const void *frame, size_t len)
 {
 	struct f21_conn *c = data;
@@ -205,6 +364,10 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 				 bss.channel, bss.rcpi, event ? "event" : "data");
 		return;
 	}
+	if (c->join.state != F21_IDLE && !mt6761_wifi_mgmt_decode(frame, len, &bss)) {
+		f21_join_reply(c, &bss);
+		return;
+	}
 	if (!event) {
 		c->rx_data++;
 		return;
@@ -214,6 +377,7 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 		return;
 	}
 	c->rx_events++;
+	f21_join_event(c, &msg);
 	f21_roc_event(c, &msg);
 	result = mt6761_wifi_scan_result(&msg, c->scan_id, c->scan_channels);
 	if (!result || result == -EIO) {
@@ -326,6 +490,8 @@ static int f21_stop(struct f21_conn *c)
 		dev_warn(c->hif->dev, "WLAN scan %u stopped before completion\n", c->scan_id);
 	cancel_delayed_work(&c->scan_timeout);
 	c->scan_channels = 0;
+	f21_join_finish(c, 0, WLAN_REASON_UNSPECIFIED, true);
+	c->join_fault = false;
 	f21_roc_expire(c);
 	f21_scan_finish(c, true);
 	if (c->netdev) {
@@ -372,6 +538,8 @@ static void f21_service(struct work_struct *work)
 		ret = f21_own(c, true);
 		if (!ret)
 			ret = mt6761_wifi_pdma_service(&c->pdma);
+		if (!ret && c->join_fault)
+			ret = -EIO;
 		if (!ret)
 			ret = f21_own(c, false);
 		if (ret) {
@@ -597,7 +765,7 @@ static int f21_remain(struct wiphy *wiphy, struct wireless_dev *wdev,
 	mutex_lock(&c->lock);
 	if (c->shutdown || !c->servicing || !c->station_up) {
 		ret = -ENETDOWN;
-	} else if (c->scan_channels || c->roc_channel) {
+	} else if (c->scan_channels || c->roc_channel || c->join.state != F21_IDLE) {
 		ret = -EBUSY;
 	} else {
 		c->roc_cookie++;
@@ -627,9 +795,141 @@ static int f21_cancel_remain(struct wiphy *wiphy, struct wireless_dev *wdev, u64
 	return ret;
 }
 
+static void f21_leave(struct f21_conn *c, u16 reason)
+{
+	if (c->join.state == F21_IDLE)
+		return;
+	if (f21_own(c, true)) {
+		f21_stop(c);
+		return;
+	}
+	f21_join_abort(c, 0, reason, true);
+	if (f21_own(c, false) || c->join_fault)
+		f21_stop(c);
+}
+
+static void f21_join_timeout(struct work_struct *work)
+{
+	struct f21_conn *c = container_of(to_delayed_work(work), struct f21_conn, join_timeout);
+
+	mutex_lock(&c->lock);
+	if (c->join.state != F21_IDLE && c->join.state != F21_CONNECTED &&
+	    time_after_eq(jiffies, c->join.deadline)) {
+		netdev_info(c->netdev, "join timeout at stage %u\n", c->join.state);
+		f21_leave(c, WLAN_REASON_UNSPECIFIED);
+	}
+	mutex_unlock(&c->lock);
+}
+
+static int f21_disconnect(struct wiphy *wiphy, struct net_device *dev, u16 reason)
+{
+	struct f21_phy *phy = wiphy_priv(wiphy);
+	struct f21_conn *c = phy->conn;
+
+	mutex_lock(&c->lock);
+	if (c->netdev == dev)
+		f21_leave(c, reason);
+	mutex_unlock(&c->lock);
+	return 0;
+}
+
+/* Only a previously observed open infrastructure BSS is eligible. */
+static int f21_connect(struct wiphy *wiphy, struct net_device *dev,
+		       struct cfg80211_connect_params *sme)
+{
+	struct f21_phy *phy = wiphy_priv(wiphy);
+	struct f21_conn *c = phy->conn;
+	struct f21_join *j = &c->join;
+	const struct cfg80211_bss_ies *ies;
+	struct mt6761_wifi_rates rates;
+	struct cfg80211_bss *bss;
+	const u8 *erp;
+	int ret;
+
+	if (sme->pbss || sme->mfp != NL80211_MFP_NO || sme->prev_bssid ||
+	    sme->privacy || sme->crypto.wpa_versions || sme->crypto.n_akm_suites ||
+	    sme->crypto.n_ciphers_pairwise || sme->crypto.cipher_group || sme->key_len ||
+	    sme->ie_len || (sme->auth_type != NL80211_AUTHTYPE_OPEN_SYSTEM &&
+			    sme->auth_type != NL80211_AUTHTYPE_AUTOMATIC))
+		return -EOPNOTSUPP;
+	if (!sme->ssid || !sme->ssid_len || sme->ssid_len > sizeof(j->ssid))
+		return -EINVAL;
+	bss = cfg80211_get_bss(wiphy, sme->channel, sme->bssid, sme->ssid, sme->ssid_len,
+			       IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_OFF);
+	if (!bss)
+		return -ENOENT;
+	mutex_lock(&c->lock);
+	ret = -ENETDOWN;
+	if (c->shutdown || !c->station_up || !c->servicing || c->netdev != dev)
+		goto out;
+	ret = -EBUSY;
+	if (j->state != F21_IDLE || c->scan_channels || c->roc_channel || c->join_fault)
+		goto out;
+	ret = -EINVAL;
+	if (bss->channel->band != NL80211_BAND_2GHZ ||
+	    (bss->channel->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_IR |
+				    IEEE80211_CHAN_RADAR | IEEE80211_CHAN_NO_20MHZ |
+				    IEEE80211_CHAN_PSD)) ||
+	    !is_valid_ether_addr(bss->bssid) || ether_addr_equal(bss->bssid, dev->dev_addr))
+		goto out;
+	rcu_read_lock();
+	ies = rcu_dereference(bss->ies);
+	if (ies && ies->len > 0 && ies->len <= IEEE80211_MAX_DATA_LEN) {
+		j->ap.ies = kmemdup(ies->data, ies->len, GFP_ATOMIC);
+		j->ap.ies_len = ies->len;
+		ret = j->ap.ies ? 0 : -ENOMEM;
+	}
+	rcu_read_unlock();
+	if (ret)
+		goto clear;
+	ret = mt6761_wifi_rates_parse(j->ap.ies, j->ap.ies_len, &rates);
+	if (ret)
+		goto clear;
+	if (cfg80211_find_ie(WLAN_EID_RSN, j->ap.ies, j->ap.ies_len)) {
+		ret = -EOPNOTSUPP;
+		goto clear;
+	}
+	ether_addr_copy(j->ap.bssid, bss->bssid);
+	j->ap.rcpi = clamp_t(int, bss->signal / 50 + 220, 0, 220);
+	j->ap.listen_interval = 10;
+	memcpy(j->ssid, sme->ssid, sme->ssid_len);
+	j->link.ap = &j->ap;
+	j->link.ssid = j->ssid;
+	j->link.ssid_len = sme->ssid_len;
+	j->link.channel = bss->channel->hw_value;
+	j->link.short_preamble = bss->capability & WLAN_CAPABILITY_SHORT_PREAMBLE;
+	j->link.short_slot = bss->capability & WLAN_CAPABILITY_SHORT_SLOT_TIME;
+	erp = cfg80211_find_ie(WLAN_EID_ERP_INFO, j->ap.ies, j->ap.ies_len);
+	j->link.erp_protection = erp && erp[1] && (erp[2] & WLAN_ERP_USE_PROTECTION);
+	ret = f21_own(c, true);
+	if (ret)
+		goto clear;
+	j->token = ++c->roc_cookie;
+	ret = mt6761_wifi_join_channel(&c->pdma, &c->sequence, j->token, j->link.channel);
+	if (f21_own(c, false)) {
+		f21_stop(c);
+		ret = -EIO;
+	}
+	if (ret)
+		goto clear;
+	j->state = F21_WAIT_CHANNEL;
+	j->deadline = jiffies + HZ;
+	mod_delayed_work(system_wq, &c->join_timeout, HZ);
+	goto out;
+clear:
+	kfree(j->ap.ies);
+	memset(j, 0, sizeof(*j));
+out:
+	mutex_unlock(&c->lock);
+	cfg80211_put_bss(wiphy, bss);
+	return ret;
+}
+
 static const struct cfg80211_ops f21_cfg_ops = {
 	.remain_on_channel = f21_remain,
 	.cancel_remain_on_channel = f21_cancel_remain,
+	.connect = f21_connect,
+	.disconnect = f21_disconnect,
 	.scan = f21_station_scan,
 	.abort_scan = f21_station_abort,
 };
@@ -749,6 +1049,7 @@ static int f21_station_close(struct net_device *dev)
 
 	netif_tx_disable(dev);
 	mutex_lock(&c->lock);
+	f21_leave(c, WLAN_REASON_DEAUTH_LEAVING);
 	c->station_up = false;
 	if (c->roc_channel)
 		f21_roc_release(c);
@@ -776,10 +1077,15 @@ static void f21_station_tx(struct work_struct *work)
 	struct net_device *dev = c->netdev;
 	struct sk_buff *skb;
 
-	while ((skb = skb_dequeue(&c->tx_queue))) {
+	for (;;) {
 		int ret = -ENETDOWN;
 
 		mutex_lock(&c->lock);
+		skb = skb_dequeue(&c->tx_queue);
+		if (!skb) {
+			mutex_unlock(&c->lock);
+			break;
+		}
 		if (c->station_up && c->servicing && netif_carrier_ok(dev) &&
 		    !skb_linearize(skb)) {
 			unsigned int token;
@@ -928,7 +1234,7 @@ static int f21_scan_submit(struct f21_conn *c, const u8 *channels, u8 n_channels
 	lockdep_assert_held(&c->lock);
 	if (c->shutdown || !c->servicing || !c->wiphy)
 		return -EHOSTDOWN;
-	if (c->scan_channels || c->roc_channel)
+	if (c->scan_channels || c->roc_channel || c->join.state != F21_IDLE)
 		return -EBUSY;
 	for (unsigned int i = 0; i < n_channels; i++) {
 		int freq = ieee80211_channel_to_frequency(channels[i], NL80211_BAND_2GHZ);
@@ -1046,6 +1352,7 @@ static int f21_conn_probe(struct platform_device *pdev)
 	skb_queue_head_init(&c->tx_queue);
 	INIT_WORK(&c->tx_work, f21_station_tx);
 	INIT_WORK(&c->service, f21_service);
+	INIT_DELAYED_WORK(&c->join_timeout, f21_join_timeout);
 	INIT_DELAYED_WORK(&c->roc_timeout, f21_roc_timeout);
 	INIT_DELAYED_WORK(&c->scan_timeout, f21_scan_timeout);
 	atomic_set(&c->pending, 0);
@@ -1081,6 +1388,7 @@ static void f21_conn_shutdown(struct platform_device *pdev)
 	if (ret)
 		dev_err(&pdev->dev, "CONSYS shutdown failed: %d\n", ret);
 	mutex_unlock(&c->lock);
+	cancel_delayed_work_sync(&c->join_timeout);
 	cancel_delayed_work_sync(&c->roc_timeout);
 	cancel_delayed_work_sync(&c->scan_timeout);
 	/* Only successful teardown guarantees that the IRQ producer is gone. */

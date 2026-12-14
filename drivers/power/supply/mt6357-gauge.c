@@ -4,6 +4,7 @@
  * Based on mt6357-gauge.c, mtk_battery.c and mtk_battery_table.h
  * by Wy Chuang <wy.chuang@mediatek.com>, Copyright (c) 2019 MediaTek Inc.
  */
+#include <linux/devm-helpers.h>
 #include <linux/iio/consumer.h>
 #include <linux/mfd/mt6357/registers.h>
 #include <linux/mfd/mt6397/core.h>
@@ -15,7 +16,7 @@
 #include <linux/regmap.h>
 #include <linux/unaligned.h>
 
-#include "mt6357-counter.h"
+#include "mt6357-capacity.h"
 #include "mt6357-current.h"
 
 #define FG_READ_PRE	BIT(0)
@@ -25,6 +26,11 @@
 struct mt6357_gauge {
 	struct regmap *map;
 	struct mutex lock;
+	struct mt6357_charge charge;
+	struct delayed_work poll;
+	struct power_supply *psy;
+	int last_capacity;
+	int last_status;
 	int boot_capacity;
 	int boot_soc;
 	int resistance_uohm;
@@ -32,6 +38,23 @@ struct mt6357_gauge {
 	struct iio_channel *thermistor;
 	struct iio_channel *vbif;
 };
+
+static int mt6357_temperature(struct mt6357_gauge *gauge, int *temp);
+static int mt6357_gauge_capacity(struct mt6357_gauge *gauge, int *percent);
+
+/* The F21 MT6371 uses the MT6370 charger driver, including its online check. */
+static int mt6357_status(union power_supply_propval *val)
+{
+	struct power_supply *charger;
+	int ret;
+
+	charger = power_supply_get_by_name("mt6370-charger");
+	if (!charger)
+		return -ENODATA;
+	ret = power_supply_get_property(charger, POWER_SUPPLY_PROP_STATUS, val);
+	power_supply_put(charger);
+	return ret;
+}
 
 /* F21 10 kOhm NTC table, -40 to 60 degrees Celsius in 5 degree steps. */
 static const int mt6357_ntc_ohms[] = {
@@ -140,7 +163,10 @@ static int mt6357_gauge_get(struct power_supply *psy,
 			    union power_supply_propval *val)
 {
 	struct mt6357_gauge *gauge = power_supply_get_drvdata(psy);
-	int mv, ua, vbif_mv, ret;
+	int mv, ret;
+
+	if (prop == POWER_SUPPLY_PROP_STATUS)
+		return mt6357_status(val);
 
 	guard(mutex)(&gauge->lock);
 	switch (prop) {
@@ -162,22 +188,76 @@ static int mt6357_gauge_get(struct power_supply *psy,
 		val->intval = mv * 1000;
 		return 0;
 	case POWER_SUPPLY_PROP_TEMP:
-		ret = iio_read_channel_processed(gauge->thermistor, &mv);
-		if (ret < 0)
-			return ret;
-		ret = mt6357_read_current(gauge->map, &ua);
-		if (ret)
-			return ret;
-		ret = iio_read_channel_processed(gauge->vbif, &vbif_mv);
-		if (ret < 0)
-			return ret;
-		return mt6357_ntc_temp(mv, vbif_mv, ua, &val->intval);
+		return mt6357_temperature(gauge, &val->intval);
+	case POWER_SUPPLY_PROP_CAPACITY:
+		return mt6357_gauge_capacity(gauge, &val->intval);
 	default:
 		return -EINVAL;
 	}
 }
 
+static int mt6357_temperature(struct mt6357_gauge *gauge, int *temp)
+{
+	int mv, ua, vbif_mv, ret;
+
+	ret = iio_read_channel_processed(gauge->thermistor, &mv);
+	if (ret < 0)
+		return ret;
+	ret = mt6357_read_current(gauge->map, &ua);
+	if (ret)
+		return ret;
+	ret = iio_read_channel_processed(gauge->vbif, &vbif_mv);
+	if (ret < 0)
+		return ret;
+	return mt6357_ntc_temp(mv, vbif_mv, ua, temp);
+}
+
+static int mt6357_gauge_capacity(struct mt6357_gauge *gauge, int *percent)
+{
+	union power_supply_propval status;
+	int temp, counter, ret;
+	bool full;
+
+	ret = mt6357_temperature(gauge, &temp);
+	if (ret)
+		return ret;
+	ret = mt6357_snapshot(gauge->map, true, &counter);
+	if (ret)
+		return ret;
+	full = !mt6357_status(&status) && status.intval == POWER_SUPPLY_STATUS_FULL;
+	ret = mt6357_capacity(&gauge->charge, gauge->boot_capacity, counter, temp,
+			       gauge->resistance_uohm / 1000, full);
+	if (ret < 0)
+		return ret;
+	*percent = ret;
+	return 0;
+}
+
+/* Refresh CAR even if userspace is idle. Do not wake a suspended phone. */
+static void mt6357_poll(struct work_struct *work)
+{
+	struct mt6357_gauge *gauge = container_of(to_delayed_work(work),
+						 struct mt6357_gauge, poll);
+	union power_supply_propval val;
+	bool changed = false;
+
+	if (!mt6357_status(&val) && val.intval != gauge->last_status) {
+		gauge->last_status = val.intval;
+		changed = true;
+	}
+	if (!power_supply_get_property(gauge->psy, POWER_SUPPLY_PROP_CAPACITY, &val) &&
+	    val.intval != gauge->last_capacity) {
+		gauge->last_capacity = val.intval;
+		changed = true;
+	}
+	if (changed)
+		power_supply_changed(gauge->psy);
+	queue_delayed_work(system_freezable_wq, &gauge->poll, 30 * HZ);
+}
+
 static const enum power_supply_property mt6357_gauge_props[] = {
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_INTERNAL_RESISTANCE,
 	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
@@ -280,10 +360,9 @@ static int mt6357_gauge_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct mt6397_chip *chip = dev_get_drvdata(dev->parent);
 	struct power_supply_config cfg = {};
-	struct power_supply *psy;
 	struct mt6357_gauge *gauge;
 	const void *imix;
-	int len = 0;
+	int len = 0, ret;
 
 	if (!of_machine_is_compatible("qin,f21-pro") || !chip || !chip->regmap)
 		return -ENODEV;
@@ -310,8 +389,17 @@ static int mt6357_gauge_probe(struct platform_device *pdev)
 	gauge->resistance_uohm = mt6357_boot_resistance(imix, len);
 	platform_set_drvdata(pdev, gauge);
 	cfg.drv_data = gauge;
-	psy = devm_power_supply_register(dev, &mt6357_gauge_desc, &cfg);
-	return PTR_ERR_OR_ZERO(psy);
+	gauge->psy = devm_power_supply_register(dev, &mt6357_gauge_desc, &cfg);
+	if (IS_ERR(gauge->psy))
+		return PTR_ERR(gauge->psy);
+
+	gauge->last_status = -1;
+	gauge->last_capacity = -1;
+	ret = devm_delayed_work_autocancel(dev, &gauge->poll, mt6357_poll);
+	if (ret)
+		return ret;
+	queue_delayed_work(system_freezable_wq, &gauge->poll, 0);
+	return 0;
 }
 
 static struct platform_driver mt6357_gauge_driver = {

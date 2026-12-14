@@ -29,6 +29,9 @@ struct f21_join {
 	enum f21_join_state state;
 	struct mt6761_wifi_ap ap;
 	struct mt6761_wifi_link link;
+	u64 connected_at;
+	u64 rx_bytes;
+	u32 rx_packets;
 	u8 ssid[IEEE80211_MAX_SSID_LEN];
 	unsigned long deadline;
 	u8 peer_seq;
@@ -289,6 +292,7 @@ static void f21_join_event(struct f21_conn *c, const struct mt6761_wifi_event *m
 		j->granted = false;
 		cancel_delayed_work(&c->join_timeout);
 		j->state = F21_CONNECTED;
+		j->connected_at = ktime_get_boottime_seconds();
 		c->ap = (struct mt6761_wifi_peer){ .wlan_idx = 3, .own_mac = 1 };
 		cfg80211_connect_result(c->netdev, j->ap.bssid, NULL, 0, NULL, 0,
 					WLAN_STATUS_SUCCESS, GFP_KERNEL);
@@ -325,6 +329,7 @@ static void f21_join_reply(struct f21_conn *c, const struct mt6761_wifi_bss *rx)
 		f21_join_abort(c, ret, 0, false);
 		return;
 	}
+	j->ap.rcpi = rx->rcpi;
 	if (j->state == F21_WAIT_AUTH) {
 		j->state = F21_WAIT_ASSOC;
 		j->pid = f21_next_pid(c);
@@ -368,6 +373,8 @@ static void f21_rx_ethernet(struct f21_conn *c, const u8 *frame, size_t bytes)
 		dev->stats.rx_dropped++;
 		return;
 	}
+	j->rx_packets++;
+	j->rx_bytes += msdu.length;
 	dev->stats.rx_packets++;
 	dev->stats.rx_bytes += msdu.length;
 }
@@ -386,6 +393,9 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 	if (!mt6761_wifi_bss_decode(frame, len, &bss)) {
 		struct mt6761_wifi_rates rates;
 
+		if (c->join.state == F21_CONNECTED && bss.channel == c->join.link.channel &&
+		    ether_addr_equal(c->join.ap.bssid, bss.frame + 16))
+			c->join.ap.rcpi = bss.rcpi;
 		/* Keep scan visibility independent of support for the AP's basic rates. */
 		if (!mt6761_wifi_rates_parse(bss.frame + 36, bss.length - 36, &rates))
 			c->rate_sets++;
@@ -958,7 +968,34 @@ out:
 	return ret;
 }
 
+/* Count delivered RX packets. TX counters require firmware confirmation. */
+static int f21_get_station(struct wiphy *wiphy, struct wireless_dev *wdev,
+			   const u8 *mac, struct station_info *info)
+{
+	struct f21_phy *phy = wiphy_priv(wiphy);
+	struct f21_conn *c = phy->conn;
+	struct f21_join *j = &c->join;
+	int ret = -ENOENT;
+
+	mutex_lock(&c->lock);
+	if (wdev == &phy->station && j->state == F21_CONNECTED &&
+	    ether_addr_equal(mac, j->ap.bssid)) {
+		info->connected_time = ktime_get_boottime_seconds() - j->connected_at;
+		info->signal = mt6761_wifi_rcpi_mbm(j->ap.rcpi) / 100;
+		info->rx_bytes = j->rx_bytes;
+		info->rx_packets = j->rx_packets;
+		info->filled = BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME) |
+			       BIT_ULL(NL80211_STA_INFO_SIGNAL) |
+			       BIT_ULL(NL80211_STA_INFO_RX_BYTES64) |
+			       BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
+		ret = 0;
+	}
+	mutex_unlock(&c->lock);
+	return ret;
+}
+
 static const struct cfg80211_ops f21_cfg_ops = {
+	.get_station = f21_get_station,
 	.remain_on_channel = f21_remain,
 	.cancel_remain_on_channel = f21_cancel_remain,
 	.connect = f21_connect,

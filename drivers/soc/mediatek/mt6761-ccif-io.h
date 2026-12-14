@@ -212,6 +212,13 @@ static inline int mt6761_ccif_publish_tx(struct mt6761_ccif_io *io, void __iomem
 	if (ret < 0)
 		return ret;
 	ret = mt6761_ccif_wait_idle(io, q, timeout_us);
+	/*
+	 * Only the scratch copy has changed. Let blocking port writers retry
+	 * this fragment without forcing the mux to replay its frame prefix.
+	 * A failed doorbell after publication must never take this path.
+	 */
+	if (ret == -ETIMEDOUT)
+		return -EBUSY;
 	if (ret)
 		return ret;
 	if (readl(bank + r.offset + 24) != r.tx.wr ||

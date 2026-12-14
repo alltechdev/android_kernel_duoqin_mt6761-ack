@@ -31,7 +31,7 @@ struct f21_conn {
 	u32 rx_bss;
 	u8 sequence;
 	u8 scan_id;
-	bool scanning;
+	u8 scan_channels;
 	bool servicing;
 	bool shutdown;
 };
@@ -112,6 +112,7 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 	struct f21_conn *c = data;
 	struct mt6761_wifi_event msg;
 	struct mt6761_wifi_bss bss;
+	int result;
 
 	/*
 	 * Both RX rings can carry descriptors. Consume borrowed frames before
@@ -132,10 +133,12 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 		return;
 	}
 	c->rx_events++;
-	if (msg.id == 0x0d && c->scanning && msg.len >= 12 &&
-	    msg.payload[0] == c->scan_id) {
-		/* EVENT_SCAN_DONE uses the request token, not the TX sequence. */
-		c->scanning = false;
+	result = mt6761_wifi_scan_result(&msg, c->scan_id, c->scan_channels);
+	if (!result || result == -EIO) {
+		if (result)
+			dev_warn(c->hif->dev, "WLAN scan %u incomplete, requested %u channels\n",
+				 c->scan_id, c->scan_channels);
+		c->scan_channels = 0;
 		dev_info(c->hif->dev, "WLAN scan %u channels %u state %u beacons %u\n",
 			 c->scan_id, msg.payload[4], msg.payload[5],
 			 get_unaligned_le32(msg.payload + 8));
@@ -231,9 +234,9 @@ static int f21_stop(struct f21_conn *c)
 	if (c->servicing)
 		dev_info(c->hif->dev, "WLAN received %u events, %u undecoded, %u data and %u BSS frames\n",
 			 c->rx_events, c->rx_invalid, c->rx_data, c->rx_bss);
-	if (c->scanning)
+	if (c->scan_channels)
 		dev_warn(c->hif->dev, "WLAN scan %u stopped before completion\n", c->scan_id);
-	c->scanning = false;
+	c->scan_channels = 0;
 	c->servicing = false;
 	/*
 	 * Never cancel work synchronously here: the worker takes this lock.
@@ -387,31 +390,40 @@ static ssize_t wlan_power_store(struct device *dev, struct device_attribute *att
 }
 static DEVICE_ATTR_WO(wlan_power);
 
-/* Bring-up only. Request one passive dwell, with no automatic RF activity. */
+/* Bring-up only. Passive dwell on one channel or the US 2.4 GHz set. */
 static ssize_t wlan_scan_store(struct device *dev, struct device_attribute *attr,
 			       const char *buf, size_t count)
 {
 	struct f21_conn *c = dev_get_drvdata(dev);
+	static const u8 us_channels[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+	const u8 *channels = us_channels;
+	u8 n_channels = ARRAY_SIZE(us_channels);
 	int ret, release;
 	u8 channel;
 
-	ret = kstrtou8(buf, 10, &channel);
-	if (ret || !channel || channel > 11)
-		return -EINVAL;
+	if (!sysfs_streq(buf, "1-11")) {
+		ret = kstrtou8(buf, 10, &channel);
+		if (ret || !channel || channel > ARRAY_SIZE(us_channels))
+			return -EINVAL;
+		channels = &channel;
+		n_channels = 1;
+	}
 	mutex_lock(&c->lock);
 	if (c->shutdown || !c->servicing) {
 		ret = -EHOSTDOWN;
 		goto out;
 	}
-	if (c->scanning) {
+	if (c->scan_channels) {
 		ret = -EBUSY;
 		goto out;
 	}
 	ret = f21_own(c, true);
 	if (ret)
 		goto out;
-	ret = mt6761_wifi_passive_scan(&c->pdma, &c->sequence, ++c->scan_id, &channel, 1);
-	c->scanning = !ret;
+	ret = mt6761_wifi_passive_scan(&c->pdma, &c->sequence, ++c->scan_id,
+				       channels, n_channels);
+	if (!ret)
+		c->scan_channels = n_channels;
 	release = f21_own(c, false);
 	if (release) {
 		dev_err(dev, "WLAN scan handoff failed: %d, unwind %d\n", release, f21_stop(c));

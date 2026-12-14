@@ -52,4 +52,23 @@ static inline int mt6761_wifi_event_decode(const u8 *frame, size_t bytes,
 	return 0;
 }
 
+/*
+ * gen4m include/wsys_cmd_handler_fw.h EVENT_SCAN_DONE and
+ * include/mgmt/scan.h ENUM_FW_SCAN_STATE, same revision as above.
+ * Match the request token, independent of the TX command sequence.
+ */
+static inline int mt6761_wifi_scan_result(const struct mt6761_wifi_event *event,
+					  u8 token, u8 requested)
+{
+	if (!requested || event->id != 0x0d)
+		return -ENOMSG;
+	if (event->len < 12)
+		return -EMSGSIZE;
+	if (event->payload[0] != token)
+		return -ENOENT;
+	if (event->payload[5] != 7 || event->payload[4] != requested)
+		return -EIO;
+	return 0;
+}
+
 #endif

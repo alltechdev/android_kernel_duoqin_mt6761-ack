@@ -146,7 +146,13 @@ static int mt6761_lp3_rate(void __iomem *dramc, void __iomem *phy, u32 *rate)
 	return 0;
 }
 
-static int mt6761_wait_level(void __iomem *base, u32 gear)
+struct mt6761_vote_status {
+	u32 level;
+	bool idle_seen;
+};
+
+static int mt6761_wait_level(void __iomem *base, u32 gear,
+			     struct mt6761_vote_status *status)
 {
 	u32 level;
 	int ret;
@@ -154,14 +160,19 @@ static int mt6761_wait_level(void __iomem *base, u32 gear)
 	udelay(1);
 	ret = readl_poll_timeout(base + MT6761_DVFSRC_LEVEL, level,
 				 !(level & 0xffff), 1, 1000);
-	if (ret)
-		return ret;
-	udelay(1);
-	return readl_poll_timeout(base + MT6761_DVFSRC_LEVEL, level,
-				  mt6761_vcore_ready(level, gear), 1, 1000);
+	if (status)
+		status->idle_seen = !ret;
+	if (!ret) {
+		udelay(1);
+		ret = readl_poll_timeout(base + MT6761_DVFSRC_LEVEL, level,
+					 mt6761_vcore_ready(level, gear), 1, 1000);
+	}
+	if (status)
+		status->level = level;
+	return ret;
 }
 
-static int mt6761_vote(void __iomem *base, u32 gear)
+static int mt6761_vote(void __iomem *base, u32 gear, struct mt6761_vote_status *status)
 {
 	void __iomem *req = base + MT6761_DVFSRC_SW_REQ;
 	u32 request;
@@ -173,7 +184,7 @@ static int mt6761_vote(void __iomem *base, u32 gear)
 	writel(request, req);
 	if (FIELD_GET(MT6761_VCORE_MASK, readl(req)) != gear)
 		return -EIO;
-	return mt6761_wait_level(base, gear);
+	return mt6761_wait_level(base, gear, status);
 }
 
 /* genpd serializes updates and supplies the highest outstanding vote. */
@@ -181,6 +192,7 @@ static int mt6761_set_performance_state(struct generic_pm_domain *pd,
 					unsigned int state)
 {
 	struct mt6761_dvfsrc *d = container_of(pd, struct mt6761_dvfsrc, pd);
+	struct mt6761_vote_status status = {};
 	u32 previous;
 	int ret;
 
@@ -191,9 +203,15 @@ static int mt6761_set_performance_state(struct generic_pm_domain *pd,
 
 	previous = FIELD_GET(MT6761_VCORE_MASK, readl(d->base + MT6761_DVFSRC_SW_REQ));
 	/* State zero releases the floor. State one is the lowest gear. */
-	ret = mt6761_vote(d->base, state ? state - 1 : 0);
-	if (ret && mt6761_vote(d->base, previous))
+	ret = mt6761_vote(d->base, state ? state - 1 : 0, &status);
+	if (ret && mt6761_vote(d->base, previous, NULL))
 		dev_err(d->dev, "Failed to restore VCORE gear %u\n", previous);
+	/* Report the original sample only after attempting rollback. */
+	if (ret == -ETIMEDOUT)
+		dev_err_ratelimited(d->dev,
+				    "VCORE state %u from gear %u timed out waiting for %s, level %#x\n",
+				    state, previous, status.idle_seen ? "voltage" : "idle",
+				    status.level);
 	return ret;
 }
 
@@ -249,7 +267,7 @@ static int mt6761_init_controller(void __iomem *base, const u32 *rates)
 	if (ret)
 		return ret;
 	return mt6761_wait_level(base, FIELD_GET(MT6761_VCORE_MASK,
-						 readl(base + MT6761_DVFSRC_SW_REQ)));
+						 readl(base + MT6761_DVFSRC_SW_REQ)), NULL);
 }
 
 static void __iomem *mt6761_map(struct platform_device *pdev, const char *name,

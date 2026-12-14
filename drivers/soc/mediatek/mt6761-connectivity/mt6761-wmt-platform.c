@@ -720,7 +720,8 @@ static ssize_t wlan_nvram_write(struct file *file, struct kobject *kobj,
 static const BIN_ATTR_WO(wlan_nvram, 0);
 
 /* Bring-up control. Firmware is unavailable during early built-in probe. */
-static int f21_scan_submit(struct f21_conn *c, const u8 *channels, u8 n_channels);
+static int f21_scan_submit(struct f21_conn *c, const u8 *channels, u8 n_channels,
+			   bool active);
 
 static int f21_station_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req)
 {
@@ -732,8 +733,10 @@ static int f21_station_scan(struct wiphy *wiphy, struct cfg80211_scan_request *r
 	if (req->wdev != &phy->station || !req->n_channels ||
 	    req->n_channels > ARRAY_SIZE(channels))
 		return -EINVAL;
-	if (req->n_ssids || req->ie_len || req->duration_mandatory ||
-	    (req->flags & ~NL80211_SCAN_FLAG_FLUSH) || !is_broadcast_ether_addr(req->bssid))
+	if (req->n_ssids > 1 || (req->n_ssids && req->ssids[0].ssid_len) ||
+	    req->ie_len || req->duration_mandatory ||
+	    (req->flags & ~(NL80211_SCAN_FLAG_FLUSH | NL80211_SCAN_FLAG_COLOCATED_6GHZ)) ||
+	    !is_broadcast_ether_addr(req->bssid))
 		return -EOPNOTSUPP;
 	for (unsigned int i = 0; i < req->n_channels; i++) {
 		if (req->channels[i]->band != NL80211_BAND_2GHZ)
@@ -741,7 +744,9 @@ static int f21_station_scan(struct wiphy *wiphy, struct cfg80211_scan_request *r
 		channels[i] = req->channels[i]->hw_value;
 	}
 	mutex_lock(&c->lock);
-	ret = c->station_up ? f21_scan_submit(c, channels, req->n_channels) : -ENETDOWN;
+	ret = -ENETDOWN;
+	if (c->station_up)
+		ret = f21_scan_submit(c, channels, req->n_channels, req->n_ssids != 0);
 	if (!ret)
 		c->scan_req = req;
 	mutex_unlock(&c->lock);
@@ -1324,7 +1329,8 @@ static void f21_scan_timeout(struct work_struct *work)
 	mutex_unlock(&c->lock);
 }
 
-static int f21_scan_submit(struct f21_conn *c, const u8 *channels, u8 n_channels)
+static int f21_scan_submit(struct f21_conn *c, const u8 *channels, u8 n_channels,
+			   bool active)
 {
 	int ret, release;
 
@@ -1336,15 +1342,23 @@ static int f21_scan_submit(struct f21_conn *c, const u8 *channels, u8 n_channels
 	for (unsigned int i = 0; i < n_channels; i++) {
 		int freq = ieee80211_channel_to_frequency(channels[i], NL80211_BAND_2GHZ);
 		struct ieee80211_channel *ch = ieee80211_get_channel(c->wiphy, freq);
+		u32 flags;
 
-		if (!ch || READ_ONCE(ch->flags) & IEEE80211_CHAN_DISABLED)
+		if (!ch)
 			return -EINVAL;
+		flags = READ_ONCE(ch->flags);
+		if (flags & IEEE80211_CHAN_DISABLED)
+			return -EINVAL;
+		/* N9 selects one scan type for the entire channel list. */
+		if (flags & (IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_RADAR |
+			     IEEE80211_CHAN_NO_20MHZ | IEEE80211_CHAN_PSD))
+			active = false;
 	}
 	ret = f21_own(c, true);
 	if (ret)
 		return ret;
-	ret = mt6761_wifi_passive_scan(&c->pdma, &c->sequence, ++c->scan_id,
-				       channels, n_channels);
+	ret = mt6761_wifi_scan(&c->pdma, &c->sequence, ++c->scan_id,
+			       channels, n_channels, active);
 	if (!ret) {
 		/* Allow two seconds beyond the firmware dwell and event budget. */
 		unsigned long delay = msecs_to_jiffies(3000 + 150 * n_channels);
@@ -1381,7 +1395,7 @@ static ssize_t wlan_scan_store(struct device *dev, struct device_attribute *attr
 		n_channels = 1;
 	}
 	mutex_lock(&c->lock);
-	ret = f21_scan_submit(c, channels, n_channels);
+	ret = f21_scan_submit(c, channels, n_channels, false);
 	mutex_unlock(&c->lock);
 	return ret ? ret : count;
 }

@@ -79,7 +79,7 @@ int mt6761_wifi_station_link(struct mt6761_wifi_pdma *p, u8 *seq,
  * 2.4 GHz channels. Success means queued only. Match EVENT_SCAN_DONE
  * by scan_id, independent of the command sequence.
  */
-int mt6761_wifi_passive_scan(struct mt6761_wifi_pdma *p, u8 *seq, u8 scan_id,
-			     const u8 *channels, size_t count);
+int mt6761_wifi_scan(struct mt6761_wifi_pdma *p, u8 *seq, u8 scan_id,
+		     const u8 *channels, size_t count, bool active);
 
 #endif

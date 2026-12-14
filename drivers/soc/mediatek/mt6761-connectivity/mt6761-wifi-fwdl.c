@@ -784,8 +784,8 @@ int mt6761_wifi_station_link(struct mt6761_wifi_pdma *p, u8 *seq,
  * same revision as the download path. Send the entire CMD_SCAN_REQ_V2
  * including the reserved tail. Passive scans do not send probe frames.
  */
-int mt6761_wifi_passive_scan(struct mt6761_wifi_pdma *p, u8 *seq, u8 scan_id,
-			     const u8 *channels, size_t count)
+int mt6761_wifi_scan(struct mt6761_wifi_pdma *p, u8 *seq, u8 scan_id,
+		     const u8 *channels, size_t count, bool active)
 {
 	const u16 bytes = N9_HEADER + 1188;
 	u8 *cmd, *req;
@@ -807,7 +807,8 @@ int mt6761_wifi_passive_scan(struct mt6761_wifi_pdma *p, u8 *seq, u8 scan_id,
 	req = cmd + N9_HEADER;
 	memset(req, 0, bytes - N9_HEADER);
 	req[0] = scan_id;
-	req[3] = BIT(0); /* wildcard SSID on BSS 0, passive */
+	req[2] = active; /* ENUM_SCAN_TYPE in gen4m/include/mgmt/scan.h */
+	req[3] = BIT(0); /* wildcard SSID on BSS 0 */
 	req[6] = BIT(1); /* single radio */
 	req[7] = 1;
 	put_unaligned_le16(120, req + 154);

@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (C) 2016-2019 MediaTek Inc.
+ * Copyright (C) 2015-2019 MediaTek Inc.
  * F21 Pro 4.19, 032680ae0e12609682d8338738559392d79cbb1b
  * drivers/misc/mediatek/eccci/{inc/ccci_core.h,port/port_cfg.c,
  * ccci_ipc_task_ID.h,port/port_ipc.c,
+ * ccci_common_config.h,port_ipc.h,ccci_ipc_msg_id.h,
  * port/port_proxy.c,port/port_rpc.c,port/port_char.c,hif/ccci_hif_internal.h}
  */
 #ifndef MT6761_MD1_PORTS_H
@@ -165,6 +166,31 @@ static inline int md1_port_encode(const struct mt6761_md1_route *r, u8 *frame,
 		seq |= 0x8000;
 	put_unaligned_le16(seq, frame + 10);
 	return 0;
+}
+
+/* MT6761 overrides the L4C range to 0x40, followed by 0x20 EL1 IDs.
+ * The first valid CCCIIPC message is CLIB_TIME_REQ (base + 1).
+ */
+#define MD1_IPC_TIME_BYTES (MD1_PORT_HDR + MD1_IPC_ILM + 20U)
+
+static inline void md1_ipc_time(u8 *frame, u64 seconds, int zone, int dst)
+{
+	u8 *ilm = frame + MD1_PORT_HDR;
+	u8 *param = ilm + MD1_IPC_ILM;
+
+	put_unaligned_le32(MD1_IPC_AP | 5, ilm);
+	put_unaligned_le32(7, ilm + 4);
+	put_unaligned_le32(0, ilm + 8);
+	put_unaligned_le32(0x80000061U, ilm + 12);
+	put_unaligned_le32(1, ilm + 16);
+	put_unaligned_le32(0, ilm + 20);
+	param[0] = 1;
+	param[1] = 0;
+	put_unaligned_le16(20, param + 2);
+	put_unaligned_le32(seconds, param + 4);
+	put_unaligned_le32(seconds >> 32, param + 8);
+	put_unaligned_le32(zone, param + 12);
+	put_unaligned_le32(dst, param + 16);
 }
 
 /* The FSM monitor receives local control messages, never HIF packets.

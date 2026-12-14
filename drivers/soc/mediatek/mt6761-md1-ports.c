@@ -12,6 +12,8 @@
 #include <linux/module.h>
 #include <linux/poll.h>
 #include <linux/skbuff.h>
+#include <linux/time.h>
+#include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 
 #include "mt6761-md1-controller.h"
@@ -46,6 +48,7 @@ struct mt6761_md1_ports {
 	u32 user_boot_mode;
 	u16 ipc_seq;
 	bool ipc_ready;
+	int ipc_timezone;
 	u32 sim_setting[3];
 	struct md1_status_node status[2];
 	struct list_head subscribers;
@@ -680,6 +683,23 @@ static __poll_t md1_monitor_poll(struct file *file, poll_table *wait)
 	return skb_queue_empty_lockless(&port->rx) ? 0 : EPOLLIN | EPOLLRDNORM;
 }
 
+static int md1_send_time(struct md1_port *port, int zone)
+{
+	struct mt6761_md1_ports *p = port->ports;
+	u8 frame[MD1_IPC_TIME_BYTES] = {};
+	int ret = -ENODEV;
+
+	down_read(&p->access);
+	if (!p->dead) {
+		mutex_lock(&p->ctrl->lock);
+		md1_ipc_time(frame, ktime_get_real_seconds(), zone, READ_ONCE(sys_tz.tz_dsttime));
+		ret = md1_send_locked(port, frame, sizeof(frame), false);
+		mutex_unlock(&p->ctrl->lock);
+	}
+	up_read(&p->access);
+	return ret;
+}
+
 static long md1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct md1_port *port = file->private_data;
@@ -700,7 +720,14 @@ static long md1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		case _IO('P', 2):
 			ret = wait_event_interruptible(p->events_wait,
 					READ_ONCE(p->ipc_ready) || READ_ONCE(p->dead));
+			if (ret == -ERESTARTSYS)
+				return -EINTR;
 			return ret ?: (READ_ONCE(p->dead) ? -ENODEV : 0);
+		case _IO('P', 4):
+		case _IO('P', 6):
+			/* The argument is a signed value even on the compat ABI. */
+			WRITE_ONCE(p->ipc_timezone, (int)arg);
+			return _IOC_NR(cmd) == 4 ? md1_send_time(port, (int)arg) : 0;
 		}
 	}
 	if (request) {

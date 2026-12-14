@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0
 # Copyright (C) 2021 The Android Open Source Project
 
+load("//common/f21:modules.bzl", "f21_module")
 load("@bazel_skylib//lib:paths.bzl", "paths")
 load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
@@ -267,6 +268,12 @@ common_kernel(
     visibility = ["//visibility:public"],
 )
 
+write_file(
+    name = "f21_system_dlkm_modules",
+    out = "f21_system_dlkm_modules.list",
+    content = get_gki_modules_list("arm64", map_each = f21_module) + [""],
+)
+
 # F21 source-overlay build: keep the canonical GKI target unchanged.
 common_kernel(
     name = "kernel_f21_aarch64",
@@ -286,14 +293,15 @@ common_kernel(
         "//f21:f21_boot_table",
     ],
     generated_headers_for_module = _GENERATED_HEADERS_FOR_MODULE,
-    gki_system_dlkm_modules = ":gki_system_dlkm_modules_arm64",
+    gki_system_dlkm_modules = ":f21_system_dlkm_modules",
     kcflags = COMMON_KCFLAGS,
     kmi_enforced = True,
     kmi_symbol_list = "gki/aarch64/symbols/base",
     kmi_symbol_list_strict_mode = True,
     make_goals = _GKI_AARCH64_MAKE_GOALS,
     makefile = ":Makefile",
-    module_implicit_outs = get_gki_modules_list("arm64") + get_kunit_modules_list("arm64") + [
+    # The built-in WLAN transport requires cfg80211 and rfkill in Image.
+    module_implicit_outs = get_gki_modules_list("arm64", map_each = f21_module) + get_kunit_modules_list("arm64") + [
         "drivers/clk/mediatek/clk-mt8196-disp0.ko",
         "drivers/clk/mediatek/clk-mt8196-disp1.ko",
         "drivers/clk/mediatek/clk-mt8196-mfg.ko",

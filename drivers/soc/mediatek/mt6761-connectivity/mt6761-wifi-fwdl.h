@@ -72,7 +72,14 @@ int mt6761_wifi_station_groups(struct mt6761_wifi_pdma *p, u8 *seq,
 			       const struct mt6761_wifi_groups *groups);
 int mt6761_wifi_pm_link(struct mt6761_wifi_pdma *p, u8 *seq, u16 aid,
 			 u16 beacon_interval, u8 dtim);
-int mt6761_wifi_pm_active(struct mt6761_wifi_pdma *p, u8 *seq);
+/* gen4m include/wlan_oid.h, ENUM_PARAM_POWER_MODE */
+enum mt6761_wifi_ps {
+	MT6761_WIFI_CAM,
+	MT6761_WIFI_MAX_PSP,
+	MT6761_WIFI_FAST_PSP,
+};
+
+int mt6761_wifi_pm_profile(struct mt6761_wifi_pdma *p, u8 *seq, enum mt6761_wifi_ps mode);
 
 /* Parameters negotiated with a legacy 2.4 GHz infrastructure AP. */
 struct mt6761_wifi_link {

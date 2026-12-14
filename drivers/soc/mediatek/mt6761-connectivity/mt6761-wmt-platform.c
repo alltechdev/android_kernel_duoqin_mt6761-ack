@@ -39,6 +39,8 @@ struct f21_join {
 	u8 token;
 	bool granted;
 	bool pm_link;
+	bool tim_present;
+	enum mt6761_wifi_ps profile;
 	u32 beacons;
 };
 
@@ -87,6 +89,7 @@ struct f21_conn {
 	u8 scan_id;
 	u8 scan_channels;
 	bool servicing;
+	enum mt6761_wifi_ps requested_ps;
 	bool shutdown;
 };
 
@@ -242,11 +245,15 @@ static void f21_join_abort(struct f21_conn *c, u16 status, u16 reason, bool loca
 {
 	struct f21_join *j = &c->join;
 
+	lockdep_assert_held(&c->lock);
 	if (j->state == F21_IDLE)
 		return;
 	if (j->state == F21_CONNECTED) {
 		netdev_info(c->netdev, "link ended: %u beacons, %u packets delivered, PM sent %u\n",
 			    j->beacons, j->rx_packets, j->pm_link);
+		if (j->profile != MT6761_WIFI_CAM &&
+		    mt6761_wifi_pm_profile(&c->pdma, &c->sequence, MT6761_WIFI_CAM))
+			c->join_fault = true;
 		if (mt6761_wifi_pm_link(&c->pdma, &c->sequence, 0, 0, 0))
 			c->join_fault = true;
 	}
@@ -399,11 +406,12 @@ static void f21_join_beacon(struct f21_conn *c, const struct mt6761_wifi_bss *bs
 	u8 dtim = 0;
 	int ret;
 
+	lockdep_assert_held(&c->lock);
 	if (bss->frame[0] != 0x80 || !ether_addr_equal(j->ap.bssid, bss->frame + 10))
 		return;
 	j->beacons++;
-	if (j->pm_link)
-		return;
+	if (j->tim_present)
+		goto profile;
 	interval = get_unaligned_le16(bss->frame + 32);
 	if (!interval)
 		return;
@@ -412,6 +420,9 @@ static void f21_join_beacon(struct f21_conn *c, const struct mt6761_wifi_bss *bs
 		if (tim[1] < 4 || !tim[3] || tim[2] >= tim[3])
 			return;
 		dtim = tim[3];
+	} else if (j->pm_link) {
+		/* CAM timing is already set. Retry when the AP supplies a TIM. */
+		return;
 	}
 	ret = mt6761_wifi_pm_link(&c->pdma, &c->sequence, j->ap.aid, interval, dtim);
 	if (ret) {
@@ -419,7 +430,16 @@ static void f21_join_beacon(struct f21_conn *c, const struct mt6761_wifi_bss *bs
 		return;
 	}
 	j->pm_link = true;
+	j->tim_present = !!dtim;
 	netdev_info(c->netdev, "beacon timing queued: interval %u DTIM %u\n", interval, dtim);
+profile:
+	if (j->tim_present && j->profile != c->requested_ps) {
+		ret = mt6761_wifi_pm_profile(&c->pdma, &c->sequence, c->requested_ps);
+		if (!ret)
+			j->profile = c->requested_ps;
+		else
+			dev_warn_ratelimited(c->hif->dev, "station power profile: %d\n", ret);
+	}
 }
 
 static void f21_rx(void *data, bool event, const void *frame, size_t len)
@@ -1065,7 +1085,54 @@ static int f21_get_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	return ret;
 }
 
+/* gen4m os/linux/gl_cfg80211.c mtk_cfg80211_set_power_mgmt.
+ * Keep CAM through association until the AP has supplied a valid TIM.
+ */
+static int f21_set_power_mgmt(struct wiphy *wiphy, struct net_device *dev,
+			      bool enabled, int timeout)
+{
+	struct f21_phy *phy = wiphy_priv(wiphy);
+	struct f21_conn *c = phy->conn;
+	enum mt6761_wifi_ps mode = MT6761_WIFI_CAM;
+	struct f21_join *j = &c->join;
+	int ret = 0;
+
+	if (enabled)
+		mode = timeout == -1 ? MT6761_WIFI_FAST_PSP : MT6761_WIFI_MAX_PSP;
+	mutex_lock(&c->lock);
+	if (dev != c->netdev || c->shutdown) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (!c->station_up || !c->servicing) {
+		ret = -ENETDOWN;
+		goto out;
+	}
+	if (j->state == F21_CONNECTED && j->pm_link && mode != j->profile) {
+		if (enabled && !j->tim_present) {
+			ret = -EOPNOTSUPP;
+			goto out;
+		}
+		ret = f21_own(c, true);
+		if (ret)
+			goto out;
+		ret = mt6761_wifi_pm_profile(&c->pdma, &c->sequence, mode);
+		if (f21_own(c, false)) {
+			f21_stop(c);
+			ret = -EIO;
+		}
+		if (ret)
+			goto out;
+		j->profile = mode;
+	}
+	c->requested_ps = mode;
+out:
+	mutex_unlock(&c->lock);
+	return ret;
+}
+
 static const struct cfg80211_ops f21_cfg_ops = {
+	.set_power_mgmt = f21_set_power_mgmt,
 	.get_station = f21_get_station,
 	.remain_on_channel = f21_remain,
 	.cancel_remain_on_channel = f21_cancel_remain,
@@ -1152,7 +1219,7 @@ static int f21_station_bss(struct f21_conn *c, bool active)
 	}
 	ret = mt6761_wifi_station_bss(&c->pdma, &c->sequence, c->netdev->dev_addr, active);
 	if (!ret && active)
-		ret = mt6761_wifi_pm_active(&c->pdma, &c->sequence);
+		ret = mt6761_wifi_pm_profile(&c->pdma, &c->sequence, MT6761_WIFI_CAM);
 release:
 	release = f21_own(c, false);
 	return release ?: ret;

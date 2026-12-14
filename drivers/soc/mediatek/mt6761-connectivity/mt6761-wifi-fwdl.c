@@ -734,16 +734,17 @@ int mt6761_wifi_pm_link(struct mt6761_wifi_pdma *p, u8 *seq, u16 aid,
 	return ret;
 }
 
-/* Keep the receiver awake until station power saving is negotiated. */
-int mt6761_wifi_pm_active(struct mt6761_wifi_pdma *p, u8 *seq)
+/* gen4m include/nic_cmd_event.h CMD_PS_PROFILE, BSS 0 */
+int mt6761_wifi_pm_profile(struct mt6761_wifi_pdma *p, u8 *seq, enum mt6761_wifi_ps mode)
 {
-	u8 cmd[N9_HEADER + 4] = {}; /* CMD_PS_PROFILE, BSS 0, Param_PowerModeCAM */
+	u8 cmd[N9_HEADER + 4] = {};
 	int ret;
 
-	if (!p || !seq)
+	if (!p || !seq || (unsigned int)mode > MT6761_WIFI_FAST_PSP)
 		return -EINVAL;
 	if (!p->running || !p->caps.valid)
 		return -EHOSTDOWN;
+	cmd[N9_HEADER + 1] = mode;
 	n9_header(cmd, sizeof(cmd), 0x05, true, *seq + 1);
 	ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
 	if (!ret)

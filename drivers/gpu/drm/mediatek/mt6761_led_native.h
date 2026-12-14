@@ -64,6 +64,16 @@ static int mt6761_led_register(struct mtk_dsi *dsi)
 	if (of_machine_is_compatible("qin,f21-pro")) {
 		struct platform_device *pdev;
 
+		/*
+		 * Android adjusts brightness through the MT6371. Keep its
+		 * PWM input at full duty across modesets until a display
+		 * LED client explicitly requests a different level.
+		 */
+		led->requested = led->cdev.max_brightness;
+		led->cdev.brightness = led->requested;
+		led->valid = true;
+		led->dirty = true;
+
 		pdev = platform_device_register_simple("leds-mt65xx", PLATFORM_DEVID_NONE,
 						       NULL, 0);
 		if (IS_ERR(pdev))

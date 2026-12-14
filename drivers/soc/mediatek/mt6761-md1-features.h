@@ -12,6 +12,8 @@ struct mt6761_md1_features {
 	struct mt6761_ccif_bank4 bank;
 	u32 support;
 	u32 c2k_mode;
+	u32 image_type;
+	bool eccci_c2k;
 	u8 boot_mode;
 	bool cleared;
 	/* SET_BOOT_DATA and IPC time zone, initially zero as in CCCI. */

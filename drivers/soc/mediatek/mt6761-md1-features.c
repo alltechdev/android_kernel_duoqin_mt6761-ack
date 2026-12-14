@@ -71,9 +71,10 @@ int mt6761_md1_features_parse(struct mt6761_md1_features *f, const u8 *tags,
 {
 	static const char * const names[] = {
 		"opt_using_lk_val", "opt_md1_support", "opt_md3_support", "opt_c2k_lte_mode",
+		"opt_eccci_c2k",
 	};
-	struct mt6761_md1_features next = { .support = F21_MD1_SUPPORT };
-	u32 opts[ARRAY_SIZE(names)] = { 0, F21_MD1_SUPPORT };
+	struct mt6761_md1_features next = { .support = F21_MD1_SUPPORT, .eccci_c2k = true };
+	u32 opts[ARRAY_SIZE(names)] = { 0, F21_MD1_SUPPORT, 0, 0, 1 };
 	u32 i, j, pos = 0, seen = 0, world;
 	int ret;
 
@@ -87,6 +88,19 @@ int mt6761_md1_features_parse(struct mt6761_md1_features *f, const u8 *tags,
 		const u8 *p = tags + pos;
 
 		pos = get_unaligned_le32(p + 72);
+		/* The header image type used by ccci_mdinit is distinct from
+		 * the LK memory descriptor type and the radio mode selector.
+		 */
+		if (!strcmp((const char *)p, "md1_chk")) {
+			const u8 *header = p + 76;
+
+			if ((seen & BIT(ARRAY_SIZE(names))) || get_unaligned_le32(p + 68) < 24 ||
+			    memcmp(header, "CHECK_HEADER", 12))
+				return -EINVAL;
+			seen |= BIT(ARRAY_SIZE(names));
+			next.image_type = get_unaligned_le32(header + 20);
+			continue;
+		}
 		for (j = 0; j < ARRAY_SIZE(names); j++) {
 			if (strcmp((const char *)p, names[j]))
 				continue;
@@ -102,6 +116,7 @@ int mt6761_md1_features_parse(struct mt6761_md1_features *f, const u8 *tags,
 			return -EOPNOTSUPP;
 		next.support = opts[1];
 		next.c2k_mode = opts[3];
+		next.eccci_c2k = (s32)opts[4] > 0;
 	}
 	ret = md1_world_mode(next.support, &world);
 	if (ret)

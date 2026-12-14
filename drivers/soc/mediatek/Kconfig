@@ -5,6 +5,18 @@
 menu "MediaTek SoC drivers"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 
+config MTK_MT6761_BTIF
+	bool "MediaTek MT6761 shared connectivity transport"
+	depends on ARCH_MEDIATEK && OF && PM && COMMON_CLK_MT6761
+	select CRC16
+	select CRC32
+	select FW_LOADER
+	select CRYPTO_LIB_SHA256
+	help
+	  Provide the BTIF and STP link shared by the MT6761 connectivity
+	  functions. The WMT owner must power the controller before opening
+	  a link. Probe leaves the clocks and DMA channels idle.
+
 config MTK_CMDQ
 	tristate "MediaTek CMDQ Support"
 	depends on ARCH_MEDIATEK || COMPILE_TEST

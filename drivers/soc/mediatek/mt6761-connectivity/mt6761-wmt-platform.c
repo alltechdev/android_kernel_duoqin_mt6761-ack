@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* MT6761 fixed SoC transport suppliers and shared WLAN power ownership. */
+#include <linux/delay.h>
+#include <linux/jiffies.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/slab.h>
+#include <linux/workqueue.h>
+
+#include "mt6761-wmt-wifi.h"
+#include "mt6761-wifi-fwdl.h"
+#include "mt6761-wifi-event.h"
+
+struct f21_conn {
+	struct mt6761_wmt_link link;
+	struct mt6761_btif_port *port;
+	struct mt6761_wmt_wifi wifi;
+	struct mt6761_wifi_hif *hif;
+	struct mt6761_wifi_pdma pdma;
+	struct mutex lock;
+	struct completion writable;
+	struct work_struct service;
+	atomic_t pending;
+	u32 tx_done[MT6761_WIFI_RINGS];
+	u32 rx_events;
+	u32 rx_invalid;
+	u32 rx_data;
+	u8 sequence;
+	bool servicing;
+	bool shutdown;
+};
+
+static int f21_wifi_probe(struct platform_device *pdev)
+{
+	struct mt6761_wifi_hif *h;
+	int ret;
+
+	h = devm_kzalloc(&pdev->dev, sizeof(*h), GFP_KERNEL);
+	if (!h)
+		return -ENOMEM;
+	ret = mt6761_wifi_hif_get(pdev, h);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "AXI resources unavailable\n");
+	platform_set_drvdata(pdev, h);
+	dev_info(&pdev->dev, "AXI DMA pool and IRQ %d ready\n", h->irq);
+	return 0;
+}
+
+static const struct of_device_id f21_wifi_match[] = {
+	{ .compatible = "mediatek,mt6761-wifi" },
+	{}
+};
+
+static struct platform_driver f21_wifi_driver = {
+	.probe = f21_wifi_probe,
+	.driver = {
+		.name = "mt6761-wifi",
+		.of_match_table = f21_wifi_match,
+		.suppress_bind_attrs = true,
+	},
+};
+builtin_platform_driver(f21_wifi_driver);
+
+static void f21_packet(void *data, u8 channel, const u8 *buf, unsigned int len)
+{
+	struct f21_conn *c = data;
+
+	if (!mt6761_wmt_wifi_packet(&c->wifi, channel, buf, len))
+		dev_dbg_ratelimited(c->link.power.res.dev, "unclaimed STP channel %u\n", channel);
+}
+
+static void f21_writable(void *data)
+{
+	struct f21_conn *c = data;
+
+	complete(&c->writable);
+}
+
+static void f21_fault(void *data, int error)
+{
+	struct f21_conn *c = data;
+
+	mt6761_wmt_wifi_fault(&c->wifi, error);
+	dev_err_ratelimited(c->link.power.res.dev, "STP transport fault %d\n", error);
+}
+
+/* Hard IRQ: the owner may be sleeping in firmware download or teardown. */
+static void f21_schedule(void *data)
+{
+	struct f21_conn *c = data;
+
+	atomic_set(&c->pending, 1);
+	schedule_work(&c->service);
+}
+
+static void f21_rx(void *data, bool event, const void *frame, size_t len)
+{
+	struct f21_conn *c = data;
+	struct mt6761_wifi_event msg;
+
+	if (!event) {
+		c->rx_data++;
+		return;
+	}
+	if (mt6761_wifi_event_decode(frame, len, &msg)) {
+		c->rx_invalid++;
+		return;
+	}
+	c->rx_events++;
+	dev_dbg_ratelimited(c->hif->dev, "WLAN event %#x seq %u length %u\n",
+			    msg.id, msg.seq, msg.len);
+}
+
+static void f21_done(void *data, enum mt6761_wifi_ring_id ring, u16 slot)
+{
+	struct f21_conn *c = data;
+
+	c->tx_done[ring]++;
+	dev_dbg_ratelimited(c->hif->dev, "WLAN TX ring %u slot %u completed (%u)\n",
+			    ring, slot, c->tx_done[ring]);
+}
+
+static void f21_recovery(void *data, u32 status)
+{
+	struct f21_conn *c = data;
+
+	/* Service returns an error to the owner; do not recurse into teardown. */
+	dev_err_ratelimited(c->hif->dev, "WLAN recovery status %#x\n", status);
+}
+
+static const struct mt6761_wifi_pdma_ops f21_pdma_ops = {
+	.schedule = f21_schedule,
+	.rx = f21_rx,
+	.done = f21_done,
+	.recovery = f21_recovery,
+};
+
+static int f21_own(struct f21_conn *c, bool driver)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(1000);
+	int ret;
+
+	do {
+		ret = mt6761_wifi_hif_own(c->hif, driver);
+		if (ret != -EAGAIN)
+			return ret;
+		usleep_range(1000, 1500);
+	} while (time_before(jiffies, deadline));
+	return -ETIMEDOUT;
+}
+
+static int f21_axi(void *data, bool on)
+{
+	struct f21_conn *c = data;
+	int ret;
+
+	if (on)
+		return mt6761_wifi_hif_start(c->hif, &c->link.power);
+
+	if (!c->hif->power)
+		return c->pdma.armed ? -EBUSY : 0;
+	if (c->pdma.armed) {
+		ret = f21_own(c, true);
+		if (ret)
+			return ret;
+		ret = mt6761_wifi_pdma_stop(&c->pdma);
+		if (ret)
+			return ret;
+	}
+	/* No IRQ producer remains. Queued work checks servicing under lock. */
+	atomic_set(&c->pending, 0);
+	ret = f21_own(c, false);
+	if (ret)
+		return ret;
+	return mt6761_wifi_hif_stop(c->hif);
+}
+
+static int f21_stop(struct f21_conn *c)
+{
+	int ret;
+
+	lockdep_assert_held(&c->lock);
+	if (c->servicing)
+		dev_info(c->hif->dev, "WLAN received %u events, %u undecoded and %u data frames\n",
+			 c->rx_events, c->rx_invalid, c->rx_data);
+	c->servicing = false;
+	/*
+	 * Never cancel work synchronously here: the worker takes this lock.
+	 * A failed transition must leave the link and DMA pool pinned.
+	 */
+	if (c->wifi.active) {
+		ret = mt6761_wmt_wifi_set(&c->wifi, false, f21_axi, c);
+		if (ret)
+			return ret;
+	} else if (c->hif->power) {
+		ret = f21_axi(c, false);
+		if (ret)
+			return ret;
+	}
+	if (c->pdma.armed || c->hif->cookie || c->hif->power)
+		return -EBUSY;
+	ret = mt6761_wmt_link_stop(&c->link);
+	if (!ret && c->wifi.link)
+		mt6761_wmt_wifi_release(&c->wifi);
+	return ret;
+}
+
+static void f21_service(struct work_struct *work)
+{
+	struct f21_conn *c = container_of(work, struct f21_conn, service);
+	int ret, cleanup;
+
+	mutex_lock(&c->lock);
+	if (!c->servicing || c->shutdown)
+		goto out;
+
+	/*
+	 * Consume the notification before service unmasks the level IRQ.
+	 * A new interrupt can then set pending while this work is running.
+	 * schedule_work() also covers the race with the final empty check.
+	 */
+	while (atomic_xchg(&c->pending, 0)) {
+		ret = f21_own(c, true);
+		if (!ret)
+			ret = mt6761_wifi_pdma_service(&c->pdma);
+		if (!ret)
+			ret = f21_own(c, false);
+		if (ret) {
+			cleanup = f21_stop(c);
+			dev_err(c->hif->dev, "WLAN IRQ service failed: %d, unwind %d\n",
+				ret, cleanup);
+			break;
+		}
+		/* Allow power-off to make progress under sustained IRQ load. */
+		mutex_unlock(&c->lock);
+		cond_resched();
+		mutex_lock(&c->lock);
+		if (!c->servicing || c->shutdown)
+			break;
+	}
+out:
+	mutex_unlock(&c->lock);
+}
+
+static int f21_download(struct f21_conn *c)
+{
+	int ret;
+
+	lockdep_assert_held(&c->lock);
+	memset(c->tx_done, 0, sizeof(c->tx_done));
+	c->rx_events = 0;
+	c->rx_invalid = 0;
+	c->rx_data = 0;
+	c->sequence = 0;
+	ret = f21_own(c, true);
+	if (!ret)
+		ret = mt6761_wifi_scheduler(&c->pdma);
+	if (!ret)
+		ret = mt6761_wifi_pdma_start(&c->pdma);
+	if (!ret)
+		ret = mt6761_wifi_fwdl(&c->pdma, &c->wifi, &c->sequence, false);
+	if (!ret)
+		ret = f21_own(c, false);
+	if (!ret)
+		c->servicing = true;
+	return ret;
+}
+
+static int f21_start(struct f21_conn *c)
+{
+	struct device *dev = c->link.power.res.dev;
+	const struct mt6761_stp_client client = {
+		.context = c, .packet = f21_packet, .fault = f21_fault, .writable = f21_writable,
+	};
+	int ret, cleanup;
+
+	lockdep_assert_held(&c->lock);
+	if (c->link.port || c->link.transport || c->wifi.active ||
+	    c->hif->power || c->hif->cookie || c->pdma.armed)
+		return -EBUSY;
+	atomic_set(&c->pending, 0);
+	reinit_completion(&c->writable);
+	mt6761_wmt_wifi_init(&c->wifi, &c->link);
+	ret = mt6761_wmt_link_start(&c->link, c->port, &client, true);
+	if (ret) {
+		dev_err(dev, "CONSYS/WMT startup failed: %d, unwind %d\n",
+			ret, c->link.unwind_error);
+		return ret;
+	}
+	dev_info(dev, "WMT patch accepted, full STP negotiated\n");
+	ret = mt6761_wmt_wifi_calibrate(&c->wifi);
+	if (!ret)
+		ret = mt6761_wmt_wifi_set(&c->wifi, true, f21_axi, c);
+	/*
+	 * Commit the WMT function vote before arming DMA. On download
+	 * failure the normal off transition can then veto power removal
+	 * if PDMA cannot be stopped or the IRQ cannot be released.
+	 */
+	if (!ret)
+		ret = f21_download(c);
+	if (ret) {
+		cleanup = f21_stop(c);
+		dev_err(dev, "RF/AXI/N9 startup failed: %d, unwind %d\n", ret, cleanup);
+	} else {
+		dev_info(dev, "RF calibrated, N9 ready, backup status %d\n",
+			 c->wifi.backup_error);
+	}
+	return ret;
+}
+
+/* Bring-up control. Firmware is unavailable during early built-in probe. */
+static ssize_t wlan_power_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct f21_conn *c = dev_get_drvdata(dev);
+	bool on;
+	int ret;
+
+	ret = kstrtobool(buf, &on);
+	if (ret)
+		return ret;
+	mutex_lock(&c->lock);
+	if (c->shutdown)
+		ret = -ESHUTDOWN;
+	else
+		ret = on ? f21_start(c) : f21_stop(c);
+	mutex_unlock(&c->lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(wlan_power);
+
+static struct attribute *f21_attrs[] = {
+	&dev_attr_wlan_power.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(f21);
+
+/* Exactly one integrated device of each kind on MT6761. */
+static int f21_supplier(struct device *dev, struct f21_conn *c, bool wifi)
+{
+	const char *compat = wifi ? "mediatek,mt6761-wifi" : "mediatek,mt6761-btif";
+	struct device_node *node;
+	struct platform_device *pdev;
+	int ret = 0;
+
+	node = of_find_compatible_node(NULL, NULL, compat);
+	if (!node)
+		return -ENODEV;
+	pdev = of_find_device_by_node(node);
+	of_node_put(node);
+	if (!pdev)
+		return -EPROBE_DEFER;
+	if (!device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
+		ret = -EINVAL;
+	} else if (wifi) {
+		device_lock(&pdev->dev);
+		if (pdev->dev.driver == &f21_wifi_driver.driver && device_is_bound(&pdev->dev))
+			c->hif = platform_get_drvdata(pdev);
+		device_unlock(&pdev->dev);
+		if (!c->hif)
+			ret = -EPROBE_DEFER;
+	} else {
+		c->port = mt6761_btif_port_get(pdev);
+		ret = PTR_ERR_OR_ZERO(c->port);
+	}
+	put_device(&pdev->dev);
+	return ret;
+}
+
+static int f21_conn_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct f21_conn *c;
+	int ret;
+
+	c = devm_kzalloc(dev, sizeof(*c), GFP_KERNEL);
+	if (!c)
+		return -ENOMEM;
+	mutex_init(&c->lock);
+	init_completion(&c->writable);
+	INIT_WORK(&c->service, f21_service);
+	atomic_set(&c->pending, 0);
+	ret = f21_supplier(dev, c, false);
+	if (!ret)
+		ret = f21_supplier(dev, c, true);
+	if (ret)
+		return dev_err_probe(dev, ret, "BTIF or WLAN supplier unavailable\n");
+	ret = mt6761_consys_power_init(pdev, &c->link.power);
+	if (ret)
+		return dev_err_probe(dev, ret, "CONSYS power resources unavailable\n");
+	/* Allocate once, before function-on; reuse the rings across power cycles. */
+	ret = mt6761_wifi_pdma_prepare(&c->pdma, c->hif, &f21_pdma_ops, c);
+	if (ret)
+		return dev_err_probe(dev, ret, "WLAN PDMA preparation failed\n");
+	platform_set_drvdata(pdev, c);
+	dev_info(dev, "CONSYS resources ready, waiting for firmware and WLAN demand\n");
+	return 0;
+}
+
+static void f21_conn_shutdown(struct platform_device *pdev)
+{
+	struct f21_conn *c = platform_get_drvdata(pdev);
+	int ret;
+
+	mutex_lock(&c->lock);
+	c->shutdown = true;
+	ret = f21_stop(c);
+	if (ret)
+		dev_err(&pdev->dev, "CONSYS shutdown failed: %d\n", ret);
+	mutex_unlock(&c->lock);
+	/* Only successful teardown guarantees that the IRQ producer is gone. */
+	if (!ret)
+		cancel_work_sync(&c->service);
+}
+
+static const struct of_device_id f21_conn_match[] = {
+	{ .compatible = "mediatek,mt6761-consys" },
+	{}
+};
+
+static struct platform_driver f21_conn_driver = {
+	.probe = f21_conn_probe,
+	.shutdown = f21_conn_shutdown,
+	.driver = {
+		.name = "mt6761-consys",
+		.of_match_table = f21_conn_match,
+		.dev_groups = f21_groups,
+		.suppress_bind_attrs = true,
+	},
+};
+builtin_platform_driver(f21_conn_driver);

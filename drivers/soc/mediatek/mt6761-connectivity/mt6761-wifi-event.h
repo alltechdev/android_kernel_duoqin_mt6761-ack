@@ -9,6 +9,7 @@
 
 #ifdef __KERNEL__
 #include <linux/errno.h>
+#include <linux/string.h>
 #include <linux/types.h>
 #include <linux/unaligned.h>
 #endif
@@ -52,9 +53,57 @@ static inline int mt6761_wifi_event_decode(const u8 *frame, size_t bytes,
 	return 0;
 }
 
+/*
+ * gen4m mgmt/cnm_mem.c cnmStaRecHandleEventPkt, EVENT_ACTIVATE_STA_REC.
+ * Only check a pending STA_STATE_3 update after AP acceptance. Sequence
+ * zero is valid after rollover. This station uses STA 0 and BSS 0.
+ */
+static inline int mt6761_wifi_peer_active(const struct mt6761_wifi_event *event,
+					    u8 seq, const u8 *bssid)
+{
+	if (!event || !bssid || !event->payload)
+		return -EINVAL;
+	if (event->id != 0x0c)
+		return -ENOMSG;
+	if (event->len < 8)
+		return -EMSGSIZE;
+	if (event->seq != seq || event->payload[6] || event->payload[7] ||
+	    memcmp(event->payload, bssid, 6))
+		return -ENOENT;
+	return 0;
+}
+
+/*
+ * gen4m nic/nic_tx.c and include/nic_cmd_event.h EVENT_TX_DONE.
+ * This is unsolicited. Match the outstanding management packet ID
+ * and the unicast station's WTBL index, not the N9 command sequence.
+ * A successful transmission is not an association response.
+ */
+static inline int mt6761_wifi_mgmt_done(const struct mt6761_wifi_event *event,
+					 u8 pid)
+{
+	const u8 *done;
+
+	if (!event || !event->payload || !pid || pid > 127)
+		return -EINVAL;
+	if (event->id != 0x0f)
+		return -ENOMSG;
+	if (event->len < 8)
+		return -EMSGSIZE;
+	done = event->payload;
+	if (done[0] != pid || done[4] != 3)
+		return -ENOENT;
+	return done[1] ? -EIO : 0;
+}
+
 /* gen4m include/wsys_cmd_handler_fw.h EVENT_CH_PRIVILEGE, same revision. */
-static inline int mt6761_wifi_roc_grant(const struct mt6761_wifi_event *event,
-					  u8 token, u8 channel, u32 requested)
+/* gen4m include/{nic/wlan_def.h,mgmt/ais_fsm.h} */
+#define MT6761_CH_JOIN 0
+#define MT6761_CH_ROC 1
+#define MT6761_JOIN_MS 4000
+
+static inline int mt6761_wifi_channel_grant(const struct mt6761_wifi_event *event,
+					    u8 token, u8 channel, u32 requested, u8 type)
 {
 	const u8 *grant = event->payload;
 	u32 duration;
@@ -63,7 +112,7 @@ static inline int mt6761_wifi_roc_grant(const struct mt6761_wifi_event *event,
 		return -ENOMSG;
 	if (event->len < 16)
 		return -EMSGSIZE;
-	if (grant[0] || grant[1] != token || grant[9] != 1)
+	if (grant[0] || grant[1] != token || grant[9] != type)
 		return -ENOENT;
 	if (grant[2] || grant[3] != channel || grant[5] != 1)
 		return -EIO;
@@ -71,6 +120,18 @@ static inline int mt6761_wifi_roc_grant(const struct mt6761_wifi_event *event,
 	if (!duration || duration > requested)
 		return -ERANGE;
 	return duration;
+}
+
+static inline int mt6761_wifi_roc_grant(const struct mt6761_wifi_event *event,
+					  u8 token, u8 channel, u32 requested)
+{
+	return mt6761_wifi_channel_grant(event, token, channel, requested, MT6761_CH_ROC);
+}
+
+static inline int mt6761_wifi_join_grant(const struct mt6761_wifi_event *event,
+					 u8 token, u8 channel)
+{
+	return mt6761_wifi_channel_grant(event, token, channel, MT6761_JOIN_MS, MT6761_CH_JOIN);
 }
 
 /*

@@ -10,6 +10,7 @@
 
 #ifdef __KERNEL__
 #include <linux/errno.h>
+#include <linux/string.h>
 #include <linux/types.h>
 #include <linux/unaligned.h>
 #endif
@@ -107,7 +108,7 @@ static inline int mt6761_wifi_unicast(const u8 *addr)
 }
 
 /* Frame lifetime ends when the caller returns the descriptor to PDMA. */
-static inline int mt6761_wifi_bss_decode(const u8 *buf, size_t bytes,
+static inline int mt6761_wifi_mgmt_decode(const u8 *buf, size_t bytes,
 					 struct mt6761_wifi_bss *result)
 {
 	u16 count, type, groups, fc;
@@ -139,10 +140,10 @@ static inline int mt6761_wifi_bss_decode(const u8 *buf, size_t bytes,
 		return -EMSGSIZE;
 	rcpi = buf[off + 12]; /* RX vector DWORD 3, chain zero */
 	off += 24 + ((buf[6] & 0x40) ? 2 : 0);
-	if (count < off + 36)
+	if (count < off + 24)
 		return -EMSGSIZE;
 	fc = get_unaligned_le16(buf + off);
-	if ((fc & 0xff) != 0x80 && (fc & 0xff) != 0x50)
+	if (fc & 0x0f)
 		return -ENOMSG;
 	if ((fc & 0xc700) || (buf[off + 22] & 0x0f) ||
 	    !mt6761_wifi_unicast(buf + off + 10) ||
@@ -150,16 +151,78 @@ static inline int mt6761_wifi_bss_decode(const u8 *buf, size_t bytes,
 	    !buf[5] || buf[5] > 14 || rcpi > 220)
 		return -EBADMSG;
 
-	/* Only accept complete information elements, excluding DMA padding. */
-	for (size_t pos = off + 36; pos < count; ) {
-		if (count - pos < 2 || buf[pos + 1] > count - pos - 2)
-			return -EMSGSIZE;
-		pos += 2 + buf[pos + 1];
-	}
 	result->frame = buf + off;
 	result->length = count - off;
 	result->channel = buf[5];
 	result->rcpi = rcpi;
+	return 0;
+}
+
+static inline int mt6761_wifi_ies_valid(const u8 *frame, size_t pos, size_t length)
+{
+	while (pos < length) {
+		if (length - pos < 2 || frame[pos + 1] > length - pos - 2)
+			return 0;
+		pos += 2 + frame[pos + 1];
+	}
+	return pos == length;
+}
+
+static inline int mt6761_wifi_bss_decode(const u8 *buf, size_t bytes,
+					 struct mt6761_wifi_bss *result)
+{
+	struct mt6761_wifi_bss rx;
+	int ret;
+
+	if (!result)
+		return -EINVAL;
+	ret = mt6761_wifi_mgmt_decode(buf, bytes, &rx);
+	if (ret)
+		return ret;
+	if (rx.frame[0] != 0x80 && rx.frame[0] != 0x50)
+		return -ENOMSG;
+	if (rx.length < 36)
+		return -EMSGSIZE;
+	if (!mt6761_wifi_ies_valid(rx.frame, 36, rx.length))
+		return -EMSGSIZE;
+	*result = rx;
+	return 0;
+}
+
+/*
+ * Initial infrastructure join only. Match the current exchange before
+ * interpreting status. Positive returns are IEEE 802.11 rejection codes.
+ * Success here is still independent of the firmware's station activation.
+ */
+static inline int mt6761_wifi_join_reply(const struct mt6761_wifi_bss *rx,
+					const u8 *local, const u8 *ap, u8 channel,
+					int associating, u16 *aid)
+{
+	const u8 *f;
+	u16 status, id;
+
+	if (!rx || !rx->frame || !local || !ap || !aid)
+		return -EINVAL;
+	if (rx->length < 30)
+		return -EMSGSIZE;
+	f = rx->frame;
+	if (rx->channel != channel || f[0] != (associating ? 0x10 : 0xb0) ||
+	    memcmp(f + 4, local, 6) || memcmp(f + 10, ap, 6) || memcmp(f + 16, ap, 6))
+		return -ENOMSG;
+	if (!associating) {
+		if (get_unaligned_le16(f + 24) || get_unaligned_le16(f + 26) != 2)
+			return -EPROTO;
+		return get_unaligned_le16(f + 28);
+	}
+	status = get_unaligned_le16(f + 26);
+	if (status)
+		return status;
+	id = get_unaligned_le16(f + 28) & 0x3fff;
+	if (!id || id > 2007)
+		return -EBADMSG;
+	if (!mt6761_wifi_ies_valid(f, 30, rx->length))
+		return -EMSGSIZE;
+	*aid = id;
 	return 0;
 }
 

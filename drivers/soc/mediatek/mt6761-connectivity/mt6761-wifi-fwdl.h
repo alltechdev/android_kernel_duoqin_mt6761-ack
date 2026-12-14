@@ -31,10 +31,48 @@ int mt6761_wifi_domain(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *alpha2,
 
 /* Channel 0 releases the outstanding firmware privilege. */
 int mt6761_wifi_roc(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel, u32 duration);
+int mt6761_wifi_join_channel(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel);
 
 /* Queue the first AIS BSS while holding AXI ownership and the transport lock. */
 int mt6761_wifi_station_bss(struct mt6761_wifi_pdma *p, u8 *seq,
 			    const u8 *addr, bool active);
+
+/* Legacy AIS peer, with the AP's beacon IEs. AID zero means pre-auth. */
+struct mt6761_wifi_ap {
+	const u8 *ies;
+	size_t ies_len;
+	u8 bssid[6];
+	u8 rcpi;
+	u16 aid;
+	u16 listen_interval;
+};
+
+/* NULL removes station zero. A queued update does not establish a link. */
+int mt6761_wifi_station_peer(struct mt6761_wifi_pdma *p, u8 *seq,
+			     const struct mt6761_wifi_ap *peer);
+
+/* After a join grant, with a pending peer on the selected channel. */
+int mt6761_wifi_station_auth(struct mt6761_wifi_pdma *p, u8 pid, const u8 *local,
+			     const struct mt6761_wifi_ap *ap);
+
+/* Parameters negotiated with a legacy 2.4 GHz infrastructure AP. */
+struct mt6761_wifi_link {
+	const struct mt6761_wifi_ap *ap;
+	const u8 *ssid;
+	u8 ssid_len;
+	u8 channel;
+	bool short_preamble;
+	bool short_slot;
+	bool erp_protection;
+	bool wpa2_psk_ccmp;
+};
+
+int mt6761_wifi_station_assoc(struct mt6761_wifi_pdma *p, u8 pid, const u8 *local,
+			      const struct mt6761_wifi_link *link);
+
+/* NULL clears the connection. This command does not install traffic keys. */
+int mt6761_wifi_station_link(struct mt6761_wifi_pdma *p, u8 *seq,
+			     const struct mt6761_wifi_link *link);
 
 /*
  * Serialize with PDMA service while the host owns AXI. Pass permitted

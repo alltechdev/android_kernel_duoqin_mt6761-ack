@@ -22,6 +22,7 @@
 #include "mt6761-wmt-wifi.h"
 #endif
 #include "mt6761-wifi-fwdl.h"
+#include "mt6761-wifi-bss.h"
 #include "mt6761-wifi-power.h"
 #include "mt6761-wifi-event.h"
 #include "mt6761-wifi-nvram.h"
@@ -346,7 +347,8 @@ int mt6761_wifi_nvram(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *record, siz
  * gen4m mgmt/{ais_fsm,cnm}.c, include/nic_cmd_event.h CMD_CH_PRIVILEGE
  * at 9e222acca6c03c28372ff303dbb2b50cb412dbe5. AIS 0, 20 MHz, 2.4 GHz.
  */
-int mt6761_wifi_roc(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel, u32 duration)
+static int channel_request(struct mt6761_wifi_pdma *p, u8 *seq, u8 token,
+			   u8 channel, u32 duration, u8 type)
 {
 	u8 cmd[N9_HEADER + 24] = {};
 	u8 *req = cmd + N9_HEADER;
@@ -363,13 +365,23 @@ int mt6761_wifi_roc(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel, u
 	if (channel) {
 		req[3] = channel;
 		req[5] = 1; /* BAND_2G4 */
-		req[9] = 1; /* CH_REQ_TYPE_ROC */
+		req[9] = type;
 		put_unaligned_le32(duration, req + 12);
 	}
 	ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
 	if (!ret)
 		*seq = cmd[39];
 	return ret;
+}
+
+int mt6761_wifi_roc(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel, u32 duration)
+{
+	return channel_request(p, seq, token, channel, duration, MT6761_CH_ROC);
+}
+
+int mt6761_wifi_join_channel(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel)
+{
+	return channel_request(p, seq, token, channel, MT6761_JOIN_MS, MT6761_CH_JOIN);
 }
 
 /*
@@ -528,6 +540,226 @@ int mt6761_wifi_station_bss(struct mt6761_wifi_pdma *p, u8 *seq,
 	if (active)
 		memcpy(bss + 4, addr, 6);
 	bss[10] = 2;
+	ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
+	if (!ret)
+		*seq = cmd[39];
+	return ret;
+}
+
+/*
+ * gen4m mgmt/cnm_mem.c cnmStaSendUpdateCmd and cnmStaSendRemoveCmd.
+ * Single AIS station 0 on BSS 0. WTBL 3 follows BIP 0/1 and broadcast 2.
+ * Firmware needs an activation response only for the transition into
+ * STA_STATE_3 after the AP supplies a valid association ID.
+ */
+int mt6761_wifi_station_peer(struct mt6761_wifi_pdma *p, u8 *seq,
+			     const struct mt6761_wifi_ap *peer)
+{
+	u8 cmd[N9_HEADER + 168] = {};
+	u8 *sta = cmd + N9_HEADER;
+	u16 bytes = peer ? sizeof(cmd) : N9_HEADER + 4;
+	struct mt6761_wifi_rates rates;
+	int ret;
+
+	if (!p || !seq)
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	if (peer) {
+		if (!mt6761_wifi_unicast(peer->bssid) || peer->rcpi > 220 ||
+		    peer->aid > 2007 || (peer->aid && !peer->listen_interval))
+			return -EINVAL;
+		ret = mt6761_wifi_rates_parse(peer->ies, peer->ies_len, &rates);
+		if (ret)
+			return ret;
+		sta[1] = 0x41; /* STA_TYPE_LEGACY_AP */
+		memcpy(sta + 2, peer->bssid, 6);
+		put_unaligned_le16(peer->aid, sta + 8);
+		put_unaligned_le16(peer->listen_interval, sta + 10);
+		sta[13] = rates.phy;
+		put_unaligned_le16(rates.supported, sta + 14);
+		put_unaligned_le16(rates.basic, sta + 16);
+		sta[20] = peer->aid ? 2 : 0;
+		sta[50] = peer->rcpi;
+		sta[51] = !!peer->aid;
+		sta[54] = 3;
+		sta[55] = 0xff; /* WTBL_RESERVED_ENTRY */
+		sta[68] = 3; /* RTS_POLICY_LEGACY */
+		put_unaligned_le16(rates.fixed, sta + 74);
+		put_unaligned_le16(0xffff, sta + 96); /* No beamforming profile */
+	}
+	n9_header(cmd, bytes, peer ? 0x13 : 0x14, true, *seq + 1);
+	ret = mt6761_wifi_pdma_command(p, false, cmd, bytes);
+	if (!ret)
+		*seq = cmd[39];
+	return ret;
+}
+
+/*
+ * gen4m mgmt/auth.c, nic/{nic_tx,nic_txd_v1}.c and include/nic/nic_tx.h.
+ * TC4 uses a long CONNAC descriptor directly before the management header.
+ * The firmware returns EVENT_TX_DONE with pid, independently of the AP reply.
+ */
+static void join_header(u8 *tx, size_t len, u8 subtype, u8 pid, u16 rate,
+			const u8 *local, const u8 *bssid)
+{
+	u8 *frame = tx + 32;
+
+	put_unaligned_le16(len, tx);
+	tx[2] = (24 + 4) / 2; /* MAC header and PSE header, in words */
+	tx[3] = BIT(7) | BIT(2); /* MCU, queue 1 */
+	tx[4] = 3; /* AP unicast WTBL */
+	tx[5] = BIT(7) | (2 << 5) | 12; /* long, normal 802.11, 24 bytes */
+	tx[7] = (1 << 2) | 2; /* own MAC 1, command */
+	tx[8] = subtype;
+	tx[9] = BIT(1); /* RTS/CTS */
+	tx[10] = 3; /* 100 ms in 32 TU units */
+	tx[11] = BIT(7); /* fixed basic rate */
+	put_unaligned_le16((31 << 11) | BIT(4), tx + 12);
+	tx[20] = pid;
+	tx[21] = BIT(1); /* TX status to MCU */
+	put_unaligned_le16(rate, tx + 26);
+	frame[0] = subtype << 4;
+	memcpy(frame + 4, bssid, 6);
+	memcpy(frame + 10, local, 6);
+	memcpy(frame + 16, bssid, 6);
+}
+
+int mt6761_wifi_station_auth(struct mt6761_wifi_pdma *p, u8 pid, const u8 *local,
+			     const struct mt6761_wifi_ap *ap)
+{
+	struct mt6761_wifi_rates rates;
+	u8 tx[32 + 24 + 6] = {};
+	int ret;
+
+	if (!p || !pid || pid > 127 || !local || !ap || ap->aid ||
+	    !mt6761_wifi_unicast(local) || !mt6761_wifi_unicast(ap->bssid) ||
+	    !memcmp(local, ap->bssid, 6))
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	ret = mt6761_wifi_rates_parse(ap->ies, ap->ies_len, &rates);
+	if (ret)
+		return ret;
+	join_header(tx, sizeof(tx), 11, pid, rates.fixed, local, ap->bssid);
+	tx[32 + 26] = 1; /* Open System authentication, transaction one */
+	return mt6761_wifi_pdma_command(p, false, tx, sizeof(tx));
+}
+
+/* gen4m mgmt/assoc.c assocBuildCapabilityInfo and assocBuildReAssocReqFrameCommonIEs.
+ * Open infrastructure association after successful Open System authentication.
+ * RSN associations require negotiated security IEs and a key installation path.
+ */
+int mt6761_wifi_station_assoc(struct mt6761_wifi_pdma *p, u8 pid, const u8 *local,
+			      const struct mt6761_wifi_link *link)
+{
+	static const u8 rate[] = { 2, 4, 11, 22, 0, 0, 12, 18, 24, 36, 48, 72, 96, 108 };
+	u8 tx[32 + 24 + 4 + 34 + 10 + 6] = {};
+	struct mt6761_wifi_rates rates;
+	const struct mt6761_wifi_ap *ap;
+	u8 *ie = tx + 32 + 28;
+	u8 *count;
+	u16 cap = BIT(0);
+	int ret;
+
+	if (!p || !pid || pid > 127 || !local || !link || !link->ap ||
+	    !link->ssid || !link->ssid_len || link->ssid_len > 32 ||
+	    !link->channel || link->channel > 13)
+		return -EINVAL;
+	if (link->wpa2_psk_ccmp)
+		return -EOPNOTSUPP;
+	ap = link->ap;
+	if (!ap->listen_interval || ap->aid || !mt6761_wifi_unicast(local) ||
+	    !mt6761_wifi_unicast(ap->bssid) || !memcmp(local, ap->bssid, 6))
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	ret = mt6761_wifi_rates_parse(ap->ies, ap->ies_len, &rates);
+	if (ret)
+		return ret;
+	if (link->short_preamble)
+		cap |= BIT(5);
+	if (link->short_slot)
+		cap |= BIT(10);
+	put_unaligned_le16(cap, tx + 32 + 24);
+	put_unaligned_le16(ap->listen_interval, tx + 32 + 26);
+	*ie++ = 0;
+	*ie++ = link->ssid_len;
+	memcpy(ie, link->ssid, link->ssid_len);
+	ie += link->ssid_len;
+	*ie++ = 1;
+	count = ie++;
+	for (unsigned int i = 0; i < sizeof(rate); i++) {
+		if (!(rates.supported & BIT(i)))
+			continue;
+		if (*count == 8) {
+			*ie++ = 50;
+			count = ie++;
+		}
+		*ie++ = rate[i];
+		(*count)++;
+	}
+	join_header(tx, ie - tx, 0, pid, rates.fixed, local, ap->bssid);
+	return mt6761_wifi_pdma_command(p, false, tx, ie - tx);
+}
+
+/*
+ * gen4m nic/nic.c nicUpdateBss and mgmt/rlm.c rlmFillSyncCmdParam.
+ * CMD_SET_BSS_INFO for station 0, 20 MHz and one spatial stream.
+ * MEDIA_STATE_CONNECTED is zero. Keep disconnect explicit.
+ */
+int mt6761_wifi_station_link(struct mt6761_wifi_pdma *p, u8 *seq,
+			     const struct mt6761_wifi_link *link)
+{
+	u8 cmd[N9_HEADER + 116] = {};
+	u8 *bss = cmd + N9_HEADER;
+	u8 *rlm = bss + 68;
+	struct mt6761_wifi_rates rates;
+	int ret;
+
+	if (!p || !seq)
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	bss[54] = 1; /* ENUM_ENCRYPTION_DISABLED */
+	bss[58] = 2; /* broadcast WTBL */
+	bss[90] = 4; /* ENUM_BAND_AUTO */
+	bss[93] = 1;
+	if (link) {
+		const struct mt6761_wifi_ap *ap = link->ap;
+
+		if (!ap || !ap->aid || ap->aid > 2007 || !mt6761_wifi_unicast(ap->bssid) ||
+		    !link->ssid || !link->ssid_len || link->ssid_len > 32 ||
+		    !link->channel || link->channel > 13)
+			return -EINVAL;
+		ret = mt6761_wifi_rates_parse(ap->ies, ap->ies_len, &rates);
+		if (ret)
+			return ret;
+		bss[3] = link->ssid_len;
+		memcpy(bss + 4, link->ssid, link->ssid_len);
+		memcpy(bss + 36, ap->bssid, 6);
+		put_unaligned_le16(rates.supported, bss + 44);
+		put_unaligned_le16(rates.basic, bss + 46);
+		put_unaligned_le16(rates.fixed, bss + 50);
+		bss[52] = !!(rates.phy & 2);
+		if (link->wpa2_psk_ccmp) {
+			bss[53] = 7; /* AUTH_MODE_WPA2_PSK */
+			bss[54] = 6; /* ENUM_ENCRYPTION3_ENABLED */
+		}
+		bss[55] = rates.phy;
+		rlm[1] = 1;
+		rlm[2] = link->channel;
+		rlm[4] = link->erp_protection;
+		rlm[13] = link->short_preamble;
+		rlm[14] = link->short_slot;
+		put_unaligned_le16(rates.basic, rlm + 18);
+		rlm[20] = 1;
+		rlm[21] = 1;
+	} else {
+		bss[1] = 1;
+		bss[48] = 0xfe; /* STA_REC_INDEX_NOT_FOUND */
+	}
+	n9_header(cmd, sizeof(cmd), 0x12, true, *seq + 1);
 	ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
 	if (!ret)
 		*seq = cmd[39];

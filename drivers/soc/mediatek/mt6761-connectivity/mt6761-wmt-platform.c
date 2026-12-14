@@ -295,11 +295,11 @@ static void f21_join_event(struct f21_conn *c, const struct mt6761_wifi_event *m
 	} else if (j->state == F21_WAIT_PEER) {
 		if (mt6761_wifi_peer_active(msg, j->peer_seq, j->ap.bssid))
 			return;
-		if (time_after_eq(jiffies, j->deadline) ||
-		    mt6761_wifi_roc(&c->pdma, &c->sequence, j->token, 0, 0))
+		if (time_after_eq(jiffies, j->deadline))
 			goto failed;
-		j->granted = false;
-		cancel_delayed_work(&c->join_timeout);
+		/* gen4m aisFsmRunEventJoinTimeout releases the channel in
+		 * NORMAL_TR. Keep the grant through the first beacon exchange.
+		 */
 		j->state = F21_CONNECTED;
 		j->connected_at = ktime_get_boottime_seconds();
 		c->ap = (struct mt6761_wifi_peer){ .wlan_idx = 3, .own_mac = 1 };
@@ -810,7 +810,7 @@ static void f21_station_abort(struct wiphy *wiphy, struct wireless_dev *wdev)
 	mutex_unlock(&c->lock);
 }
 
-static int f21_roc_cmd(struct f21_conn *c, u8 channel, u32 duration)
+static int f21_roc_cmd(struct f21_conn *c, u8 token, u8 channel, u32 duration)
 {
 	int ret, release;
 
@@ -818,7 +818,7 @@ static int f21_roc_cmd(struct f21_conn *c, u8 channel, u32 duration)
 	ret = f21_own(c, true);
 	if (ret)
 		return ret;
-	ret = mt6761_wifi_roc(&c->pdma, &c->sequence, c->roc_cookie, channel, duration);
+	ret = mt6761_wifi_roc(&c->pdma, &c->sequence, token, channel, duration);
 	release = f21_own(c, false);
 	if (release)
 		f21_stop(c);
@@ -831,7 +831,7 @@ static int f21_roc_release(struct f21_conn *c)
 
 	if (!c->roc_channel)
 		return -ENOENT;
-	ret = f21_roc_cmd(c, 0, 0);
+	ret = f21_roc_cmd(c, c->roc_cookie, 0, 0);
 	if (ret && c->servicing)
 		f21_stop(c);
 	f21_roc_expire(c);
@@ -870,7 +870,7 @@ static int f21_remain(struct wiphy *wiphy, struct wireless_dev *wdev,
 		ret = -EBUSY;
 	} else {
 		c->roc_cookie++;
-		ret = f21_roc_cmd(c, chan->hw_value, duration);
+		ret = f21_roc_cmd(c, c->roc_cookie, chan->hw_value, duration);
 		if (!ret) {
 			*cookie = c->roc_cookie;
 			c->roc_channel = chan;
@@ -914,11 +914,18 @@ static void f21_join_timeout(struct work_struct *work)
 	struct f21_conn *c = container_of(to_delayed_work(work), struct f21_conn, join_timeout);
 
 	mutex_lock(&c->lock);
-	if (c->join.state != F21_IDLE && c->join.state != F21_CONNECTED &&
-	    time_after_eq(jiffies, c->join.deadline)) {
+	if (c->join.state == F21_IDLE || time_before(jiffies, c->join.deadline))
+		goto out;
+	if (c->join.state != F21_CONNECTED) {
 		netdev_info(c->netdev, "join timeout at stage %u\n", c->join.state);
 		f21_leave(c, WLAN_REASON_UNSPECIFIED);
+	} else if (c->join.granted) {
+		if (!f21_roc_cmd(c, c->join.token, 0, 0))
+			c->join.granted = false;
+		else if (c->servicing)
+			f21_stop(c);
 	}
+out:
 	mutex_unlock(&c->lock);
 }
 

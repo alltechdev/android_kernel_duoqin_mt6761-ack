@@ -22,6 +22,7 @@
 #include "mt6761-wmt-wifi.h"
 #endif
 #include "mt6761-wifi-fwdl.h"
+#include "mt6761-wifi-power.h"
 #include "mt6761-wifi-event.h"
 #include "mt6761-wifi-nvram.h"
 
@@ -391,6 +392,8 @@ static int n9_subbands(u8 *body, const struct mt6761_wifi_channel *channels,
 		u8 ch = channels[i].channel;
 		u32 flags = channels[i].flags;
 
+		if (channels[i].max_dbm < 0 || channels[i].max_dbm > 31)
+			return -ERANGE;
 		if (!ch || ch > 13 || (i && ch <= channels[i - 1].channel))
 			return -EINVAL;
 		if (flags & (BIT(0) | BIT(2) | BIT(3) | BIT(11)))
@@ -410,6 +413,56 @@ static int n9_subbands(u8 *body, const struct mt6761_wifi_channel *channels,
 		prev = ch;
 	}
 	return 0;
+}
+
+/*
+ * gen4m mgmt/rlm_domain.c rlmDomainSendPwrLimitCmd. Stock CMD 0x49
+ * carries an 8-byte header and a 1344-byte union. The non-HE format
+ * uses 12-byte rows. Send only channels present in the 2.4 GHz map.
+ */
+static int n9_power_limits(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *alpha2,
+			   const struct mt6761_wifi_channel *channels, size_t count)
+{
+	u8 cmd[N9_HEADER + 1352] = {};
+	u8 *body = cmd + N9_HEADER;
+	int ceiling = 63;
+	int ret;
+
+	for (size_t i = 0; i < ARRAY_SIZE(mt6761_wifi_defaults); i++) {
+		const struct mt6761_wifi_power_default *def = &mt6761_wifi_defaults[i];
+
+		if (!memcmp(def->country, alpha2, 2)) {
+			body[0] = alpha2[1];
+			body[1] = alpha2[0];
+			ceiling = def->limit;
+			break;
+		}
+	}
+	body[3] = count;
+	for (size_t i = 0; i < count; i++) {
+		u8 *row = body + 8 + i * 12;
+		int cap = channels[i].max_dbm;
+
+		row[0] = channels[i].channel;
+		memset(row + 1, ceiling, 9);
+		for (size_t j = 0; j < ARRAY_SIZE(mt6761_wifi_overrides); j++) {
+			const struct mt6761_wifi_power_override *ov = &mt6761_wifi_overrides[j];
+
+			if (ov->channel != row[0] || memcmp(ov->country, alpha2, 2))
+				continue;
+			memcpy(row + 1, ov->limit, 9);
+			break;
+		}
+		for (int j = 1; j <= 9; j++) {
+			if (row[j] > cap * 2)
+				row[j] = cap * 2;
+		}
+	}
+	n9_header(cmd, sizeof(cmd), 0x49, true, *seq + 1);
+	ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
+	if (!ret)
+		*seq = cmd[39];
+	return ret;
 }
 
 int mt6761_wifi_domain(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *alpha2,
@@ -448,7 +501,7 @@ int mt6761_wifi_domain(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *alpha2,
 			return ret;
 		*seq = cmd[i][39];
 	}
-	return 0;
+	return n9_power_limits(p, seq, alpha2, channels, count);
 }
 
 /*

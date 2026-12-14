@@ -657,12 +657,14 @@ static int f21_domain_submit(struct f21_conn *c)
 		if (flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ |
 			     IEEE80211_CHAN_RADAR | IEEE80211_CHAN_PSD))
 			continue;
+		entries[count].max_dbm = min(READ_ONCE(ch->max_power),
+					      READ_ONCE(ch->max_reg_power));
 		entries[count].channel = ch->hw_value;
 		entries[count++].flags = flags;
 	}
 	ret = mt6761_wifi_domain(&c->pdma, &c->sequence, phy->alpha2, entries, count);
 	if (!ret)
-		dev_info(c->hif->dev, "WLAN domain queued for %zu channels\n", count);
+		dev_info(c->hif->dev, "WLAN limits queued for %zu channels\n", count);
 	return ret;
 }
 

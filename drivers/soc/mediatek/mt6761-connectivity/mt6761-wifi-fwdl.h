@@ -22,6 +22,7 @@ int mt6761_wifi_nvram(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *record, siz
 /* Ordered 2.4 GHz entries from the current cfg80211 regulatory domain. */
 struct mt6761_wifi_channel {
 	u8 channel;
+	int max_dbm;
 	u32 flags;
 };
 

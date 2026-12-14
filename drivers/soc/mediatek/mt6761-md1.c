@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* MT6761 modem image and shared-memory handoff from Little Kernel. */
 #include <linux/io.h>
+#include <linux/kobject.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
@@ -26,6 +27,8 @@ struct mt6761_md1 {
 	struct mutex lifecycle;
 	bool shutdown;
 };
+
+#include "mt6761-md1-sysfs.h"
 
 static int md1_check_region(const char *compat, const struct md1_region *region)
 {
@@ -162,6 +165,9 @@ static int mt6761_md1_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "MD1 character ports unavailable\n");
 	mutex_init(&md->lifecycle);
+	ret = md1_status_register(dev, md);
+	if (ret)
+		return dev_err_probe(dev, ret, "CCCI status registration failed\n");
 	platform_set_drvdata(pdev, md);
 	dev_info(dev, "MD1 bank4 cache offset %#x, DFD %u, UDC %u + %u bytes\n",
 		 md->features.bank.cache_offset, md->features.bank.dfd,

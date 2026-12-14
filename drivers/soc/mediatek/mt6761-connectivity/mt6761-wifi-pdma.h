@@ -69,7 +69,7 @@ struct mt6761_wifi_pdma {
 	struct mt6761_wifi_buffer data;
 	u16 data_slot[256];
 	bool cmd_busy[256];
-	bool data_busy[512];
+	u8 data_busy[512];
 	atomic_t masked;
 	bool accepting;
 	bool running;

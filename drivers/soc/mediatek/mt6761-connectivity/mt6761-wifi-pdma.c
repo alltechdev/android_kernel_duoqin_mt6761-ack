@@ -11,8 +11,12 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
+#include <linux/unaligned.h>
 #endif
 #include "mt6761-wifi-pdma.h"
+
+#define TOKEN_DMA	BIT(0)
+#define TOKEN_FW	BIT(1)
 
 #define PDMA_DUMMY		0x40a8
 #define PDMA_APSRC		0x4160
@@ -346,7 +350,7 @@ int mt6761_wifi_pdma_data(struct mt6761_wifi_pdma *p, u16 token)
 	ret = submit(p, MT6761_TX_DATA, buf.dma, 64);
 	if (!ret) {
 		p->data_slot[slot] = token;
-		p->data_busy[token] = true;
+		p->data_busy[token] = TOKEN_DMA | TOKEN_FW;
 	}
 	return ret;
 }
@@ -365,12 +369,45 @@ static void complete_tx(struct mt6761_wifi_pdma *p, unsigned int id)
 		/* Finish device writes before handing a buffer back. */
 		dma_rmb();
 		if (id == MT6761_TX_DATA)
-			p->data_busy[slot] = false;
+			p->data_busy[slot] &= ~TOKEN_DMA;
 		else
 			p->cmd_busy[slot] = false;
 		r->consumer = (idx + 1) % TX_ENTRIES;
 		p->ops->done(p->ctx, id, slot);
 	}
+}
+
+/*
+ * CONNAC format 1, gen4m include/nic/nic_rx.h HW_MAC_MSDU_REPORT
+ * and hal_pdma.c halRxProcessMsduReport. DDONE retires the descriptor,
+ * but firmware can still read the Ethernet payload via the TX append.
+ */
+static int msdu_report(struct mt6761_wifi_pdma *p, const u8 *rx, u32 len)
+{
+	unsigned int count, bytes, i;
+
+	if (len < 4 || (rx[3] >> 5) != 6)
+		return -ENOMSG;
+	bytes = get_unaligned_le16(rx);
+	count = rx[2] & 0x7f;
+	if (!count || bytes > len || bytes < 8 + count * 4)
+		return -EMSGSIZE;
+	if ((rx[6] & 7) != 1)
+		return -EPROTO;
+
+	/* Validate the entire report before returning any storage. */
+	for (i = 0; i < count; i++) {
+		u16 token = get_unaligned_le16(rx + 8 + 4 * i);
+
+		if (token >= ARRAY_SIZE(p->data_busy) || !(p->data_busy[token] & TOKEN_FW))
+			return -EINVAL;
+	}
+	for (i = 0; i < count; i++) {
+		u16 token = get_unaligned_le16(rx + 8 + 4 * i);
+
+		p->data_busy[token] &= ~TOKEN_FW;
+	}
+	return 0;
 }
 
 static int complete_rx(struct mt6761_wifi_pdma *p, unsigned int id)
@@ -389,10 +426,17 @@ static int complete_rx(struct mt6761_wifi_pdma *p, unsigned int id)
 			break;
 		/* Packet contents are visible after DDONE. */
 		dma_rmb();
-		if (r->segmented || !(ctrl & DESC_LAST) || !len || len > size)
+		if (r->segmented || !(ctrl & DESC_LAST) || !len || len > size) {
 			p->dropped++;
-		else
-			p->ops->rx(p->ctx, event, p->rx[event].cpu + idx * size, len);
+		} else {
+			const u8 *rx = p->rx[event].cpu + idx * size;
+			int ret = msdu_report(p, rx, len);
+
+			if (ret == -ENOMSG)
+				p->ops->rx(p->ctx, event, rx, len);
+			else if (ret)
+				p->dropped++;
+		}
 		r->segmented = !(ctrl & DESC_LAST);
 		rx_post(p, id, idx);
 		r->producer = idx;

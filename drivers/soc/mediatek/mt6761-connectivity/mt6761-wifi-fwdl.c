@@ -304,6 +304,36 @@ static void n9_header(u8 *cmd, u16 bytes, u8 id, bool set, u8 seq)
 }
 
 /*
+ * gen4m mgmt/{ais_fsm,cnm}.c, include/nic_cmd_event.h CMD_CH_PRIVILEGE
+ * at 9e222acca6c03c28372ff303dbb2b50cb412dbe5. AIS 0, 20 MHz, 2.4 GHz.
+ */
+int mt6761_wifi_roc(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel, u32 duration)
+{
+	u8 cmd[N9_HEADER + 24] = {};
+	u8 *req = cmd + N9_HEADER;
+	int ret;
+
+	if (!p || !seq || channel > 13 || !!channel != !!duration || duration > 4000)
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	n9_header(cmd, sizeof(cmd), 0x1c, true, *seq + 1);
+	req[1] = token;
+	req[2] = !channel;
+	req[10] = 4; /* ENUM_BAND_AUTO */
+	if (channel) {
+		req[3] = channel;
+		req[5] = 1; /* BAND_2G4 */
+		req[9] = 1; /* CH_REQ_TYPE_ROC */
+		put_unaligned_le32(duration, req + 12);
+	}
+	ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
+	if (!ret)
+		*seq = cmd[39];
+	return ret;
+}
+
+/*
  * gen4m nic/nic.c nicActivateNetwork and nicDeactivateNetwork,
  * mgmt/cnm.c cnmGetBssInfoAndInit and mgmt/privacy.c secPrivacySeekForBcEntry
  * at 9e222acca6c03c28372ff303dbb2b50cb412dbe5. First AIS uses BSS 0,

@@ -52,6 +52,27 @@ static inline int mt6761_wifi_event_decode(const u8 *frame, size_t bytes,
 	return 0;
 }
 
+/* gen4m include/wsys_cmd_handler_fw.h EVENT_CH_PRIVILEGE, same revision. */
+static inline int mt6761_wifi_roc_grant(const struct mt6761_wifi_event *event,
+					  u8 token, u8 channel, u32 requested)
+{
+	const u8 *grant = event->payload;
+	u32 duration;
+
+	if (event->id != 0x10 || !channel)
+		return -ENOMSG;
+	if (event->len < 16)
+		return -EMSGSIZE;
+	if (grant[0] || grant[1] != token || grant[9] != 1)
+		return -ENOENT;
+	if (grant[2] || grant[3] != channel || grant[5] != 1)
+		return -EIO;
+	duration = get_unaligned_le32(grant + 12);
+	if (!duration || duration > requested)
+		return -ERANGE;
+	return duration;
+}
+
 /*
  * gen4m include/wsys_cmd_handler_fw.h EVENT_SCAN_DONE and
  * include/mgmt/scan.h ENUM_FW_SCAN_STATE, same revision as above.

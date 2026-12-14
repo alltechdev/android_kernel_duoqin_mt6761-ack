@@ -51,6 +51,8 @@ static struct wiphy *f21_phy_register(struct device *dev, const u8 *addr,
 	phy->band.bitrates = phy->rates;
 	phy->band.n_bitrates = ARRAY_SIZE(phy->rates);
 	wiphy->bands[NL80211_BAND_2GHZ] = &phy->band;
+	wiphy->flags |= WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL;
+	wiphy->max_remain_on_channel_duration = 4000;
 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
 	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
 	memcpy(wiphy->perm_addr, addr, ETH_ALEN);

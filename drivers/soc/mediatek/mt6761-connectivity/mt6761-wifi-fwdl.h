@@ -17,6 +17,9 @@ int mt6761_wifi_scheduler(struct mt6761_wifi_pdma *p);
 int mt6761_wifi_fwdl(struct mt6761_wifi_pdma *p, struct mt6761_wmt_wifi *wifi,
 		      u8 *sequence, bool delay_cal);
 
+/* Channel 0 releases the outstanding firmware privilege. */
+int mt6761_wifi_roc(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel, u32 duration);
+
 /* Queue the first AIS BSS while holding AXI ownership and the transport lock. */
 int mt6761_wifi_station_bss(struct mt6761_wifi_pdma *p, u8 *seq,
 			    const u8 *addr, bool active);

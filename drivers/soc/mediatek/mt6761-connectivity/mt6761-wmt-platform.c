@@ -36,6 +36,12 @@ struct f21_conn {
 	u32 reported;
 	struct completion writable;
 	struct work_struct service;
+	struct delayed_work roc_timeout;
+	struct ieee80211_channel *roc_channel;
+	unsigned long roc_deadline;
+	u64 roc_cookie;
+	u32 roc_duration;
+	bool roc_ready;
 	struct delayed_work scan_timeout;
 	unsigned long scan_deadline;
 	atomic_t pending;
@@ -134,6 +140,45 @@ static void f21_scan_finish(struct f21_conn *c, bool aborted)
 	}
 }
 
+static void f21_roc_expire(struct f21_conn *c)
+{
+	lockdep_assert_held(&c->lock);
+	if (!c->roc_channel)
+		return;
+	cancel_delayed_work(&c->roc_timeout);
+	cfg80211_remain_on_channel_expired(c->netdev->ieee80211_ptr, c->roc_cookie,
+					   c->roc_channel, GFP_KERNEL);
+	c->roc_channel = NULL;
+	c->roc_ready = false;
+}
+
+/* PDMA already owns AXI here. A late or unrelated grant must not extend a dwell. */
+static void f21_roc_event(struct f21_conn *c, const struct mt6761_wifi_event *event)
+{
+	unsigned long delay;
+	int ms;
+
+	if (!c->roc_channel || c->roc_ready || time_after_eq(jiffies, c->roc_deadline))
+		return;
+	ms = mt6761_wifi_roc_grant(event, c->roc_cookie, c->roc_channel->hw_value,
+				    c->roc_duration);
+	if (ms == -ENOENT || ms == -ENOMSG)
+		return;
+	if (ms < 0) {
+		dev_warn(c->hif->dev, "WLAN channel grant rejected: %d\n", ms);
+		delay = 0;
+	} else {
+		delay = msecs_to_jiffies(ms);
+		c->roc_ready = true;
+		cfg80211_ready_on_channel(c->netdev->ieee80211_ptr, c->roc_cookie,
+					   c->roc_channel, ms, GFP_KERNEL);
+		dev_info(c->hif->dev, "WLAN channel %u granted for %d ms\n",
+			 c->roc_channel->hw_value, ms);
+	}
+	c->roc_deadline = jiffies + delay;
+	mod_delayed_work(system_wq, &c->roc_timeout, delay);
+}
+
 static void f21_rx(void *data, bool event, const void *frame, size_t len)
 {
 	struct f21_conn *c = data;
@@ -162,6 +207,7 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 		return;
 	}
 	c->rx_events++;
+	f21_roc_event(c, &msg);
 	result = mt6761_wifi_scan_result(&msg, c->scan_id, c->scan_channels);
 	if (!result || result == -EIO) {
 		if (result)
@@ -271,6 +317,7 @@ static int f21_stop(struct f21_conn *c)
 		dev_warn(c->hif->dev, "WLAN scan %u stopped before completion\n", c->scan_id);
 	cancel_delayed_work(&c->scan_timeout);
 	c->scan_channels = 0;
+	f21_roc_expire(c);
 	f21_scan_finish(c, true);
 	if (c->netdev) {
 		netif_carrier_off(c->netdev);
@@ -477,7 +524,95 @@ static void f21_station_abort(struct wiphy *wiphy, struct wireless_dev *wdev)
 	mutex_unlock(&c->lock);
 }
 
+static int f21_roc_cmd(struct f21_conn *c, u8 channel, u32 duration)
+{
+	int ret, release;
+
+	lockdep_assert_held(&c->lock);
+	ret = f21_own(c, true);
+	if (ret)
+		return ret;
+	ret = mt6761_wifi_roc(&c->pdma, &c->sequence, c->roc_cookie, channel, duration);
+	release = f21_own(c, false);
+	if (release)
+		f21_stop(c);
+	return release ?: ret;
+}
+
+static int f21_roc_release(struct f21_conn *c)
+{
+	int ret;
+
+	if (!c->roc_channel)
+		return -ENOENT;
+	ret = f21_roc_cmd(c, 0, 0);
+	if (ret && c->servicing)
+		f21_stop(c);
+	f21_roc_expire(c);
+	return ret;
+}
+
+static void f21_roc_timeout(struct work_struct *work)
+{
+	struct f21_conn *c = container_of(to_delayed_work(work), struct f21_conn, roc_timeout);
+
+	mutex_lock(&c->lock);
+	if (c->roc_channel && time_after_eq(jiffies, c->roc_deadline)) {
+		if (!c->roc_ready)
+			dev_warn(c->hif->dev, "WLAN channel request expired without a grant\n");
+		if (f21_roc_release(c))
+			dev_err(c->hif->dev, "WLAN channel release failed\n");
+	}
+	mutex_unlock(&c->lock);
+}
+
+static int f21_remain(struct wiphy *wiphy, struct wireless_dev *wdev,
+		      struct ieee80211_channel *chan, unsigned int duration,
+		      u64 *cookie, const u8 *rx_addr)
+{
+	struct f21_phy *phy = wiphy_priv(wiphy);
+	struct f21_conn *c = phy->conn;
+	int ret;
+
+	if (wdev != &phy->station || rx_addr || chan->band != NL80211_BAND_2GHZ ||
+	    (chan->flags & IEEE80211_CHAN_DISABLED))
+		return -EINVAL;
+	mutex_lock(&c->lock);
+	if (c->shutdown || !c->servicing || !c->station_up) {
+		ret = -ENETDOWN;
+	} else if (c->scan_channels || c->roc_channel) {
+		ret = -EBUSY;
+	} else {
+		c->roc_cookie++;
+		ret = f21_roc_cmd(c, chan->hw_value, duration);
+		if (!ret) {
+			*cookie = c->roc_cookie;
+			c->roc_channel = chan;
+			c->roc_duration = duration;
+			c->roc_deadline = jiffies + HZ;
+			mod_delayed_work(system_wq, &c->roc_timeout, HZ);
+		}
+	}
+	mutex_unlock(&c->lock);
+	return ret;
+}
+
+static int f21_cancel_remain(struct wiphy *wiphy, struct wireless_dev *wdev, u64 cookie)
+{
+	struct f21_phy *phy = wiphy_priv(wiphy);
+	struct f21_conn *c = phy->conn;
+	int ret = -ENOENT;
+
+	mutex_lock(&c->lock);
+	if (wdev == &phy->station && cookie == c->roc_cookie)
+		ret = f21_roc_release(c);
+	mutex_unlock(&c->lock);
+	return ret;
+}
+
 static const struct cfg80211_ops f21_cfg_ops = {
+	.remain_on_channel = f21_remain,
+	.cancel_remain_on_channel = f21_cancel_remain,
 	.scan = f21_station_scan,
 	.abort_scan = f21_station_abort,
 };
@@ -537,6 +672,8 @@ static int f21_station_close(struct net_device *dev)
 	netif_tx_disable(dev);
 	mutex_lock(&c->lock);
 	c->station_up = false;
+	if (c->roc_channel)
+		f21_roc_release(c);
 	f21_scan_finish(c, true);
 	/* A full function shutdown discards the BSS and any in-flight scan. */
 	if (c->servicing && !c->station_power && !c->scan_channels &&
@@ -713,7 +850,7 @@ static int f21_scan_submit(struct f21_conn *c, const u8 *channels, u8 n_channels
 	lockdep_assert_held(&c->lock);
 	if (c->shutdown || !c->servicing || !c->wiphy)
 		return -EHOSTDOWN;
-	if (c->scan_channels)
+	if (c->scan_channels || c->roc_channel)
 		return -EBUSY;
 	for (unsigned int i = 0; i < n_channels; i++) {
 		int freq = ieee80211_channel_to_frequency(channels[i], NL80211_BAND_2GHZ);
@@ -831,6 +968,7 @@ static int f21_conn_probe(struct platform_device *pdev)
 	skb_queue_head_init(&c->tx_queue);
 	INIT_WORK(&c->tx_work, f21_station_tx);
 	INIT_WORK(&c->service, f21_service);
+	INIT_DELAYED_WORK(&c->roc_timeout, f21_roc_timeout);
 	INIT_DELAYED_WORK(&c->scan_timeout, f21_scan_timeout);
 	atomic_set(&c->pending, 0);
 	ret = f21_supplier(dev, c, false);
@@ -865,6 +1003,7 @@ static void f21_conn_shutdown(struct platform_device *pdev)
 	if (ret)
 		dev_err(&pdev->dev, "CONSYS shutdown failed: %d\n", ret);
 	mutex_unlock(&c->lock);
+	cancel_delayed_work_sync(&c->roc_timeout);
 	cancel_delayed_work_sync(&c->scan_timeout);
 	/* Only successful teardown guarantees that the IRQ producer is gone. */
 	if (!ret)

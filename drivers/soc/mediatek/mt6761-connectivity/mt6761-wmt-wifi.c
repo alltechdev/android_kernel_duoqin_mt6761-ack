@@ -263,6 +263,11 @@ int mt6761_wmt_wifi_idc(struct mt6761_wmt_wifi *w, const u8 *cmd, unsigned int l
 		return -EINVAL;
 	mutex_lock(&w->lifecycle);
 	ret = w->active && wifi_link_ready(w) ? wifi_expect(w, cmd, len, -1) : -EHOSTDOWN;
+	/* The acknowledgement has no transaction ID. After a timeout a
+	 * late response cannot safely be attributed to a later command.
+	 */
+	if (ret == -ETIMEDOUT || ret == -EPROTO || ret == -EIO)
+		mt6761_wmt_wifi_fault(w, ret);
 	mutex_unlock(&w->lifecycle);
 	return ret;
 }

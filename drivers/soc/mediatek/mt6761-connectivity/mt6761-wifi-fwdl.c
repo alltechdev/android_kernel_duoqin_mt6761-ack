@@ -130,6 +130,8 @@ struct n9_transfer {
 	u8 *seq;
 	unsigned long deadline;
 	u16 slot;
+	struct mt6761_wifi_caps caps;
+	u8 query_seq;
 	bool runtime;
 	bool done;
 	bool ack;
@@ -196,11 +198,13 @@ static void n9_rx(void *ctx, bool event, const void *frame, size_t len)
 		struct mt6761_wifi_event msg;
 
 		if (!event || mt6761_wifi_event_decode(frame, len, &msg) ||
-		    msg.id != 0xec || msg.seq != *x->seq || x->ack) {
+		    msg.id != 0xec || msg.seq != x->query_seq || x->ack) {
 			x->owner->rx(x->ctx, event, frame, len);
 			return;
 		}
-		x->error = n9_caps(&x->pdma->caps, &msg);
+		if (x->error)
+			return;
+		x->error = n9_caps(&x->caps, &msg);
 		x->ack = !x->error;
 		return;
 	}
@@ -223,8 +227,11 @@ static void n9_done(void *ctx, enum mt6761_wifi_ring_id ring, u16 slot)
 {
 	struct n9_transfer *x = ctx;
 
-	if (ring != (x->runtime ? MT6761_TX_CMD : MT6761_TX_FWDL) ||
-	    slot != x->slot || x->done) {
+	if (x->runtime && (ring != MT6761_TX_CMD || slot != x->slot)) {
+		x->owner->done(x->ctx, ring, slot);
+		return;
+	}
+	if ((!x->runtime && ring != MT6761_TX_FWDL) || slot != x->slot || x->done) {
 #ifdef __KERNEL__
 		dev_err_ratelimited(x->pdma->hif->dev,
 				    "N9 completion ring %u slot %u expected %u duplicate %d\n",
@@ -293,7 +300,8 @@ static int n9_runtime_query(struct n9_transfer *x)
 	for (i = 0; i < 2; i++) {
 		cmd[36] = i ? 0x8a : 0;
 		cmd[38] = !i;
-		cmd[39] = ++*x->seq;
+		x->query_seq = ++*x->seq;
+		cmd[39] = x->query_seq;
 		x->slot = p->rings[MT6761_TX_CMD].producer;
 		x->done = false;
 		x->ack = !i;
@@ -309,6 +317,7 @@ static int n9_runtime_query(struct n9_transfer *x)
 			return ret;
 		}
 	}
+	p->caps = x->caps;
 #ifdef __KERNEL__
 	dev_info(p->hif->dev, "WLAN capability V2 chip %#x ECO %u NSS %u bandwidth %u 5GHz %d\n",
 		 p->caps.product, p->caps.eco, p->caps.nss, p->caps.bandwidth, p->caps.band5);

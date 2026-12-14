@@ -89,6 +89,7 @@ static void f21_fault(void *data, int error)
 {
 	struct f21_conn *c = data;
 
+	mt6761_idc_ready(MT6761_IDC_WMT, c, false);
 	mt6761_wmt_wifi_fault(&c->wifi, error);
 	dev_err_ratelimited(c->link.power.res.dev, "STP transport fault %d\n", error);
 }
@@ -187,11 +188,15 @@ static int f21_axi(void *data, bool on)
 static int f21_idc_send(void *data, u8 *buf, unsigned int len)
 {
 	struct f21_conn *c = data;
+	int ret;
 
 	lockdep_assert_held(&c->lock);
 	if (c->shutdown || !c->servicing)
 		return -ESHUTDOWN;
-	return mt6761_wmt_wifi_idc(&c->wifi, buf, len);
+	ret = mt6761_wmt_wifi_idc(&c->wifi, buf, len);
+	if (ret == -ETIMEDOUT || ret == -EPROTO || ret == -EIO)
+		mt6761_idc_ready(MT6761_IDC_WMT, c, false);
+	return ret;
 }
 
 static int f21_stop(struct f21_conn *c)

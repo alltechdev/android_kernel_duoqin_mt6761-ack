@@ -110,6 +110,7 @@ source "drivers/regulator/Kconfig"
 source "drivers/media/Kconfig"
 
 source "drivers/video/Kconfig"
+source "drivers/gpu/mediatek/Kconfig"
 
 source "drivers/accel/Kconfig"
 

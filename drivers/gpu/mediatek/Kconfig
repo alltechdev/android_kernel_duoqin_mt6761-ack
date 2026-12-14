@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config MTK_GPU_SUPPORT
+	bool "MediaTek MT6761 PowerVR Clark graphics"
+	depends on ARM64 && DRM=y && PM && MTK_SCPSYS_MT6761
+	depends on COMMON_CLK_MT6761 && NVMEM=y && THERMAL=y
+	help
+	  Build the F21 Pro PowerVR 1.13@5776728 driver with GED, frequency
+	  control, VCORE voting and GPU frame accounting. Hardware activation
+	  requires the corresponding board nodes.
+
+if MTK_GPU_SUPPORT
+
+config MTK_PLATFORM
+	string
+	default "mt6761"
+
+config MACH_MT6761
+	def_bool y
+
+config MTK_GPU_COMMON_DVFS_SUPPORT
+	def_bool y
+
+config MTK_FPSGO_V3
+	def_bool y
+
+endif

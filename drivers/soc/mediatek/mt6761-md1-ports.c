@@ -786,6 +786,27 @@ static long md1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return 0;
 	case _IOR('C', 59, unsigned int):
 		return put_user(READ_ONCE(p->user_boot_mode), (u32 __user *)ptr);
+	case _IOR('C', 60, unsigned int): {
+		struct mt6761_md1_shmem *sm;
+		u8 record[MD1_AT_RECORD];
+
+		state = MD1_AT_DEFAULT;
+		down_read(&p->access);
+		if (p->dead) {
+			up_read(&p->access);
+			return -ENODEV;
+		}
+		mutex_lock(&p->ctrl->lock);
+		sm = p->ctrl->power.shmem;
+		if (sm->state == MD1_SM_READY) {
+			memcpy_fromio(record, sm->nc + MT6761_CCIF_RUNTIME_OFFSET +
+				      MT6761_CCIF_RUNTIME_HALF, sizeof(record));
+			state = md1_at_channels(record);
+		}
+		mutex_unlock(&p->ctrl->lock);
+		up_read(&p->access);
+		return put_user(state, (u32 __user *)ptr);
+	}
 	case _IOW('C', 23, unsigned int):
 		return md1_sim_update(p, ptr, false);
 	case _IOW('C', 38, unsigned int):

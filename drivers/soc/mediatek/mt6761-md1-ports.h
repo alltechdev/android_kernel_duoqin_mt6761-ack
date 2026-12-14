@@ -26,6 +26,24 @@
 #define MD1_IPC_ILM	24U
 #define MD1_IPC_AP	0x80000000U
 
+/* eccci/ccci_modem.c and fsm/ccci_fsm_ioctl.c, CCCI_IOC_GET_AT_CH_NUM.
+ * The MD half contains one feature (ID 0). Stock accepts a short LE value.
+ */
+#define MD1_AT_DEFAULT	4U
+#define MD1_AT_RECORD	12U
+
+static inline u32 md1_at_channels(const u8 *record)
+{
+	u32 len = get_unaligned_le32(record + 4);
+	u32 count = 0, i;
+
+	if (record[0] || !len || len > sizeof(count))
+		return MD1_AT_DEFAULT;
+	for (i = 0; i < len; i++)
+		count |= (u32)record[8 + i] << (8 * i);
+	return count;
+}
+
 struct mt6761_md1_route {
 	const char *name;
 	u8 rx;

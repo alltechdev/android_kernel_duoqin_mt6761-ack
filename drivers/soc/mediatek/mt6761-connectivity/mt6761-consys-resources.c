@@ -200,8 +200,11 @@ static int consys_check_power(struct mt6761_consys_resources *r)
 		{ r->rgu, 0x018, BIT(12), BIT(12) },
 		{ r->spm, 0x180, BIT(1), BIT(1) },
 		{ r->spm, 0x184, BIT(1), BIT(1) },
-		{ r->infra, 0x228, BIT(13) | BIT(14), 0 },
-		{ r->infra, 0x258, BIT(18) | BIT(21), 0 },
+		/* clk-mt6761-pg.c only polls ACK when isolating. On
+		 * release check PROTECTEN, as STA1 can retain bit 18.
+		 */
+		{ r->infra, 0x220, BIT(13) | BIT(14), 0 },
+		{ r->infra, 0x250, BIT(18) | BIT(21), 0 },
 	};
 	unsigned int i, val;
 	int ret;

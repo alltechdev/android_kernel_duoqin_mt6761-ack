@@ -4,7 +4,7 @@
  * F21 CONNAC AXI N9 download. Adapted under GPLv2 from kernel-f21
  * 9e222acca6c03c28372ff303dbb2b50cb412dbe5, drivers/misc/mediatek/connectivity/
  * wlan/gen4m/{chips/common/{cmm_asic_connac,fw_dl}.c,chips/connac/connac.c,
- * include/{nic_init_cmd_event,wsys_cmd_handler_fw,nic/connac_dmashdl}.h,
+ * include/{nic_cmd_event,nic_init_cmd_event,wsys_cmd_handler_fw,nic/connac_dmashdl}.h,
  * nic/nic_tx.c,common/wlan_lib.c}.
  */
 #ifdef __KERNEL__
@@ -22,6 +22,7 @@
 #include "mt6761-wmt-wifi.h"
 #endif
 #include "mt6761-wifi-fwdl.h"
+#include "mt6761-wifi-event.h"
 
 #define F21_N9_NAME	"WIFI_RAM_CODE_soc1_0_1_1.bin"
 #define F21_N9_SIZE	622360U
@@ -129,16 +130,80 @@ struct n9_transfer {
 	u8 *seq;
 	unsigned long deadline;
 	u16 slot;
+	bool runtime;
 	bool done;
 	bool ack;
 	int error;
 };
+
+/* CONNAC skips capability V1. Reject truncated or ambiguous V2 elements
+ * before publishing any of the hardware and PHY fields to the owner.
+ */
+static int n9_caps(struct mt6761_wifi_caps *caps, const struct mt6761_wifi_event *msg)
+{
+	struct mt6761_wifi_caps next = {};
+	const u8 *p = msg->payload;
+	u32 left = msg->len;
+	u16 count;
+
+	if (left < 4)
+		return -EBADMSG;
+	count = get_unaligned_le16(p);
+	p += 4;
+	left -= 4;
+	while (count--) {
+		u32 type, len;
+
+		if (left < 8)
+			return -EBADMSG;
+		type = get_unaligned_le32(p);
+		len = get_unaligned_le32(p + 4);
+		p += 8;
+		left -= 8;
+		if (len > left)
+			return -EBADMSG;
+		switch (type) {
+		case 5: /* TAG_CAP_HW_VERSION */
+			if (len < 3 || next.product || !get_unaligned_le16(p))
+				return -EBADMSG;
+			next.product = get_unaligned_le16(p);
+			next.eco = p[2];
+			break;
+		case 8: /* TAG_CAP_PHY_CAP */
+			if (len < 5 || next.nss || !p[4])
+				return -EBADMSG;
+			next.band5 = !!p[2];
+			next.bandwidth = p[3];
+			next.nss = p[4];
+			break;
+		}
+		p += len;
+		left -= len;
+	}
+	if (!next.product || !next.nss || left)
+		return -EBADMSG;
+	next.valid = true;
+	*caps = next;
+	return 0;
+}
 
 static void n9_rx(void *ctx, bool event, const void *frame, size_t len)
 {
 	struct n9_transfer *x = ctx;
 	const u8 *pkt = frame;
 
+	if (x->runtime) {
+		struct mt6761_wifi_event msg;
+
+		if (!event || mt6761_wifi_event_decode(frame, len, &msg) ||
+		    msg.id != 0xec || msg.seq != *x->seq || x->ack) {
+			x->owner->rx(x->ctx, event, frame, len);
+			return;
+		}
+		x->error = n9_caps(&x->pdma->caps, &msg);
+		x->ack = !x->error;
+		return;
+	}
 	/* 16-byte RX descriptor, 8-byte INIT_WIFI_EVENT, 4-byte result. */
 	if (!event || x->ack || len != 28 || pkt[20] != 1 || pkt[21] != *x->seq) {
 #ifdef __KERNEL__
@@ -158,7 +223,8 @@ static void n9_done(void *ctx, enum mt6761_wifi_ring_id ring, u16 slot)
 {
 	struct n9_transfer *x = ctx;
 
-	if (ring != MT6761_TX_FWDL || slot != x->slot || x->done) {
+	if (ring != (x->runtime ? MT6761_TX_CMD : MT6761_TX_FWDL) ||
+	    slot != x->slot || x->done) {
 #ifdef __KERNEL__
 		dev_err_ratelimited(x->pdma->hif->dev,
 				    "N9 completion ring %u slot %u expected %u duplicate %d\n",
@@ -204,6 +270,50 @@ static int n9_poll(struct n9_transfer *x)
 		usleep_range(100, 200);
 	} while (time_before(jiffies, end) && time_before(jiffies, x->deadline));
 	return -ETIMEDOUT;
+}
+
+/* Same transaction order as wlanSendDummyCmd and wlanQueryNicCapabilityV2.
+ * Keep synchronous IRQ ownership until the command slot and reply complete.
+ */
+static int n9_runtime_query(struct n9_transfer *x)
+{
+	struct mt6761_wifi_pdma *p = x->pdma;
+	u8 cmd[64] = {};
+	int i, ret;
+
+	x->runtime = true;
+	x->deadline = jiffies + msecs_to_jiffies(2000);
+	put_unaligned_le16(sizeof(cmd), cmd);
+	put_unaligned_le16(0x8000, cmd + 2);
+	cmd[5] = 0xa0;
+	cmd[7] = 2;
+	put_unaligned_le16(sizeof(cmd) - 32, cmd + 32);
+	cmd[37] = 0xa0;
+	cmd[42] = 3;
+	for (i = 0; i < 2; i++) {
+		cmd[36] = i ? 0x8a : 0;
+		cmd[38] = !i;
+		cmd[39] = ++*x->seq;
+		x->slot = p->rings[MT6761_TX_CMD].producer;
+		x->done = false;
+		x->ack = !i;
+		ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
+		if (!ret)
+			ret = n9_poll(x);
+		if (ret) {
+			p->caps.valid = false;
+#ifdef __KERNEL__
+			dev_err(p->hif->dev, "WLAN command %#x seq %u TX %d reply %d failed: %d\n",
+				cmd[36], cmd[39], x->done, x->ack, ret);
+#endif
+			return ret;
+		}
+	}
+#ifdef __KERNEL__
+	dev_info(p->hif->dev, "WLAN capability V2 chip %#x ECO %u NSS %u bandwidth %u 5GHz %d\n",
+		 p->caps.product, p->caps.eco, p->caps.nss, p->caps.bandwidth, p->caps.band5);
+#endif
+	return 0;
 }
 
 static int n9_send(struct n9_transfer *x, u8 cid, const void *payload, u32 size)
@@ -367,6 +477,8 @@ int mt6761_wifi_fwdl(struct mt6761_wifi_pdma *p, struct mt6761_wmt_wifi *wifi,
 	p->ctx = &x;
 	x.deadline = jiffies + msecs_to_jiffies(4000);
 	ret = n9_run(&x, fw->data, delay_cal);
+	if (!ret)
+		ret = n9_runtime_query(&x);
 	p->ctx = x.ctx;
 	p->ops = x.owner;
 enable:

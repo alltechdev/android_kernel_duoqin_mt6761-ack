@@ -219,6 +219,7 @@ int mt6761_wifi_pdma_stop(struct mt6761_wifi_pdma *p)
 
 	if (!p->armed)
 		return 0;
+	p->caps.valid = false;
 	p->running = false;
 	WRITE_ONCE(p->accepting, false);
 	ret = configure(p, false);

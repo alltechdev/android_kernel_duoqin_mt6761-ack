@@ -47,7 +47,18 @@ struct mt6761_wifi_pdma_ops {
 	void (*recovery)(void *ctx, u32 status);
 };
 
+/* Runtime firmware capabilities. Valid only after the matching 0xec event. */
+struct mt6761_wifi_caps {
+	u16 product;
+	u8 eco;
+	u8 nss;
+	u8 bandwidth;
+	bool band5;
+	bool valid;
+};
+
 struct mt6761_wifi_pdma {
+	struct mt6761_wifi_caps caps;
 	struct mt6761_wifi_hif *hif;
 	const struct mt6761_wifi_pdma_ops *ops;
 	void *ctx;

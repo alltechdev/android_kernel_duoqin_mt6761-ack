@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/clock/mt6761-clk.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/ {
+	disp_rsz0: resizer@14015000 {
+		compatible = "mediatek,mt6761-disp-rsz";
+		reg = <0 0x14015000 0 0x1000>;
+		mediatek,gce-client-reg = <&gce 2 0x5000 0x1000>;
+		interrupts = <GIC_SPI 220 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&mmsys CLK_MM_DISP_RSZ0>;
+		power-domains = <&scpsys 3>;
+		status = "disabled";
+	};
+};

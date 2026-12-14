@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/clock/mt6761-clk.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/ {
+	disp_mutex: mutex@14001000 {
+		compatible = "mediatek,mt6761-disp-mutex";
+		reg = <0 0x14001000 0 0x1000>;
+		mediatek,gce-client-reg = <&gce 1 0x1000 0x1000>;
+		mediatek,gce-events = <130>;
+		interrupts = <GIC_SPI 154 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&scpsys 3>;
+		clocks = <&mmsys CLK_MM_SMI_COMMON>, <&mmsys CLK_MM_SMI_COMM0>,
+			 <&mmsys CLK_MM_SMI_COMM1>, <&mmsys CLK_MM_SMI_LARB0>,
+			 <&mmsys CLK_MM_F26M_HRTWT>, <&mmsys CLK_MM_DSI0>,
+			 <&mmsys CLK_MM_DIG_DSI>;
+		clock-names = "smi-common", "gals0", "gals1", "larb0", "26m",
+			      "dsi-mm", "dsi-if";
+		status = "disabled";
+	};
+};

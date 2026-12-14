@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Measured F21 resources. Keep inactive until the complete scanout path,
+ * domain sequencing and bootloader handoff have been qualified.
+ */
+#include <dt-bindings/clock/mt6761-clk.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/ {
+	spm: syscon@10006000 {
+		compatible = "mediatek,mt6761-scpsys", "syscon", "simple-mfd";
+		reg = <0 0x10006000 0 0x1000>;
+		status = "disabled";
+
+		clock-controller {
+			compatible = "mediatek,mt6761-ulposc";
+			#clock-cells = <0>;
+			mediatek,topckgen = <&topckgen>;
+			status = "disabled";
+		};
+
+		scpsys: power-controller {
+			compatible = "mediatek,mt6761-power-controller";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			#power-domain-cells = <1>;
+			access-controllers = <&infracfg>;
+
+			power-domain@3 {
+				reg = <3>;
+				clocks = <&topckgen CLK_TOP_MM_SEL>,
+					 <&mmsys CLK_MM_SMI_COMM0>,
+					 <&mmsys CLK_MM_SMI_COMM1>,
+					 <&mmsys CLK_MM_SMI_COMMON>,
+					 <&mmsys CLK_MM_SMI_LARB0>;
+				clock-names = "mm", "mm-0", "mm-1", "mm-2", "mm-3";
+			};
+
+			power-domain@4 {
+				reg = <4>;
+				status = "disabled";
+			};
+
+			power-domain@6 {
+				mediatek,hw-apm;
+				reg = <6>;
+				status = "disabled";
+			};
+
+			power-domain@7 {
+				reg = <7>;
+				clocks = <&topckgen CLK_TOP_MFG>;
+				clock-names = "mfg";
+				status = "disabled";
+			};
+		};
+	};
+
+	gce: mailbox@10238000 {
+		compatible = "mediatek,mt6761-gce";
+		reg = <0 0x10238000 0 0x4000>;
+		interrupts = <GIC_SPI 98 IRQ_TYPE_LEVEL_LOW>;
+		#mbox-cells = <2>;
+		clocks = <&infracfg CLK_IFR_GCE>, <&infracfg CLK_IFR_GCE_26M>;
+		clock-names = "gce", "gce-timer";
+		status = "disabled";
+	};
+
+	/* Domain sequencing itself consumes these clocks. */
+	mmsys: syscon@14000000 {
+		mboxes = <&gce 0 4>;
+		mediatek,gce-client-reg = <&gce 1 0 0x1000>;
+		compatible = "mediatek,mt6761-mmsys", "syscon";
+		reg = <0 0x14000000 0 0x1000>;
+		interrupts = <GIC_SPI 171 IRQ_TYPE_LEVEL_LOW>;
+		#clock-cells = <1>;
+		status = "disabled";
+	};
+
+	lcm_reset: reset-controller {
+		compatible = "mediatek,mt6761-lcm-reset";
+		mediatek,mmsys = <&mmsys>;
+		#reset-cells = <0>;
+		power-domains = <&scpsys 3>;
+		clocks = <&mmsys CLK_MM_SMI_COMMON>, <&mmsys CLK_MM_SMI_COMM0>,
+			 <&mmsys CLK_MM_SMI_COMM1>, <&mmsys CLK_MM_SMI_LARB0>,
+			 <&mmsys CLK_MM_F26M_HRTWT>, <&mmsys CLK_MM_DSI0>,
+			 <&mmsys CLK_MM_DIG_DSI>;
+		clock-names = "smi-common", "gals0", "gals1", "larb0", "26m",
+			      "dsi-mm", "dsi-if";
+		status = "disabled";
+	};
+
+	dsi0: dsi@14014000 {
+		compatible = "mediatek,mt6761-dsi";
+		reg = <0 0x14014000 0 0x1000>;
+		interrupts = <GIC_SPI 169 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&scpsys 3>;
+		clocks = <&mmsys CLK_MM_DSI0>, <&mmsys CLK_MM_DIG_DSI>, <&mipi_tx0>;
+		clock-names = "engine", "digital", "hs";
+		phys = <&mipi_tx0>;
+		phy-names = "dphy";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		f21_panel: panel@0 {
+			compatible = "qin,f21-pro-panel";
+			reg = <0>;
+			resets = <&lcm_reset>;
+			avdd-supply = <&mt6371_dsv_pos>;
+			avee-supply = <&mt6371_dsv_neg>;
+			backlight = <&mt6371_backlight>;
+			status = "disabled";
+
+			port {
+				panel_in: endpoint {
+					remote-endpoint = <&dsi_out>;
+				};
+			};
+		};
+
+		port {
+			dsi_out: endpoint {
+				remote-endpoint = <&panel_in>;
+			};
+		};
+	};
+};
+
+#include "mt6761-f21-touch.dtsi"

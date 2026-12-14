@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Copyright (c) 2019 MediaTek Inc.
+ * BTIF and Wi-Fi resources from the F21 Pro 4.19 mt6761.dts.
+ */
+#include <dt-bindings/clock/mt6761-clk.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/ {
+	btif@1100c000 {
+		compatible = "mediatek,mt6761-btif", "mediatek,btif";
+		reg = <0 0x1100c000 0 0x1000>,
+		      <0 0x11000880 0 0x80>,
+		      <0 0x11000900 0 0x80>;
+		reg-names = "btif", "tx-dma", "rx-dma";
+		interrupts = <GIC_SPI 56 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 76 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 77 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "btif", "tx-dma", "rx-dma";
+		clocks = <&infracfg CLK_IFR_BTIF>, <&infracfg CLK_IFR_AP_DMA>;
+		clock-names = "btifc", "apdmac";
+	};
+
+	wifi@18000000 {
+		compatible = "mediatek,mt6761-wifi", "mediatek,wifi";
+		reg = <0 0x18000000 0 0x100000>;
+		interrupts = <GIC_SPI 212 IRQ_TYPE_LEVEL_LOW>;
+		memory-region = <&{/reserved-memory/wifi-reserve-memory}>;
+	};
+};
+
+&consys {
+	/delete-property/ clocks;
+	/delete-property/ clock-names;
+	power-domains = <&scpsys 1>;
+	vcn18-supply = <&mt6357_vcn18_reg>;
+	vcn28-supply = <&mt6357_vcn28_reg>;
+	vcn33-bt-supply = <&mt6357_vcn33_bt_reg>;
+	vcn33-wifi-supply = <&mt6357_vcn33_wifi_reg>;
+};

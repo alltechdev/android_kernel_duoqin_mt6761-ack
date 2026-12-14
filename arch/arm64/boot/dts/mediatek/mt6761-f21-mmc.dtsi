@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Running DT resources plus measured GPIO122..133 MODE2, never a guessed mux.
+ * Parent supplies the real mt6357_vemc_reg PMIC node before board integration.
+ */
+#include <dt-bindings/pinctrl/mt65xx.h>
+
+/ {
+	aliases {
+		mmc0 = &msdc0;
+	};
+
+	msdc0: mmc@11230000 {
+		compatible = "mediatek,mt6761-mmc";
+		reg = <0 0x11230000 0 0x10000>,
+		      <0 0x11cd0000 0 0x1000>;
+		interrupts = <GIC_SPI 23 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infracfg CLK_IFR_MSDC0_SRC>,
+			 <&infracfg CLK_IFR_MSDC0>,
+			 <&infracfg CLK_IFR_FAES_FDE>;
+		clock-names = "source", "hclk", "crypto";
+		bus-width = <8>;
+		max-frequency = <200000000>;
+		cap-mmc-highspeed;
+		mmc-ddr-1_8v;
+		mmc-hs200-1_8v;
+		mmc-hs400-1_8v;
+		no-sd;
+		no-sdio;
+		non-removable;
+		vmmc-supply = <&mt6357_vemc_reg>;
+		/* Stock eMMC DT has no vqmmc phandle; no rail is fabricated here. */
+		pinctrl-names = "default", "state_uhs";
+		pinctrl-0 = <&msdc0_default>;
+		pinctrl-1 = <&msdc0_hs>;
+		mediatek,tuning-step = <64>;
+		mediatek,hs400-ds-dly3 = <20>;
+		/* Source candidate remains gated pending storage/control qualification. */
+		status = "disabled";
+	};
+};
+
+&pio {
+	msdc0_default: mmc0-default-pins {
+		pins-cmd-reset {
+			pinmux = <(MTK_PIN_NO(122) | 2)>, <(MTK_PIN_NO(133) | 2)>;
+			drive-strength = <8>;
+			input-enable;
+			input-schmitt-enable;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+		pins-data {
+			pinmux = <(MTK_PIN_NO(123) | 2)>, <(MTK_PIN_NO(125) | 2)>,
+				 <(MTK_PIN_NO(126) | 2)>, <(MTK_PIN_NO(127) | 2)>,
+				 <(MTK_PIN_NO(128) | 2)>, <(MTK_PIN_NO(129) | 2)>,
+				 <(MTK_PIN_NO(130) | 2)>, <(MTK_PIN_NO(132) | 2)>;
+			drive-strength = <8>;
+			input-enable;
+			input-schmitt-enable;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+		pins-clock-strobe {
+			pinmux = <(MTK_PIN_NO(124) | 2)>, <(MTK_PIN_NO(131) | 2)>;
+			drive-strength = <8>;
+			input-enable;
+			input-schmitt-enable;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+	};
+
+	/* Running hs200/hs400 drive codes3/4 translate to8/10mA unchanged bits. */
+	msdc0_hs: mmc0-hs-pins {
+		pins-cmd-reset {
+			pinmux = <(MTK_PIN_NO(122) | 2)>, <(MTK_PIN_NO(133) | 2)>;
+			drive-strength = <8>;
+			input-enable;
+			input-schmitt-enable;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+		pins-data {
+			pinmux = <(MTK_PIN_NO(123) | 2)>, <(MTK_PIN_NO(125) | 2)>,
+				 <(MTK_PIN_NO(126) | 2)>, <(MTK_PIN_NO(127) | 2)>,
+				 <(MTK_PIN_NO(128) | 2)>, <(MTK_PIN_NO(129) | 2)>,
+				 <(MTK_PIN_NO(130) | 2)>, <(MTK_PIN_NO(132) | 2)>;
+			drive-strength = <10>;
+			input-enable;
+			input-schmitt-enable;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+		pins-clock-strobe {
+			pinmux = <(MTK_PIN_NO(124) | 2)>, <(MTK_PIN_NO(131) | 2)>;
+			drive-strength = <10>;
+			input-enable;
+			input-schmitt-enable;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+	};
+};

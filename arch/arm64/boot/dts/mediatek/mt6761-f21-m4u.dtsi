@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/clock/mt6761-clk.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/ {
+	/* Add the video and camera larbs with their respective power providers. */
+	m4u: iommu@10205000 {
+		compatible = "mediatek,mt6761-m4u";
+		reg = <0 0x10205000 0 0x1000>;
+		interrupts = <GIC_SPI 158 IRQ_TYPE_LEVEL_LOW>;
+		mediatek,larbs = <&larb0>;
+		#iommu-cells = <1>;
+		status = "disabled";
+	};
+
+	smi_common: smi@14002000 {
+		compatible = "mediatek,mt6761-smi-common";
+		reg = <0 0x14002000 0 0x1000>;
+		power-domains = <&scpsys 3>;
+		clocks = <&mmsys CLK_MM_SMI_COMM0>, <&mmsys CLK_MM_SMI_COMM1>,
+			 <&mmsys CLK_MM_SMI_COMMON>;
+		clock-names = "gals0", "gals1", "smi";
+		status = "disabled";
+	};
+
+	larb0: larb@14003000 {
+		compatible = "mediatek,mt6761-smi-larb";
+		reg = <0 0x14003000 0 0x1000>;
+		power-domains = <&scpsys 3>;
+		clocks = <&mmsys CLK_MM_SMI_LARB0>;
+		clock-names = "smi";
+		mediatek,smi = <&smi_common>;
+		mediatek,larb-id = <0>;
+		status = "disabled";
+	};
+};

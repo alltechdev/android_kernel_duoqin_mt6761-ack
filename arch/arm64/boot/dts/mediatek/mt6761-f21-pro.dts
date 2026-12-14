@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* F21 Pro with the MT6761 LK and Android 11 overlay contract. */
+#define F21_LK
+#include "mt6761-f21-pro-early.dts"
+#include "mt6761-f21-lk.dtsi"
+#include "mt6761-f21-md1.dtsi"
+#include "mt6761-f21-md1-power.dtsi"
+#include "mt6761-f21-connectivity.dtsi"
+#include "mt6761-consys-resources.dtsi"
+#include "mt6761-consys-power.dtsi"
+#include "mt6761-f21-amp.dtsi"
+#include "mt6761-f21-card.dtsi"
+
+/* LK recreates the memory blocks for each boot. */
+&{/reserved-memory} {
+	/delete-node/ mblock-17-ap_md_c_smem@78000000;
+	/delete-node/ mblock-16-ap_md_nc_smem@7a000000;
+	/delete-node/ mblock-15-md_mem_usage@a2000000;
+	/delete-node/ mblock-14-ccci_tag_mem@9ffef000;
+	/delete-node/ mblock-13-SCP-reserved@9f900000;
+	/delete-node/ mblock-12-SPM-reserved@77ff0000;
+	/delete-node/ mblock-11-framebuffer@7faa0000;
+	/delete-node/ mblock-10-minirdump@47d70000;
+	/delete-node/ mblock-9-pstore@47c90000;
+	/delete-node/ mblock-8-ram_console@47c80000;
+	/delete-node/ mblock-7-SSPM-reserved@7fec0000;
+	/delete-node/ mblock-6-atf-log-reserved@bff40000;
+	/delete-node/ mblock-5-atf-ramdump-reserved@bff80000;
+	/delete-node/ mblock-4-atf-reserved@47d80000;
+	/delete-node/ mblock-3-log_store@7ffc0000;
+	/delete-node/ mblock-2-dramc-rk1@fffff000;
+	/delete-node/ mblock-1-dramc-rk0@9ffff000;
+};
+
+/*
+ * LK hands off an active two-stage watchdog. Let the watchdog core
+ * service it until userspace takes over. Firmware owns the bark FIQ.
+ * Keep the syscon reboot-mode child for bootloader and recovery.
+ */
+&toprgu {
+	status = "okay";
+};
+
+&mt6357_vemc_reg {
+	regulator-min-microvolt = <3000000>;
+	regulator-max-microvolt = <3000000>;
+};
+
+&disp_aal0 {
+	status = "okay";
+};
+
+&disp_ccorr0 {
+	status = "okay";
+};
+
+&disp_color0 {
+	status = "okay";
+};
+
+&disp_dither0 {
+	status = "okay";
+};
+
+&mipi_tx0 {
+	status = "okay";
+};
+
+&dsi0 {
+	status = "okay";
+};
+
+&f21_panel {
+	status = "okay";
+};
+
+&disp_gamma0 {
+	status = "okay";
+};
+
+&{/i2c@11007000/touchscreen@40} {
+	status = "okay";
+};
+
+&m4u {
+	status = "okay";
+};
+
+&f21_keypad {
+	status = "okay";
+};
+
+&larb0 {
+	status = "okay";
+};
+
+&gce {
+	status = "okay";
+};
+
+&msdc0 {
+	/delete-property/ mmc-ddr-1_8v;
+	status = "okay";
+};
+
+&disp_mutex {
+	status = "okay";
+};
+
+&{/odm/gpio-keys} {
+	status = "okay";
+};
+
+&disp_ovl0 {
+	status = "okay";
+};
+
+&disp_ovl0_2l {
+	status = "okay";
+};
+
+&disp_pwm {
+	status = "okay";
+};
+
+&disp_rdma0 {
+	status = "okay";
+};
+
+&lcm_reset {
+	status = "okay";
+};
+
+&disp_rsz0 {
+	status = "okay";
+};
+
+&smi_common {
+	status = "okay";
+};
+
+&spm {
+	status = "okay";
+};
+
+&{/syscon@10006000/clock-controller} {
+	status = "okay";
+};
+
+&scpsys {
+	status = "okay";
+};
+
+&mmsys {
+	status = "okay";
+};
+
+&mt6371_backlight {
+	status = "okay";
+};
+
+/* LK handed off to the ramdisk successfully with explicit init on trial 69. */
+&{/chosen} {
+	bootargs = "rdinit=/init";
+};

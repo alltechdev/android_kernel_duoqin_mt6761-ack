@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* F21 matrix and voice input. Physical wake remains unqualified. */
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/pinctrl/mt6761-pinfunc.h>
+
+&pio {
+	f21_kpd_pins: kpd-pins {
+		pins-matrix {
+			pinmux = <PINMUX_GPIO93__FUNC_KPCOL0>;
+			bias-pull-up = <102>;
+			output-low;
+			input-schmitt-enable;
+		};
+	};
+};
+
+/ {
+	f21_keypad: keyboard@10010000 {
+		compatible = "mediatek,mt6761-keypad";
+		reg = <0 0x10010000 0 0x1000>;
+		/* Inherit MT_SYSIRQ for falling-edge polarity conversion. */
+		interrupts = <GIC_SPI 124 IRQ_TYPE_EDGE_FALLING>;
+		clocks = <&clk26m>;
+		clock-names = "kpd";
+		pinctrl-names = "default";
+		pinctrl-0 = <&f21_kpd_pins>;
+		mediatek,kpd-key-debounce = <1024>;
+		/* Retain measured firmware/chord metadata; stock Linux does not consume it. */
+		mediatek,kpd-sw-pwrkey = <116>;
+		mediatek,kpd-hw-pwrkey = <8>;
+		mediatek,kpd-sw-rstkey = <115>;
+		mediatek,kpd-hw-rstkey = <17>;
+		mediatek,kpd-use-extend-type = <0>;
+		mediatek,kpd-pwrkey-eint-gpio = <0>;
+		mediatek,kpd-pwkey-gpio-din = <0>;
+		mediatek,kpd-hw-dl-key0 = <19>;
+		mediatek,kpd-hw-recovery-key = <5>;
+		mediatek,kpd-hw-factory-key = <4>;
+		mediatek,kpd-hw-map-num = <72>;
+		mediatek,kpd-hw-init-map = <
+			3 352 0 105 103 108 0 0 0
+			8 523 0 5 231 2 0 0 0
+			158 11 0 227 10 9 0 0 0
+			6 106 0 7 4 0 0 0 0
+			0 0 0 0 0 0 0 0 0
+			0 0 0 0 0 0 0 0 0
+			0 0 0 0 0 0 0 0 0
+			0 0 0 0 0 0 0 0 0
+		>;
+		/* Linux IRQ-wake policy; SPM routing still requires integration. */
+		wakeup-source;
+	};
+
+	odm {
+		compatible = "simple-bus";
+		gpio-keys {
+			compatible = "gpio-keys";
+			voice-key {
+				label = "Voice Key";
+				linux,code = <KEY_MENU>;
+				gpios = <&pio 26 GPIO_ACTIVE_LOW>;
+				wakeup-source;
+			};
+		};
+	};
+};
+
+&mt6357 {
+	keys {
+		compatible = "qin,f21-pro-mt6357-keys", "mediatek,mt6357-keys";
+		mediatek,long-press-mode = <1>;
+		power-off-time-sec = <0>;
+		/* The driver and named MFD resources require this child order. */
+		power {
+			linux,keycodes = <KEY_POWER>;
+			wakeup-source;
+		};
+		home {
+			linux,keycodes = <KEY_VOLUMEUP>;
+		};
+	};
+};
+
+/* The installed overlay adds its own voice child. Enable the parent only
+ * when merging that overlay, so GPIO26 has a single consumer.
+ */
+&{/odm/gpio-keys} {
+	status = "disabled";
+};
+
+&{/odm/gpio-keys/voice-key} {
+	status = "disabled";
+};
+
+&mt6357 {
+	keys {
+		status = "disabled";
+	};
+};
+
+/* Addressless namespace: retain Linux OF child traversal, not an MMIO bus. */
+&{/odm} {
+ compatible = "simple-mfd";
+};
+
+&f21_keypad {
+ /* Unused firmware scalar, not a GPIO specifier. Exact value is retained in
+  * the measured draft and integration receipt; no Linux consumer uses it. */
+ /delete-property/ mediatek,kpd-pwrkey-eint-gpio;
+};

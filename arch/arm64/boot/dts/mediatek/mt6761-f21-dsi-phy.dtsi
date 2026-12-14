@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/clock/mt6761-clk.h>
+
+/ {
+	mipi_tx0: dsi-phy@11c80000 {
+		compatible = "mediatek,mt6761-mipi-tx";
+		reg = <0 0x11c80000 0 0x10000>;
+		clocks = <&apmixedsys CLK_APMIXED_MIPID0_26M>;
+		clock-names = "ref";
+		clock-output-names = "mipi_tx0_pll";
+		#clock-cells = <0>;
+		#phy-cells = <0>;
+		mediatek,ssc-disable;
+		status = "disabled";
+	};
+};

@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* PMU resources shared by charging, Type-C and display supplies.
+ * PMU GPIO11 is falling-edge; TCPC GPIO41 is level-low in the running DT. */
+#include <dt-bindings/pinctrl/mt6761-pinfunc.h>
+#include <dt-bindings/iio/adc/mediatek,mt6370_adc.h>
+#include <dt-bindings/usb/pd.h>
+
+&pio {
+	f21_pmu_irq_pins: pmu-irq-pins {
+		pins-irq {
+			pinmux = <PINMUX_GPIO11__FUNC_GPIO11>;
+		};
+	};
+	f21_tcpc_irq_pins: tcpc-irq-pins {
+		pins-irq {
+			pinmux = <PINMUX_GPIO41__FUNC_GPIO41>;
+		};
+	};
+};
+
+/* Keep vendor overlay siblings outside the native PMIC bus. */
+#ifdef F21_LK
+&i2c5 {
+	i2c-bus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+	};
+};
+
+&{/i2c@11016000/i2c-bus} {
+#else
+&i2c5 {
+#endif
+	mt6371: pmic@34 {
+		compatible = "mediatek,mt6371";
+		reg = <0x34>;
+		interrupt-parent = <&pio>;
+		interrupts = <11 IRQ_TYPE_EDGE_FALLING>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&f21_pmu_irq_pins>;
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		wakeup-source;
+
+		regulators {
+			mediatek,dsv-external-enable = <0>;
+			mediatek,dsv-periodic-fix = <0>;
+			mediatek,dsv-single-pin = <0>;
+			mediatek,dsv-frequency-pm = <0>;
+			mediatek,dsv-periodic-mode = <0>;
+			mediatek,dsv-startup = <0>;
+			mediatek,dsv-negative-20ms = <1>;
+			mediatek,dsv-negative-discharge = <0>;
+			mediatek,dsv-positive-20ms = <1>;
+			mediatek,dsv-positive-discharge = <1>;
+			mediatek,dsv-boost-delay = <3>;
+			mediatek,dsv-boost-microvolt = <5700000>;
+			mediatek,dsv-positive-slew = <1>;
+			mediatek,dsv-negative-slew = <1>;
+			mediatek,ldo-range-limit = <1>;
+
+			mt6371_dsv_boost: dsvbst {
+				regulator-name = "dsv-boost";
+				regulator-min-microvolt = <5700000>;
+				regulator-max-microvolt = <5700000>;
+			};
+			mt6371_dsv_pos: dsvpos {
+				regulator-name = "dsv_pos";
+				regulator-min-microvolt = <4000000>;
+				regulator-max-microvolt = <6000000>;
+			};
+			mt6371_dsv_neg: dsvneg {
+				regulator-name = "dsv_neg";
+				regulator-min-microvolt = <4000000>;
+				regulator-max-microvolt = <6000000>;
+			};
+			mt6371_irtx_ldo: vibldo {
+				regulator-name = "irtx_ldo";
+				regulator-min-microvolt = <1600000>;
+				regulator-max-microvolt = <4000000>;
+			};
+		};
+
+		mt6371_adc: adc {
+			compatible = "mediatek,mt6371-adc";
+			#io-channel-cells = <1>;
+		};
+
+		mt6371_charger: charger {
+			compatible = "mediatek,mt6371-charger";
+			mediatek,bc12-source = <&mt6357_charger_type>;
+			mediatek,charge-current-microamp = <2000000>;
+			mediatek,input-current-limit-microamp = <500000>;
+			mediatek,input-voltage-limit-microvolt = <4400000>;
+			mediatek,charge-voltage-microvolt = <4350000>;
+			mediatek,termination-current-microamp = <150000>;
+			mediatek,safety-timer-hours = <12>;
+			mediatek,direct-charge-watchdog-microsecond = <4000000>;
+			mediatek,ir-compensation-micro-ohms = <25000>;
+			mediatek,ir-voltage-clamp-microvolt = <32000>;
+			mediatek,boost-low-battery-hysteresis = <1>;
+			mediatek,boost-low-battery-debounce = <1>;
+			mediatek,termination-enable;
+			interrupt-parent = <&mt6371>;
+			interrupts = <68>, <48>, <6>, <35>;
+			interrupt-names = "uvp_d_evt", "attach_i", "mivr", "wdtmr";
+			io-channels = <&mt6371_adc MT6370_CHAN_VBUSDIV5>,
+				<&mt6371_adc MT6370_CHAN_VBUSDIV2>,
+				<&mt6371_adc MT6370_CHAN_VSYS>,
+				<&mt6371_adc MT6370_CHAN_VBAT>,
+				<&mt6371_adc MT6370_CHAN_TS_BAT>,
+				<&mt6371_adc MT6370_CHAN_IBUS>,
+				<&mt6371_adc MT6370_CHAN_IBAT>,
+				<&mt6371_adc MT6370_CHAN_CHG_VDDP>,
+				<&mt6371_adc MT6370_CHAN_TEMP_JC>;
+			io-channel-names = "vbusdiv5", "vbusdiv2", "vsys", "vbat",
+				"ts_bat", "ibus", "ibat", "chg_vddp", "temp_jc";
+
+			mt6371_otg: usb-otg-vbus-regulator {
+				regulator-name = "usb-otg-vbus";
+				regulator-min-microvolt = <4350000>;
+				regulator-max-microvolt = <5800000>;
+				regulator-min-microamp = <500000>;
+				regulator-max-microamp = <3000000>;
+			};
+		};
+
+		mt6371_tcpc: tcpc {
+			compatible = "mediatek,mt6371-tcpc";
+			interrupt-parent = <&pio>;
+			interrupts = <41 IRQ_TYPE_LEVEL_LOW>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&f21_tcpc_irq_pins>;
+			charger = <&mt6371_charger>;
+			vbus-supply = <&mt6371_otg>;
+
+			f21_usb_connector: connector {
+				compatible = "usb-c-connector";
+				label = "USB-C";
+				power-role = "dual";
+				data-role = "dual";
+				try-power-role = "sink";
+				/* Raw stock PDOs plus actual pd_core.c DPM flags. */
+				source-pdos = <PDO_FIXED(5000, 1500,
+					(PDO_FIXED_DUAL_ROLE | PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP))>;
+				sink-pdos = <PDO_FIXED(5000, 2000,
+					(PDO_FIXED_DUAL_ROLE | PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP))>;
+				/* Stock marks mismatch whenever source current is below 2A. */
+				op-sink-microwatt = <10000000>;
+			};
+		};
+	};
+};
+
+&mt6371 {
+	/* Four stock ISINKs. Physical colors and routing still need proof. */
+	indicator {
+		compatible = "mediatek,mt6370-indicator";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+	};
+
+	/* Stock FLED1 and FLED2 share a timeout register. The BSP's
+	 * programmed currents are not verified board safety limits.
+	 */
+	flashlight {
+		compatible = "mediatek,mt6370-flashlight";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		led@0 {
+			reg = <0>;
+			led-sources = <0>;
+		};
+
+		led@1 {
+			reg = <1>;
+			led-sources = <1>;
+		};
+	};
+};

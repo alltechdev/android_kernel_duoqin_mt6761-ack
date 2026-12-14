@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Explicit resources translated from the running reg_bases phandle list. */
+/ {
+	pio: pinctrl@10005000 {
+		compatible = "mediatek,mt6761-pinctrl";
+		reg = <0 0x10005000 0 0x1000>,
+		      <0 0x10002000 0 0x200>,
+		      <0 0x10002200 0 0x200>,
+		      <0 0x10002400 0 0x200>,
+		      <0 0x10002600 0 0x200>,
+		      <0 0x10002800 0 0x200>,
+		      <0 0x10002a00 0 0x200>,
+		      <0 0x10002c00 0 0x200>,
+		      <0 0x1000b000 0 0x1000>;
+		reg-names = "gpio", "iocfg_lt", "iocfg_lm", "iocfg_lb", "iocfg_bl",
+			    "iocfg_rr", "iocfg_rb", "iocfg_rt", "eint";
+		gpio-controller;
+		#gpio-cells = <2>;
+		gpio-ranges = <&pio 0 0 179>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_SPI 115 IRQ_TYPE_LEVEL_HIGH>;
+		#address-cells = <0>;
+	};
+};

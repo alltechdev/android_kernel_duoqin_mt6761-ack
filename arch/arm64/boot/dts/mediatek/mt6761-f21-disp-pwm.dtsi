@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* F21 display PWM resources. Display power and physical qualification pending. */
+#include <dt-bindings/clock/mt6761-clk.h>
+
+/ {
+	disp_pwm: pwm@1100e000 {
+		compatible = "mediatek,mt6761-disp-pwm";
+		reg = <0 0x1100e000 0 0x1000>;
+		#pwm-cells = <1>;
+		clocks = <&topckgen CLK_TOP_DISP_PWM_SEL>,
+			 <&infracfg CLK_IFR_DISP_PWM>;
+		clock-names = "main", "mm";
+		assigned-clocks = <&topckgen CLK_TOP_DISP_PWM_SEL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_ULPOSC1_D8>;
+		status = "disabled";
+	};
+};

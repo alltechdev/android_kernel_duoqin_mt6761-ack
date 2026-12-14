@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Actual running MT6357 detector: pmic_vbus channel2, Type-C-owned bc12_active0.
+ * MT6371 bc12_sel1 delegates here; no internal MT6371 USBCHGEN substitution. */
+#include <dt-bindings/iio/adc/mediatek,mt6357-auxadc.h>
+
+&mt6357 {
+	mt6357_auxadc: auxadc {
+		compatible = "mediatek,mt6357-auxadc";
+		#io-channel-cells = <1>;
+	};
+
+	mt6357_charger_type: charger-type {
+		compatible = "mediatek,mt6357-charger-type";
+		io-channels = <&mt6357_auxadc MT6357_AUXADC_VCDT>;
+		io-channel-names = "pmic_vbus";
+		phys = <&usb_phy>;
+		phy-names = "usb";
+		bc12_active = <0>;
+	};
+
+	fuel-gauge {
+		compatible = "mediatek,mt6357-gauge";
+		io-channels = <&mt6357_auxadc MT6357_AUXADC_ISENSE>,
+			      <&mt6357_auxadc MT6357_AUXADC_BAT_TEMP>,
+			      <&mt6357_auxadc MT6357_AUXADC_VBIF>;
+		io-channel-names = "isense", "thermistor", "vbif";
+	};
+};

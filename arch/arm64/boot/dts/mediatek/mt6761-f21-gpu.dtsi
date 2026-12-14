@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* F21 Pro MT6761 resources from the stock device tree. */
+/ {
+	dvfsrc: dvfsrc@10012000 {
+		compatible = "mediatek,mt6761-dvfsrc";
+		reg = <0 0x10012000 0 0x1000>, <0 0x1022a000 0 0x2000>,
+		      <0 0x10228000 0 0x2000>;
+		reg-names = "dvfsrc", "dramc", "ddrphy";
+		#power-domain-cells = <0>;
+		status = "disabled";
+	};
+
+	gpufreq: gpu-frequency {
+		compatible = "mediatek,mt6761-gpufreq";
+		clocks = <&topckgen CLK_TOP_MFG_SEL>, <&clk26m>,
+			 <&topckgen CLK_TOP_MFGPLL>, <&apmixedsys CLK_APMIXED_MFGPLL>;
+		clock-names = "mux", "safe", "main", "pll";
+		nvmem-cells = <&devinfo_segment78>;
+		nvmem-cell-names = "segment";
+		power-domains = <&dvfsrc>, <&scpsys 4>;
+		power-domain-names = "vcore", "mfg";
+		#cooling-cells = <2>;
+		status = "disabled";
+	};
+
+	ged: ged {
+		compatible = "mediatek,ged";
+		panel = <&f21_panel>;
+		status = "disabled";
+	};
+
+	gpu: gpu@13000000 {
+		compatible = "mediatek,clark";
+		reg = <0 0x13000000 0 0x80000>;
+		interrupts = <GIC_SPI 203 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "RGX";
+		status = "disabled";
+	};
+};
+
+#ifdef F21_LK
+/* The Android board supplies the complete GPU power and display path. */
+&scpsys {
+	power-domain@4 {
+		status = "okay";
+	};
+
+	power-domain@6 {
+		status = "okay";
+	};
+
+	power-domain@7 {
+		status = "okay";
+	};
+};
+
+&dvfsrc {
+	status = "okay";
+};
+
+&gpufreq {
+	status = "okay";
+};
+
+&ged {
+	status = "okay";
+};
+
+&gpu {
+	status = "okay";
+};
+#endif

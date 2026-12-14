@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Seven exact running-DT controller/DMA/pad banks; child devices are separate.
+ * Bus5 MODE1 is independently confirmed by the rooted stock GPIO readback.
+ * No controller/peripheral hardware qualification is implied. */
+#include <dt-bindings/pinctrl/mt6761-pinfunc.h>
+/ {
+	aliases {
+		i2c0 = &i2c0;
+		i2c1 = &i2c1;
+		i2c2 = &i2c2;
+		i2c3 = &i2c3;
+		i2c4 = &i2c4;
+		i2c5 = &i2c5;
+		i2c6 = &i2c6;
+	};
+
+	i2c0: i2c@11007000 {
+		compatible = "mediatek,mt6761-i2c";
+		reg = <0 0x11007000 0 0x1000>,
+		      <0 0x11000080 0 0x80>,
+		      <0 0x10002a00 0 0x200>;
+		reg-names = "i2c", "dma", "pad-config";
+		interrupts = <GIC_SPI 28 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infracfg CLK_IFR_I2C_AP>, <&infracfg CLK_IFR_AP_DMA>;
+		clock-names = "main", "dma";
+		mediatek,controller-id = <0>;
+		clock-div = <5>;
+		clock-frequency = <300000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		mediatek,scl-pin = <0x53>;
+		mediatek,sda-pin = <0x52>;
+		mediatek,pad-drive-offset = <0x20>;
+		mediatek,pad-pull-offset = <0x50>;
+		mediatek,pad-resistance-offset = <0x70>;
+		mediatek,aed = <0x1a>;
+		mediatek,hs-only;
+		/* Six legacy diagnostic pin states remain explicit translation debt. */
+	};
+
+	i2c1: i2c@11008000 {
+		compatible = "mediatek,mt6761-i2c";
+		reg = <0 0x11008000 0 0x1000>,
+		      <0 0x11000100 0 0x80>,
+		      <0 0x10002a00 0 0x200>;
+		reg-names = "i2c", "dma", "pad-config";
+		interrupts = <GIC_SPI 29 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infracfg CLK_IFR_I2C_AP>, <&infracfg CLK_IFR_AP_DMA>;
+		clock-names = "main", "dma";
+		mediatek,controller-id = <1>;
+		clock-div = <5>;
+		clock-frequency = <400000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		mediatek,scl-pin = <0x54>;
+		mediatek,sda-pin = <0x51>;
+		mediatek,pad-drive-offset = <0x20>;
+		mediatek,pad-pull-offset = <0x50>;
+		mediatek,pad-resistance-offset = <0x70>;
+		mediatek,aed = <0x1a>;
+		mediatek,hs-only;
+	};
+
+	i2c2: i2c@11009000 {
+		compatible = "mediatek,mt6761-i2c";
+		reg = <0 0x11009000 0 0x1000>,
+		      <0 0x11000180 0 0x180>,
+		      <0 0x10002800 0 0x200>;
+		reg-names = "i2c", "dma", "pad-config";
+		interrupts = <GIC_SPI 30 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infracfg CLK_IFR_I2C_AP>, <&infracfg CLK_IFR_AP_DMA>;
+		clock-names = "main", "dma";
+		mediatek,controller-id = <2>;
+		clock-div = <5>;
+		clock-frequency = <400000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		mediatek,scl-pin = <0x67>;
+		mediatek,sda-pin = <0x68>;
+		mediatek,pad-drive-offset = <0x20>;
+		mediatek,pad-pull-offset = <0x60>;
+		mediatek,pad-resistance-offset = <0xa0>;
+		mediatek,aed = <0x1a>;
+		mediatek,channel-offset = <0x100>;
+		mediatek,ccu-offset = <0x200>;
+		mediatek,hs-only;
+	};
+
+	i2c3: i2c@1100f000 {
+		compatible = "mediatek,mt6761-i2c";
+		reg = <0 0x1100f000 0 0x1000>,
+		      <0 0x11000300 0 0x100>,
+		      <0 0x10002600 0 0x200>;
+		reg-names = "i2c", "dma", "pad-config";
+		interrupts = <GIC_SPI 31 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infracfg CLK_IFR_I2C_AP>, <&infracfg CLK_IFR_AP_DMA>;
+		clock-names = "main", "dma";
+		mediatek,controller-id = <3>;
+		clock-div = <5>;
+		clock-frequency = <400000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		mediatek,scl-pin = <0x32>;
+		mediatek,sda-pin = <0x33>;
+		mediatek,pad-drive-offset = <0x20>;
+		mediatek,pad-pull-offset = <0x90>;
+		mediatek,pad-resistance-offset = <0xb0>;
+		mediatek,aed = <0x1a>;
+		mediatek,channel-offset = <0x100>;
+		mediatek,hs-only;
+	};
+
+	i2c4: i2c@11011000 {
+		compatible = "mediatek,mt6761-i2c";
+		reg = <0 0x11011000 0 0x1000>,
+		      <0 0x11000400 0 0x180>,
+		      <0 0x10002800 0 0x200>;
+		reg-names = "i2c", "dma", "pad-config";
+		interrupts = <GIC_SPI 32 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infracfg CLK_IFR_I2C_AP>, <&infracfg CLK_IFR_AP_DMA>;
+		clock-names = "main", "dma";
+		mediatek,controller-id = <4>;
+		clock-div = <5>;
+		clock-frequency = <400000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		mediatek,scl-pin = <0x69>;
+		mediatek,sda-pin = <0x6a>;
+		mediatek,pad-drive-offset = <0x20>;
+		mediatek,pad-pull-offset = <0x60>;
+		mediatek,pad-resistance-offset = <0xa0>;
+		mediatek,aed = <0x1a>;
+		mediatek,channel-offset = <0x100>;
+		mediatek,ccu-offset = <0x200>;
+		mediatek,hs-only;
+	};
+
+	i2c5: i2c@11016000 {
+		compatible = "mediatek,mt6761-i2c";
+		reg = <0 0x11016000 0 0x1000>,
+		      <0 0x11000580 0 0x80>,
+		      <0 0x10002600 0 0x200>;
+		reg-names = "i2c", "dma", "pad-config";
+		interrupts = <GIC_SPI 74 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infracfg CLK_IFR_I2C_AP>, <&infracfg CLK_IFR_AP_DMA>;
+		clock-names = "main", "dma";
+		mediatek,controller-id = <5>;
+		clock-div = <5>;
+		clock-frequency = <3400000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		mediatek,scl-pin = <0x30>;
+		mediatek,sda-pin = <0x31>;
+		mediatek,pad-drive-offset = <0x20>;
+		mediatek,pad-pull-offset = <0x90>;
+		mediatek,pad-resistance-offset = <0xb0>;
+		mediatek,aed = <0x1a>;
+		mediatek,hs-only;
+		mediatek,use-push-pull;
+		pinctrl-names = "default";
+		pinctrl-0 = <&i2c5_pins>;
+	};
+
+	i2c6: i2c@1100d000 {
+		compatible = "mediatek,mt6761-i2c";
+		reg = <0 0x1100d000 0 0x1000>,
+		      <0 0x11000600 0 0x80>,
+		      <0 0x10002c00 0 0x200>;
+		reg-names = "i2c", "dma", "pad-config";
+		interrupts = <GIC_SPI 75 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infracfg CLK_IFR_I2C_AP>, <&infracfg CLK_IFR_AP_DMA>;
+		clock-names = "main", "dma";
+		mediatek,controller-id = <6>;
+		clock-div = <5>;
+		clock-frequency = <400000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		mediatek,scl-pin = <0xa1>;
+		mediatek,sda-pin = <0xa2>;
+		mediatek,pad-drive-offset = <0x20>;
+		mediatek,pad-pull-offset = <0x50>;
+		mediatek,pad-resistance-offset = <0x70>;
+		mediatek,aed = <0x1a>;
+		mediatek,channel-offset = <0x100>;
+		mediatek,ccu-offset = <0x200>;
+		mediatek,hs-only;
+	};
+};
+
+&pio {
+	i2c5_pins: i2c5-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO48__FUNC_SCL5>, <PINMUX_GPIO49__FUNC_SDA5>;
+			/* Preserve existing bias/drive/input settings; only reassert proven mux. */
+		};
+	};
+};

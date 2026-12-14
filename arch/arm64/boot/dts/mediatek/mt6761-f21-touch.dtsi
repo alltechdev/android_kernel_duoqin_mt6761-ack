@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* The panel follower controls touch startup and shutdown. */
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/mt6761-pinfunc.h>
+
+&pio {
+	f21_touch_pins: touch-pins {
+		pins-irq {
+			pinmux = <PINMUX_GPIO0__FUNC_GPIO0>;
+			input-enable;
+		};
+	};
+};
+
+&i2c0 {
+	touchscreen@40 {
+		compatible = "qin,f21-pro-gsl3680";
+		reg = <0x40>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&f21_touch_pins>;
+		interrupt-parent = <&pio>;
+		interrupts = <0 IRQ_TYPE_EDGE_RISING>;
+		reset-gpios = <&pio 174 GPIO_ACTIVE_LOW>;
+		vtouch-supply = <&mt6357_vldo28_reg>;
+		panel = <&f21_panel>;
+		status = "disabled";
+	};
+};

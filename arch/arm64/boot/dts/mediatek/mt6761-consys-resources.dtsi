@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Shared AP controllers for the F21 CONSYS consumer. Keep the positional
+ * LK register list intact. CONN power remains under SCPSYS domain 1.
+ */
+&consys {
+	mediatek,infracfg = <&infracfg>;
+	mediatek,spm = <&spm>;
+	mediatek,toprgu = <&toprgu>;
+};

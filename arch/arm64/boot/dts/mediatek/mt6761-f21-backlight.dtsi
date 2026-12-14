@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* The USB controller and Type-C port depend on this PMU.
+ * Keep BLED disabled until the complete display path is ready.
+ * The independent SoC PWM and required flashlight interfaces remain separate.
+ */
+#include "mt6761-f21-mt6371.dtsi"
+
+&mt6371 {
+	status = "okay";
+	mt6371_backlight: backlight {
+		compatible = "mediatek,mt6371-f21-backlight";
+		interrupt-parent = <&mt6371>;
+		interrupts = <118>;
+		interrupt-names = "bled_ocp";
+		mediatek,external-enable = <0>;
+		mediatek,channel-mask = <12>;
+		mediatek,linear-map = <1>;
+		mediatek,ovp-level = <3>;
+		mediatek,ocp-level = <2>;
+		mediatek,pwm-enable = <1>;
+		mediatek,pwm-sample = <2>;
+		mediatek,pwm-deglitch = <1>;
+		mediatek,pwm-hysteresis-enable = <1>;
+		mediatek,pwm-hysteresis = <0>;
+		mediatek,pwm-average-cycle = <0>;
+		mediatek,ramp-time = <3>;
+		mediatek,flash-ramp = <1>;
+		mediatek,maximum-code = <2047>;
+		mediatek,current-scale = <1>;
+		mediatek,pwm-filter-coefficient = <0>;
+		mediatek,pwm-filter-enable = <0>;
+		mediatek,current-mode = <0>;
+		status = "disabled";
+	};
+};

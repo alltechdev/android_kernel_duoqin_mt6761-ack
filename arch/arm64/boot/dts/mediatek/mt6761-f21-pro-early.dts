@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Qin F21 Pro early platform description, translated from measured running DT.
+ * Resource provenance: ../SOURCE.json and research/ack-port/running-resources.json.
+ * This is an intermediate diagnostic platform, not a feature-complete board DT.
+ */
+/dts-v1/;
+
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/clock/mt6761-clk.h>
+
+/ {
+	model = "Qin F21 Pro (MT6761V/WBB) early platform";
+	compatible = "qin,f21-pro", "mediatek,mt6761";
+	#address-cells = <2>;
+	#size-cells = <2>;
+	interrupt-parent = <&sysirq>;
+
+	aliases {
+		serial0 = &uart0;
+		serial1 = &uart1;
+	};
+
+	chosen {
+		stdout-path = "serial0:921600n8";
+	};
+
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0 0x40000000 0 0xc0000000>;
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0>;
+			enable-method = "psci";
+		};
+		cpu1: cpu@1 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <1>;
+			enable-method = "psci";
+		};
+		cpu2: cpu@2 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <2>;
+			enable-method = "psci";
+		};
+		cpu3: cpu@3 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <3>;
+			enable-method = "psci";
+		};
+
+		cpu-map {
+			cluster0 {
+				core0 { cpu = <&cpu0>; };
+				core1 { cpu = <&cpu1>; };
+				core2 { cpu = <&cpu2>; };
+				core3 { cpu = <&cpu3>; };
+			};
+		};
+	};
+
+	psci {
+		compatible = "arm,psci-1.0";
+		method = "smc";
+	};
+
+	gic: interrupt-controller@c000000 {
+		compatible = "arm,gic-v3";
+		#interrupt-cells = <3>;
+		#address-cells = <2>;
+		#size-cells = <2>;
+		interrupt-controller;
+		interrupt-parent = <&gic>;
+		reg = <0 0x0c000000 0 0x40000>,
+		      <0 0x0c080000 0 0x200000>;
+		interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	sysirq: interrupt-controller@10200a80 {
+		compatible = "mediatek,mt6577-sysirq";
+		interrupt-controller;
+		#interrupt-cells = <3>;
+		interrupt-parent = <&gic>;
+		reg = <0 0x10200a80 0 0x50>;
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_PPI 13 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_PPI 14 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_PPI 11 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_PPI 10 IRQ_TYPE_LEVEL_LOW>;
+		clock-frequency = <13000000>;
+	};
+
+	clk26m: clock-26m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <26000000>;
+		clock-output-names = "clk26m";
+	};
+	clk32k: clock-32k {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <32000>;
+		clock-output-names = "clk32k";
+	};
+
+	topckgen: clock-controller@10000000 {
+		compatible = "mediatek,mt6761-topckgen", "syscon";
+		reg = <0 0x10000000 0 0x1000>;
+		#clock-cells = <1>;
+	};
+	infracfg: clock-controller@10001000 {
+		compatible = "mediatek,mt6761-infracfg", "syscon";
+		reg = <0 0x10001000 0 0x1000>;
+		#clock-cells = <1>;
+	};
+	/* SPI 83 is also reported as secure FIQ 115. Resolve ownership before probe. */
+	toprgu: watchdog@10007000 {
+		compatible = "mediatek,mt6761-wdt", "mediatek,mt6589-wdt",
+			     "mediatek,toprgu", "syscon", "simple-mfd";
+		reg = <0 0x10007000 0 0x1000>;
+		interrupts = <GIC_SPI 83 IRQ_TYPE_NONE>;
+		mediatek,watchdog-irq-owner = "secure-firmware";
+		mediatek,dfd-timeout = <0xa0>;
+		#reset-cells = <1>;
+		status = "disabled";
+
+		reboot-mode {
+			compatible = "syscon-reboot-mode";
+			offset = <0x24>;
+			mask = <0xf>;
+			mode-charger = <1>;
+			mode-recovery = <2>;
+			mode-bootloader = <3>;
+			mode-dm-verity-dev-corrupt = <4>;
+			mode-kpoc = <5>;
+			mode-ddr-reserve = <6>;
+			mode-meta = <7>;
+			mode-rpmbpk = <8>;
+		};
+	};
+
+	apmixedsys: clock-controller@1000c000 {
+		compatible = "mediatek,mt6761-apmixedsys", "syscon";
+		reg = <0 0x1000c000 0 0xe00>;
+		#clock-cells = <1>;
+	};
+
+	uart0: serial@11020000 {
+		compatible = "mediatek,mt6761-uart", "mediatek,mt6577-uart";
+		reg = <0 0x11020000 0 0x1000>;
+		interrupts = <GIC_SPI 35 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&clk26m>, <&infracfg CLK_IFR_UART0>;
+		clock-names = "baud", "bus";
+	};
+	uart1: serial@11030000 {
+		compatible = "mediatek,mt6761-uart", "mediatek,mt6577-uart";
+		reg = <0 0x11030000 0 0x1000>;
+		interrupts = <GIC_SPI 36 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&clk26m>, <&infracfg CLK_IFR_UART1>;
+		clock-names = "baud", "bus";
+	};
+};
+
+#include "mt6761-f21-reservations.dtsi"
+#include "mt6761-f21-pinctrl.dtsi"
+
+#include "mt6761-f21-pmic.dtsi"
+
+#include "mt6761-f21-mmc.dtsi"
+
+#include "mt6761-f21-devinfo.dtsi"
+
+#include "mt6761-f21-usb.dtsi"
+
+#include "mt6761-f21-bc12.dtsi"
+
+#include "mt6761-f21-i2c.dtsi"
+
+#include "mt6761-f21-spi.dtsi"
+
+#include "mt6761-f21-disp-pwm.dtsi"
+
+#include "mt6761-f21-keys.dtsi"
+
+#include "mt6761-f21-backlight.dtsi"
+#include "mt6761-f21-controller.dtsi"
+
+#include "mt6761-f21-dsi-phy.dtsi"
+
+#include "mt6761-f21-display.dtsi"
+
+#include "mt6761-f21-m4u.dtsi"
+
+#include "mt6761-f21-rsz.dtsi"
+#include "mt6761-f21-scanout.dtsi"
+
+#include "mt6761-f21-mutex.dtsi"
+#include "mt6761-f21-gpu.dtsi"

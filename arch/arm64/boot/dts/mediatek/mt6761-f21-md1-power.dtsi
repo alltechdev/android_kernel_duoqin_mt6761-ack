@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/* Attach both domains by name. MD1 must remain gated until the HIF is ready. */
+&mddriver {
+	power-domains = <&dvfsrc>, <&scpsys 0>;
+	power-domain-names = "vcore", "md1";
+	mediatek,spm = <&spm>;
+};

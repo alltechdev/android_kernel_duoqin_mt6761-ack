@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Exact measured provider/cell resources; values come only from boot firmware. */
+/ {
+	devinfo: efuse@11c50000 {
+		compatible = "mediatek,devinfo";
+		reg = <0 0x11c50000 0 0x10000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		devinfo_segment78: segment@78 {
+			reg = <0x78 4>;
+		};
+		devinfo_segment1c: segment@1c {
+			reg = <0x1c 4>;
+		};
+		devinfo_segment190: segment@190 {
+			reg = <0x190 12>;
+		};
+		efuse_analog7: efuse-analog7@1ac {
+			reg = <0x1ac 4>;
+		};
+	};
+};

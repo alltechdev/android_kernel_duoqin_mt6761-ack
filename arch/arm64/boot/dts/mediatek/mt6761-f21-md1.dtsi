@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Copyright (c) 2019 MediaTek Inc.
+ * Adapted from the F21 Pro 4.19 mt6761.dts modem node.
+ */
+#include <dt-bindings/clock/mt6761-clk.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/ {
+	/* LK locates /mddriver by name and adds ccci,modem_info_v2. */
+	mddriver: mddriver@10014000 {
+		compatible = "mediatek,mddriver", "mediatek,mddriver-mt6761";
+		reg = <0 0x10014000 0 0x1000>, /* CLDMA AO */
+		      <0 0x1021b000 0 0x1000>, /* CLDMA PDN */
+		      <0 0x10209000 0 0x1000>, /* AP CCIF */
+		      <0 0x1020a000 0 0x1000>, /* MD CCIF */
+		      <0 0x20000024 0 0x4>,    /* MD_BOOT_VECTOR_EN */
+		      <0 0x200f0100 0 0x300>,  /* AP view of MD RGU */
+		      <0 0x20140000 0 0x1000>, /* MDTOP PLLMIXED */
+		      <0 0x20150000 0 0x1000>; /* MDTOP CLKSW */
+		reg-names = "cldma-ao", "cldma-pdn", "ap-ccif", "md-ccif",
+			    "md-boot", "md-rgu", "md-pll", "md-clksw";
+		interrupt-names = "cldma", "ccif0", "ccif1", "md-wdt";
+		clocks = <&infracfg CLK_IFR_CLDMA_BCLK>,
+			 <&infracfg CLK_IFR_CCIF_AP>,
+			 <&infracfg CLK_IFR_CCIF_MD>,
+			 <&infracfg CLK_IFR_CCIF1_AP>,
+			 <&infracfg CLK_IFR_CCIF1_MD>,
+			 <&infracfg CLK_IFR_CCIF2_AP>,
+			 <&infracfg CLK_IFR_CCIF2_MD>;
+		clock-names = "infra-cldma-bclk", "infra-ccif-ap",
+			      "infra-ccif-md", "infra-ccif1-ap",
+			      "infra-ccif1-md", "infra-ccif2-ap",
+			      "infra-ccif2-md";
+		io-channels = <&auxadc 2>;
+		io-channel-names = "md-channel";
+		vmodem-supply = <&mt6357_vmodem_reg>;
+		vcore-supply = <&mt6357_vcore_reg>;
+		mediatek,infracfg = <&infracfg>;
+		mediatek,topckgen = <&topckgen>;
+		mediatek,apmixedsys = <&apmixedsys>;
+		interrupts = <GIC_SPI 109 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 92 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 93 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 205 IRQ_TYPE_EDGE_FALLING>;
+		mediatek,mdhif_type = <3>; /* CLDMA and CCIF */
+		mediatek,md_id = <0>;
+		mediatek,ap_plat_info = <6761>;
+		mediatek,md_generation = <6293>;
+		mediatek,offset_apon_md1 = <0x1c24>;
+		mediatek,cldma_capability = <6>;
+	};
+};
+
+&scpsys {
+	power-domain@0 {
+		reg = <0>;
+	};
+
+	power-domain@1 {
+		reg = <1>;
+	};
+};

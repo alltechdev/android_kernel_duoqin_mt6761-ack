@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* F21 4.19 CONSYS_IF_PINMUX_01/02: GPIO113..121 switch between modes 1 and 0. */
+#include <dt-bindings/pinctrl/mt6761-pinfunc.h>
+
+&pio {
+	consys_if_on: consys-if-on {
+		pins {
+			pinmux = <PINMUX_GPIO113__FUNC_CONN_TOP_CLK>,
+				 <PINMUX_GPIO114__FUNC_CONN_TOP_DATA>,
+				 <PINMUX_GPIO115__FUNC_CONN_BT_CLK>,
+				 <PINMUX_GPIO116__FUNC_CONN_BT_DATA>,
+				 <PINMUX_GPIO117__FUNC_CONN_WF_CTRL0>,
+				 <PINMUX_GPIO118__FUNC_CONN_WF_CTRL1>,
+				 <PINMUX_GPIO119__FUNC_CONN_WF_CTRL2>,
+				 <PINMUX_GPIO120__FUNC_CONN_WB_PTA>,
+				 <PINMUX_GPIO121__FUNC_CONN_HRST_B>;
+		};
+	};
+
+	consys_if_off: consys-if-off {
+		pins {
+			pinmux = <PINMUX_GPIO113__FUNC_GPIO113>,
+				 <PINMUX_GPIO114__FUNC_GPIO114>,
+				 <PINMUX_GPIO115__FUNC_GPIO115>,
+				 <PINMUX_GPIO116__FUNC_GPIO116>,
+				 <PINMUX_GPIO117__FUNC_GPIO117>,
+				 <PINMUX_GPIO118__FUNC_GPIO118>,
+				 <PINMUX_GPIO119__FUNC_GPIO119>,
+				 <PINMUX_GPIO120__FUNC_GPIO120>,
+				 <PINMUX_GPIO121__FUNC_GPIO121>;
+		};
+	};
+};
+
+&consys {
+	/delete-property/ power-domains;
+	mediatek,pwrap = <&pwrap>;
+	ranges;
+
+	/* No compatible or driver. The parent attaches a virtual genpd device
+	 * by ID so platform probe cannot power CONN before reset and rails.
+	 */
+	power-sequencer@180b3000 {
+		reg = <0 0x180b3000 0 0x100>;
+		pinctrl-names = "conn-on", "conn-off";
+		pinctrl-0 = <&consys_if_on>;
+		pinctrl-1 = <&consys_if_off>;
+		power-domains = <&scpsys 1>;
+	};
+};

@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <dt-bindings/pinctrl/mt6761-pinfunc.h>
+
+/ {
+	sound {
+		compatible = "qin,f21-pro-mt6357-sound";
+		mediatek,platform = <&audgpio>;
+		mediatek,audio-codec = <&audio_codec>;
+		aux-devs = <&f21_amp>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&f21_mtkaif_clocks>;
+	};
+};
+
+&pio {
+	/*
+	 * The stock SCP shares the clock pin. Keep CLK and SYNC muxed to
+	 * MTKAIF across stream transitions. DAPM switches only the data pins.
+	 */
+	f21_mtkaif_clocks: mtkaif-clock-pins {
+		pins {
+			pinmux = <PINMUX_GPIO136__FUNC_AUD_CLK_MOSI>,
+				 <PINMUX_GPIO137__FUNC_AUD_SYNC_MOSI>,
+				 <PINMUX_GPIO140__FUNC_AUD_CLK_MISO>,
+				 <PINMUX_GPIO141__FUNC_AUD_SYNC_MISO>;
+		};
+	};
+};
+
+&mt6357 {
+	mediatek,micbias0-microvolt = <1900000>;
+	mediatek,micbias1-microvolt = <2600000>;
+
+	audio_codec: audio-codec {
+		compatible = "mediatek,mt6357-sound";
+		vaud28-supply = <&mt6357_vaud28_reg>;
+		#sound-dai-cells = <0>;
+	};
+};

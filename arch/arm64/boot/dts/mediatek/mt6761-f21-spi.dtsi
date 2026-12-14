@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Qin F21 Pro consumer infrared transmitter. */
+#include <dt-bindings/pinctrl/mt6761-pinfunc.h>
+
+/ {
+	aliases {
+		spi3 = &spi3;
+	};
+
+	spi3: spi@11013000 {
+		compatible = "mediatek,mt6765-spi";
+		reg = <0 0x11013000 0 0x1000>;
+		interrupts = <GIC_SPI 73 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&topckgen CLK_TOP_SYSPLL3_D2>,
+			 <&topckgen CLK_TOP_SPI_SEL>,
+			 <&infracfg CLK_IFR_SPI3>;
+		clock-names = "parent-clk", "sel-clk", "spi-clk";
+		mediatek,pad-select = <0>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&spi3_ir_pins>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		infrared@0 {
+			compatible = "qin,f21-pro-ir";
+			reg = <0>;
+			spi-max-frequency = <19200000>;
+			ir-supply = <&mt6357_vcn33_wifi_reg>;
+		};
+	};
+};
+
+&pio {
+	spi3_ir_pins: spi3-ir-pins {
+		pins-mosi {
+			/* GPIO21, 22 and 24 are in mode 3 on the running F21. */
+			pinmux = <PINMUX_GPIO23__FUNC_SPI3_MO>;
+		};
+	};
+};

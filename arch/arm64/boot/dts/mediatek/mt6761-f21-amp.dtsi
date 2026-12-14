@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Select the ACF by register ID at the one physical address. */
+&i2c3 {
+	f21_amp: amplifier@58 {
+		compatible = "qin,f21-pro-aw87xxx";
+		reg = <0x58>;
+		/* Probe reads ID only. Playback requires the ALSA switch. */
+		status = "okay";
+	};
+};

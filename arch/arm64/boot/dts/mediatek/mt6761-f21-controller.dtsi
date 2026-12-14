@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Pair with the early platform and the full MT6371 draft. Resource 1
+ * of the original usb0 belongs to usb_phy. The Type-C connector is the
+ * TCPM child of the actual PMU. There is only one physical connector.
+ */
+/ {
+	f21_musb: usb@11200000 {
+		compatible = "mediatek,mt6761-musb";
+		reg = <0 0x11200000 0 0x10000>;
+		interrupts = <GIC_SPI 17 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "mc";
+		clocks = <&infracfg CLK_IFR_ICUSB>,
+			 <&topckgen CLK_TOP_USB_TOP_SEL>,
+			 <&topckgen CLK_TOP_UNIVPLL3_D4>;
+		clock-names = "main", "mcu", "univpll";
+		phys = <&usb_phy>;
+		phy-names = "usb";
+		charger = <&mt6371_charger>;
+		dr_mode = "otg";
+		usb-role-switch;
+
+		port {
+			f21_musb_ep: endpoint {
+				remote-endpoint = <&f21_connector_usb2_ep>;
+			};
+		};
+	};
+};
+
+&f21_usb_connector {
+	port {
+		f21_connector_usb2_ep: endpoint {
+			remote-endpoint = <&f21_musb_ep>;
+		};
+	};
+};

@@ -47,6 +47,8 @@ struct mt6761_md1_ports {
 	struct md1_port monitor;
 	struct mutex config_lock;
 	u32 user_boot_mode;
+	u32 sim_type;
+	u16 system_seq;
 	u16 ipc_seq;
 	bool ipc_ready;
 	int ipc_timezone;
@@ -337,6 +339,11 @@ int mt6761_md1_ports_frame(void *data, u32 queue, const u8 *frame, u32 bytes)
 	u8 rx;
 
 	lockdep_assert_held(&p->ctrl->lock);
+	/* MD may publish the type before the AP finishes the handshake. */
+	if (md1_sim_reply(queue, frame, bytes)) {
+		WRITE_ONCE(p->sim_type, get_unaligned_le32(frame + 12));
+		return 0;
+	}
 	index = md1_route_rx(queue, frame, bytes,
 			     p->ctrl->power.shmem->state == MD1_SM_EXCEPTION);
 	if (index < 0)
@@ -394,6 +401,8 @@ void mt6761_md1_ports_flush(void *data)
 
 	mt6761_idc_ready(MT6761_IDC_MD, p, false);
 	p->ipc_seq = 0;
+	p->system_seq = 0;
+	WRITE_ONCE(p->sim_type, MD1_SIM_UNKNOWN);
 	WRITE_ONCE(p->ipc_ready, false);
 	atomic_inc(&p->generation);
 	for (i = 0; i < MD1_PORT_COUNT; i++) {
@@ -740,6 +749,41 @@ static int md1_send_time(struct md1_port *port, int zone)
 	return ret;
 }
 
+/* CCCI_SYSTEM_TX is queue 0 and is only available after the HS2 handshake.
+ * A successful send enables reports. Only a modem reply changes sim_type.
+ */
+static int md1_enable_sim_reports(struct mt6761_md1_ports *p, u32 value)
+{
+	int generation = atomic_read(&p->generation);
+	u8 frame[MD1_PORT_HDR];
+	int retries = 100, ret;
+
+	for (;;) {
+		down_read(&p->access);
+		if (p->dead) {
+			up_read(&p->access);
+			return -ENODEV;
+		}
+		mutex_lock(&p->ctrl->lock);
+		ret = -ESHUTDOWN;
+		if (generation == atomic_read(&p->generation) &&
+		    p->ctrl->power.shmem->state == MD1_SM_READY) {
+			md1_sim_request(frame, p->system_seq, value);
+			ret = mt6761_md1_controller_tx_locked(p->ctrl, 0, frame, sizeof(frame));
+			if (!ret)
+				p->system_seq++;
+		}
+		mutex_unlock(&p->ctrl->lock);
+		up_read(&p->access);
+		if (ret != -ENOSPC && ret != -EBUSY && ret != -EAGAIN)
+			return ret;
+		if (!retries--)
+			return -EAGAIN;
+		if (msleep_interruptible(5))
+			return -ERESTARTSYS;
+	}
+}
+
 static long md1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct md1_port *port = file->private_data;
@@ -809,6 +853,12 @@ static long md1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	}
 	case _IOW('C', 23, unsigned int):
 		return md1_sim_update(p, ptr, false);
+	case _IOR('C', 26, unsigned int):
+		return put_user(READ_ONCE(p->sim_type), (u32 __user *)ptr);
+	case _IOW('C', 27, unsigned int):
+		if (get_user(state, (u32 __user *)ptr))
+			return -EFAULT;
+		return md1_enable_sim_reports(p, state);
 	case _IOW('C', 38, unsigned int):
 		return md1_sim_update(p, ptr, true);
 	case _IOR('C', 24, unsigned int):
@@ -942,6 +992,7 @@ struct mt6761_md1_ports *mt6761_md1_ports_alloc(struct device *dev,
 	kref_init(&p->refs);
 	init_rwsem(&p->access);
 	p->ctrl = c;
+	p->sim_type = MD1_SIM_UNKNOWN;
 	p->dev = dev;
 	INIT_LIST_HEAD(&p->subscribers);
 	mutex_init(&p->config_lock);

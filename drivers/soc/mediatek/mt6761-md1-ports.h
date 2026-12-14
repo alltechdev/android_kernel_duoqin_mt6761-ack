@@ -22,6 +22,28 @@
 #define MD1_PORT_FS	14
 #define MD1_PORT_RPC	32
 
+/* MTK mtk_ccci_common.h MD_SIM_TYPE and eccci/port/port_sysmsg.c. */
+#define MD1_SYS_RX	2
+#define MD1_SYS_TX	3
+#define MD1_SIM_TYPE	0x107
+#define MD1_SIM_UNKNOWN	0xeeeeeeeeU
+
+static inline bool md1_sim_reply(u32 queue, const u8 *frame, u32 bytes)
+{
+	return !queue && frame && bytes == MD1_PORT_HDR &&
+		get_unaligned_le16(frame + 8) == MD1_SYS_RX &&
+		get_unaligned_le32(frame + 4) == MD1_SIM_TYPE;
+}
+
+static inline void md1_sim_request(u8 *frame, u16 seq, u32 value)
+{
+	put_unaligned_le32(0xffffffff, frame);
+	put_unaligned_le32(MD1_SIM_TYPE, frame + 4);
+	put_unaligned_le16(MD1_SYS_TX, frame + 8);
+	put_unaligned_le16(0x8000 | seq, frame + 10);
+	put_unaligned_le32(value, frame + 12);
+}
+
 #define MD1_PORT_IPC	34
 #define MD1_IPC_ILM	24U
 #define MD1_IPC_AP	0x80000000U

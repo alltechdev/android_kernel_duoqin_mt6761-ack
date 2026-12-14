@@ -11,6 +11,7 @@
 #include <crypto/sha2.h>
 #include <linux/crc32.h>
 #include <linux/delay.h>
+#include <linux/device.h>
 #include <linux/firmware.h>
 #include <linux/hex.h>
 #include <linux/io.h>
@@ -139,9 +140,15 @@ static void n9_rx(void *ctx, bool event, const void *frame, size_t len)
 	const u8 *pkt = frame;
 
 	/* 16-byte RX descriptor, 8-byte INIT_WIFI_EVENT, 4-byte result. */
-	if (!event || x->ack || len != 28 || pkt[20] != 1 || pkt[21] != *x->seq)
+	if (!event || x->ack || len != 28 || pkt[20] != 1 || pkt[21] != *x->seq) {
+#ifdef __KERNEL__
+		dev_err_ratelimited(x->pdma->hif->dev,
+				    "N9 event %d duplicate %d size %zu id %d seq %d expected %u\n",
+				    event, x->ack, len, event && len > 20 ? pkt[20] : -1,
+				    event && len > 21 ? pkt[21] : -1, *x->seq);
+#endif
 		x->error = -EPROTO;
-	else if (pkt[24])
+	} else if (pkt[24])
 		x->error = -EREMOTEIO;
 	else
 		x->ack = true;
@@ -151,10 +158,16 @@ static void n9_done(void *ctx, enum mt6761_wifi_ring_id ring, u16 slot)
 {
 	struct n9_transfer *x = ctx;
 
-	if (ring != MT6761_TX_FWDL || slot != x->slot || x->done)
+	if (ring != MT6761_TX_FWDL || slot != x->slot || x->done) {
+#ifdef __KERNEL__
+		dev_err_ratelimited(x->pdma->hif->dev,
+				    "N9 completion ring %u slot %u expected %u duplicate %d\n",
+				    ring, slot, x->slot, x->done);
+#endif
 		x->error = -EPROTO;
-	else
+	} else {
 		x->done = true;
+	}
 }
 
 static void n9_recovery(void *ctx, u32 status)

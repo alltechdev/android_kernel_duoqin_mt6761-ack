@@ -9,6 +9,7 @@
 #ifdef __KERNEL__
 #include <crypto/sha2.h>
 #include <linux/delay.h>
+#include <linux/device.h>
 #include <linux/errno.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
@@ -76,6 +77,11 @@ bool mt6761_wmt_wifi_packet(struct mt6761_wmt_wifi *w, u8 channel,
 	if (w->opcode && w->opcode == data[1]) {
 		if (len < 5 || len > sizeof(w->event) || data[0] != 2 ||
 		    get_unaligned_le16(data + 2) != len - 4) {
+#ifdef __KERNEL__
+			dev_err_ratelimited(w->link->power.res.dev,
+					    "WMT opcode %#x invalid reply length %u\n",
+					    w->opcode, len);
+#endif
 			w->fault = -EPROTO;
 		} else {
 			memcpy(w->event, data, len);
@@ -127,9 +133,14 @@ static int wifi_expect(struct mt6761_wmt_wifi *w, const u8 *cmd, unsigned int le
 
 	if (ret)
 		return ret;
-	if (echo < 0)
-		return w->size == 5 ? 0 : -EPROTO;
-	return w->size == 6 && w->event[5] == echo ? 0 : -EPROTO;
+	if (echo < 0 ? w->size == 5 : w->size == 6 && w->event[5] == echo)
+		return 0;
+#ifdef __KERNEL__
+	dev_err(w->link->power.res.dev, "WMT opcode %#x reply size %u expected echo %d match %d\n",
+		cmd[1], (unsigned int)w->size, echo,
+		echo >= 0 && w->size > 5 && w->event[5] == echo);
+#endif
+	return -EPROTO;
 }
 
 /* 02 14 [X+14] 00 03 [X] [BT bytes] [8] [Wi-Fi EMI offset] [Wi-Fi length].

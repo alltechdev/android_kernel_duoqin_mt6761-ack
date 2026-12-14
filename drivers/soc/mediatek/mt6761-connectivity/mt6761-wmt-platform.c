@@ -273,6 +273,7 @@ static int f21_start(struct f21_conn *c)
 	const struct mt6761_stp_client client = {
 		.context = c, .packet = f21_packet, .fault = f21_fault, .writable = f21_writable,
 	};
+	const char *stage = "RF calibration";
 	int ret, cleanup;
 
 	lockdep_assert_held(&c->lock);
@@ -290,18 +291,22 @@ static int f21_start(struct f21_conn *c)
 	}
 	dev_info(dev, "WMT patch accepted, full STP negotiated\n");
 	ret = mt6761_wmt_wifi_calibrate(&c->wifi);
-	if (!ret)
+	if (!ret) {
+		stage = "AXI enable";
 		ret = mt6761_wmt_wifi_set(&c->wifi, true, f21_axi, c);
+	}
 	/*
 	 * Commit the WMT function vote before arming DMA. On download
 	 * failure the normal off transition can then veto power removal
 	 * if PDMA cannot be stopped or the IRQ cannot be released.
 	 */
-	if (!ret)
+	if (!ret) {
+		stage = "N9 download";
 		ret = f21_download(c);
+	}
 	if (ret) {
 		cleanup = f21_stop(c);
-		dev_err(dev, "RF/AXI/N9 startup failed: %d, unwind %d\n", ret, cleanup);
+		dev_err(dev, "%s failed: %d, unwind %d\n", stage, ret, cleanup);
 	} else {
 		dev_info(dev, "RF calibrated, N9 ready, backup status %d\n",
 			 c->wifi.backup_error);

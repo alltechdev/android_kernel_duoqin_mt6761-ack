@@ -1,0 +1,413 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (C) 2016-2019 MediaTek Inc.
+ * MD6293 userspace ABI adapted from F21 Pro 4.19
+ * 032680ae0e12609682d8338738559392d79cbb1b, drivers/misc/mediatek/eccci/
+ * port/{port_char,port_rpc,port_proxy}.c and fsm/{ccci_fsm,ccci_fsm_ioctl}.c.
+ */
+#include <linux/compat.h>
+#include <linux/delay.h>
+#include <linux/kref.h>
+#include <linux/miscdevice.h>
+#include <linux/module.h>
+#include <linux/poll.h>
+#include <linux/skbuff.h>
+#include <linux/uaccess.h>
+
+#include "mt6761-md1-controller.h"
+#include "mt6761-md1-ports.h"
+
+struct md1_port {
+	struct miscdevice misc;
+	struct mt6761_md1_ports *ports;
+	const struct mt6761_md1_route *route;
+	struct sk_buff_head rx;
+	struct mutex reader;
+	wait_queue_head_t wait;
+	atomic_t opened;
+	u16 seq;
+	bool header;
+};
+
+struct mt6761_md1_ports {
+	struct kref refs;
+	struct rw_semaphore access;
+	struct mt6761_md1_controller *ctrl;
+	struct device *dev;
+	struct md1_port port[MD1_PORT_COUNT];
+	unsigned int registered;
+	atomic_t generation;
+	bool dead;
+};
+
+static void md1_free(struct kref *ref)
+{
+	struct mt6761_md1_ports *p = container_of(ref, struct mt6761_md1_ports, refs);
+	int i;
+
+	for (i = 0; i < MD1_PORT_COUNT; i++)
+		skb_queue_purge(&p->port[i].rx);
+	kfree(p);
+}
+
+static void md1_put(void *data)
+{
+	struct mt6761_md1_ports *p = data;
+
+	kref_put(&p->refs, md1_free);
+}
+
+static int md1_open(struct inode *inode, struct file *file)
+{
+	struct md1_port *port = container_of(file->private_data, struct md1_port, misc);
+
+	if (READ_ONCE(port->ports->dead))
+		return -ENODEV;
+	if (atomic_cmpxchg(&port->opened, 0, 1))
+		return -EBUSY;
+	kref_get(&port->ports->refs);
+	file->private_data = port;
+	return nonseekable_open(inode, file);
+}
+
+static void md1_resume(struct md1_port *port)
+{
+	struct mt6761_md1_ports *p = port->ports;
+
+	down_read(&p->access);
+	if (!p->dead) {
+		mt6761_md1_controller_resume_rx(p->ctrl, port->route->queue);
+		if (port->route->exception < 7)
+			mt6761_md1_controller_resume_rx(p->ctrl, port->route->exception);
+	}
+	up_read(&p->access);
+}
+
+static int md1_release(struct inode *inode, struct file *file)
+{
+	struct md1_port *port = file->private_data;
+
+	skb_queue_purge(&port->rx);
+	atomic_set(&port->opened, 0);
+	md1_resume(port);
+	md1_put(port->ports);
+	return 0;
+}
+
+int mt6761_md1_ports_frame(void *data, u32 queue, const u8 *frame, u32 bytes)
+{
+	struct mt6761_md1_ports *p = data;
+	struct md1_port *port;
+	struct sk_buff *skb;
+	int index;
+	u8 rx;
+
+	lockdep_assert_held(&p->ctrl->lock);
+	index = md1_route_rx(queue, frame, bytes,
+			     p->ctrl->power.shmem->state == MD1_SM_EXCEPTION);
+	if (index < 0)
+		return index;
+	port = &p->port[index];
+	rx = port->route->rx;
+	if (!atomic_read(&port->opened) && rx != 4 && rx != 10 &&
+	    !md1_boot_port(port->route))
+		return 0;
+	if (READ_ONCE(port->header)) {
+		if (get_unaligned_le32(frame) == 0xffffffff)
+			bytes = MD1_PORT_HDR;
+	} else {
+		frame += MD1_PORT_HDR;
+		bytes -= MD1_PORT_HDR;
+	}
+	if (!bytes)
+		return 0;
+	if (skb_queue_len(&port->rx) >= (rx == MD1_PORT_RPC ? 16 : 32))
+		return -ENOBUFS;
+	skb = alloc_skb(bytes, GFP_KERNEL);
+	if (!skb)
+		return -ENOMEM;
+	skb_put_data(skb, frame, bytes);
+	skb_queue_tail(&port->rx, skb);
+	wake_up_interruptible(&port->wait);
+	return 0;
+}
+
+void mt6761_md1_ports_flush(void *data)
+{
+	struct mt6761_md1_ports *p = data;
+	int i;
+
+	atomic_inc(&p->generation);
+	for (i = 0; i < MD1_PORT_COUNT; i++) {
+		struct md1_port *port = &p->port[i];
+
+		port->seq = 0;
+		skb_queue_purge(&port->rx);
+		wake_up_interruptible(&port->wait);
+	}
+}
+
+static ssize_t md1_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
+{
+	struct md1_port *port = file->private_data;
+	struct mt6761_md1_ports *p = port->ports;
+	int generation = atomic_read(&p->generation);
+	struct sk_buff *skb;
+	int ret;
+
+	if (!count)
+		return 0;
+	if (!port->route->rx)
+		return -EOPNOTSUPP;
+	if (mutex_lock_interruptible(&port->reader))
+		return -ERESTARTSYS;
+	for (;;) {
+		ret = -EIO;
+		if (READ_ONCE(p->dead) || generation != atomic_read(&p->generation))
+			goto out;
+		spin_lock_bh(&port->rx.lock);
+		skb = skb_peek(&port->rx);
+		if (skb)
+			skb_get(skb);
+		spin_unlock_bh(&port->rx.lock);
+		if (skb)
+			break;
+		ret = -EAGAIN;
+		if (file->f_flags & O_NONBLOCK)
+			goto out;
+		ret = wait_event_interruptible(port->wait, READ_ONCE(p->dead) ||
+					       generation != atomic_read(&p->generation) ||
+					       !skb_queue_empty_lockless(&port->rx));
+		if (ret)
+			goto out;
+	}
+	/* Flush can purge the queue while userspace faults in its buffer. */
+	count = min_t(size_t, count, skb->len);
+	ret = -EFAULT;
+	if (!copy_to_user(buf, skb->data, count)) {
+		ret = -EIO;
+		spin_lock_bh(&port->rx.lock);
+		if (skb == skb_peek(&port->rx)) {
+			ret = count;
+			skb_pull(skb, count);
+			if (!skb->len) {
+				__skb_unlink(skb, &port->rx);
+				consume_skb(skb);
+			}
+		}
+		spin_unlock_bh(&port->rx.lock);
+		if (ret > 0 && !skb->len)
+			md1_resume(port);
+	}
+	consume_skb(skb);
+out:
+	mutex_unlock(&port->reader);
+	return ret;
+}
+
+static int md1_send_locked(struct md1_port *port, u8 *frame, u32 bytes, bool header)
+{
+	struct mt6761_md1_controller *c = port->ports->ctrl;
+	const struct mt6761_md1_route *r = port->route;
+	int state = c->power.shmem->state;
+	u8 queue = state == MD1_SM_EXCEPTION ? r->exception : r->queue;
+	int ret;
+
+	if (!c->active || queue >= 7 || (state != MD1_SM_READY && state != MD1_SM_EXCEPTION &&
+					 (state != MD1_SM_WAIT_HS2 || !md1_boot_port(r))))
+		return -ESHUTDOWN;
+	md1_port_encode(r, frame, bytes, header, port->seq, state == MD1_SM_WAIT_HS2);
+	ret = mt6761_md1_controller_tx_locked(c, queue, frame, bytes);
+	if (!ret)
+		port->seq++;
+	return ret;
+}
+
+/* Kernel and userspace share one RPC TX channel and sequence counter. */
+int mt6761_md1_ports_rpc_tx_locked(struct mt6761_md1_ports *p, u8 *frame, u32 bytes)
+{
+	lockdep_assert_held(&p->ctrl->lock);
+	if (!frame || bytes < 24 || bytes > MD1_PORT_MAX)
+		return -EINVAL;
+	return md1_send_locked(&p->port[19], frame, bytes, true);
+}
+
+static ssize_t md1_write(struct file *file, const char __user *buf, size_t count, loff_t *pos)
+{
+	struct md1_port *port = file->private_data;
+	struct mt6761_md1_ports *p = port->ports;
+	int generation = atomic_read(&p->generation);
+	bool header = READ_ONCE(port->header);
+	u32 offset = header ? 0 : MD1_PORT_HDR;
+	int len, ret, retries = 100;
+	u8 *frame;
+
+	if (!count)
+		return 0;
+	len = md1_port_count(port->route, header, count);
+	if (len < 0)
+		return len;
+	frame = kmalloc(len + offset, GFP_KERNEL);
+	if (!frame)
+		return -ENOMEM;
+	ret = -EFAULT;
+	if (copy_from_user(frame + offset, buf, len))
+		goto out;
+	for (;;) {
+		down_read(&p->access);
+		ret = -ENODEV;
+		if (!p->dead) {
+			mutex_lock(&p->ctrl->lock);
+			ret = generation == atomic_read(&p->generation) ?
+				md1_send_locked(port, frame, len + offset, header) : -ESHUTDOWN;
+			mutex_unlock(&p->ctrl->lock);
+		}
+		up_read(&p->access);
+		if (ret != -ENOSPC && ret != -EBUSY && ret != -EAGAIN)
+			break;
+		ret = -EAGAIN;
+		if ((file->f_flags & O_NONBLOCK) || !retries--)
+			break;
+		if (msleep_interruptible(5)) {
+			ret = -ERESTARTSYS;
+			break;
+		}
+	}
+out:
+	kfree(frame);
+	return ret ?: len;
+}
+
+static __poll_t md1_poll(struct file *file, poll_table *wait)
+{
+	struct md1_port *port = file->private_data;
+	__poll_t mask = 0;
+
+	poll_wait(file, &port->wait, wait);
+	if (READ_ONCE(port->ports->dead))
+		return EPOLLHUP | EPOLLERR;
+	if (!skb_queue_empty_lockless(&port->rx))
+		mask |= EPOLLIN | EPOLLRDNORM;
+	if (port->route->tx)
+		mask |= EPOLLOUT | EPOLLWRNORM;
+	return mask;
+}
+
+static long md1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct md1_port *port = file->private_data;
+	struct mt6761_md1_ports *p = port->ports;
+	void __user *ptr = (void __user *)arg;
+	u32 state = 0;
+
+	if (READ_ONCE(p->dead))
+		return -ENODEV;
+	switch (cmd) {
+	case _IO('C', 112):
+	case _IO('C', 113):
+		WRITE_ONCE(port->header, cmd == _IO('C', 112));
+		return 0;
+	case _IOR('C', 42, char[16]):
+		return copy_to_user(ptr, "6293", 5) ? -EFAULT : 0;
+	case _IOR('C', 1, unsigned int):
+		down_read(&p->access);
+		if (!p->dead) {
+			mutex_lock(&p->ctrl->lock);
+			switch (p->ctrl->power.shmem->state) {
+			case MD1_SM_WAIT_HS1:
+			case MD1_SM_WAIT_HS2:
+				state = 1;
+				break;
+			case MD1_SM_READY:
+				state = 2;
+				break;
+			case MD1_SM_EXCEPTION:
+				state = 3;
+				break;
+			default:
+				break;
+			}
+			mutex_unlock(&p->ctrl->lock);
+		}
+		up_read(&p->access);
+		return copy_to_user(ptr, &state, sizeof(state)) ? -EFAULT : 0;
+	default:
+		return -ENOTTY;
+	}
+}
+
+static const struct file_operations md1_port_ops = {
+	.owner = THIS_MODULE,
+	.open = md1_open,
+	.release = md1_release,
+	.read = md1_read,
+	.write = md1_write,
+	.poll = md1_poll,
+	.unlocked_ioctl = md1_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+};
+
+static void md1_unregister(void *data)
+{
+	struct mt6761_md1_ports *p = data;
+	unsigned int i;
+
+	down_write(&p->access);
+	WRITE_ONCE(p->dead, true);
+	up_write(&p->access);
+	while (p->registered) {
+		i = --p->registered;
+		wake_up_interruptible(&p->port[i].wait);
+		misc_deregister(&p->port[i].misc);
+	}
+}
+
+struct mt6761_md1_ports *mt6761_md1_ports_alloc(struct device *dev,
+						struct mt6761_md1_controller *c)
+{
+	struct mt6761_md1_ports *p;
+	int i, ret;
+
+	if (!dev || !c)
+		return ERR_PTR(-EINVAL);
+	p = kzalloc(sizeof(*p), GFP_KERNEL);
+	if (!p)
+		return ERR_PTR(-ENOMEM);
+	kref_init(&p->refs);
+	init_rwsem(&p->access);
+	p->ctrl = c;
+	p->dev = dev;
+	for (i = 0; i < MD1_PORT_COUNT; i++) {
+		struct md1_port *port = &p->port[i];
+
+		port->ports = p;
+		port->route = &md1_routes[i];
+		port->header = port->route->header;
+		port->misc.parent = dev;
+		port->misc.minor = MISC_DYNAMIC_MINOR;
+		port->misc.name = port->route->name;
+		port->misc.fops = &md1_port_ops;
+		skb_queue_head_init(&port->rx);
+		init_waitqueue_head(&port->wait);
+		mutex_init(&port->reader);
+	}
+	ret = devm_add_action_or_reset(dev, md1_put, p);
+	return ret ? ERR_PTR(ret) : p;
+}
+
+int mt6761_md1_ports_register(struct mt6761_md1_ports *p)
+{
+	int ret;
+
+	if (!p->ctrl->bound || p->registered || p->dead)
+		return -EINVAL;
+	while (p->registered < MD1_PORT_COUNT) {
+		ret = misc_register(&p->port[p->registered].misc);
+		if (ret) {
+			md1_unregister(p);
+			return ret;
+		}
+		p->registered++;
+	}
+	return devm_add_action_or_reset(p->dev, md1_unregister, p);
+}

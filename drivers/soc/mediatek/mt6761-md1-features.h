@@ -1,0 +1,31 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef MT6761_MD1_FEATURES_H
+#define MT6761_MD1_FEATURES_H
+
+#include "mt6761-ccif-runtime.h"
+
+struct mt6761_md1_power;
+struct mt6761_md1_shmem;
+
+struct mt6761_md1_features {
+	struct md1_layout layout;
+	struct mt6761_ccif_bank4 bank;
+	u32 support;
+	u32 c2k_mode;
+	u8 boot_mode;
+	bool cleared;
+	/* SET_BOOT_DATA and IPC time zone, initially zero as in CCCI. */
+	u8 logging_mode;
+	u32 sbp;
+	s32 timezone;
+	s32 dst;
+};
+
+int mt6761_md1_features_parse(struct mt6761_md1_features *f, const u8 *tags,
+			      u32 len, u32 count);
+int mt6761_md1_features_clear(struct mt6761_md1_features *f, struct mt6761_md1_power *p);
+int mt6761_md1_features_prepare(const struct mt6761_md1_features *f,
+				const struct mt6761_md1_shmem *sm,
+				struct mt6761_ccif_inputs *in);
+
+#endif

@@ -28,6 +28,8 @@ struct f21_conn {
 	u32 reported;
 	struct completion writable;
 	struct work_struct service;
+	struct delayed_work scan_timeout;
+	unsigned long scan_deadline;
 	atomic_t pending;
 	u32 tx_done[MT6761_WIFI_RINGS];
 	u32 rx_events;
@@ -145,6 +147,7 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 		if (result)
 			dev_warn(c->hif->dev, "WLAN scan %u incomplete, requested %u channels\n",
 				 c->scan_id, c->scan_channels);
+		cancel_delayed_work(&c->scan_timeout);
 		c->scan_channels = 0;
 		dev_info(c->hif->dev, "WLAN scan %u channels %u state %u beacons %u\n",
 			 c->scan_id, msg.payload[4], msg.payload[5],
@@ -245,6 +248,7 @@ static int f21_stop(struct f21_conn *c)
 		dev_info(c->hif->dev, "WLAN cfg80211 accepted %u BSS frames\n", c->reported);
 	if (c->scan_channels)
 		dev_warn(c->hif->dev, "WLAN scan %u stopped before completion\n", c->scan_id);
+	cancel_delayed_work(&c->scan_timeout);
 	c->scan_channels = 0;
 	c->servicing = false;
 	/*
@@ -453,6 +457,59 @@ static ssize_t wlan_power_store(struct device *dev, struct device_attribute *att
 }
 static DEVICE_ATTR_WO(wlan_power);
 
+static void f21_scan_timeout(struct work_struct *work)
+{
+	struct f21_conn *c = container_of(to_delayed_work(work), struct f21_conn,
+					  scan_timeout);
+
+	mutex_lock(&c->lock);
+	/* An old expiry may have waited for the mutex across a new request. */
+	if (c->scan_channels && time_after_eq(jiffies, c->scan_deadline)) {
+		int ret = f21_stop(c);
+
+		dev_err(c->hif->dev, "WLAN scan %u timed out, unwind %d\n", c->scan_id, ret);
+	}
+	mutex_unlock(&c->lock);
+}
+
+static int f21_scan_submit(struct f21_conn *c, const u8 *channels, u8 n_channels)
+{
+	int ret, release;
+
+	lockdep_assert_held(&c->lock);
+	if (c->shutdown || !c->servicing || !c->wiphy)
+		return -EHOSTDOWN;
+	if (c->scan_channels)
+		return -EBUSY;
+	for (unsigned int i = 0; i < n_channels; i++) {
+		int freq = ieee80211_channel_to_frequency(channels[i], NL80211_BAND_2GHZ);
+		struct ieee80211_channel *ch = ieee80211_get_channel(c->wiphy, freq);
+
+		if (!ch || READ_ONCE(ch->flags) & IEEE80211_CHAN_DISABLED)
+			return -EINVAL;
+	}
+	ret = f21_own(c, true);
+	if (ret)
+		return ret;
+	ret = mt6761_wifi_passive_scan(&c->pdma, &c->sequence, ++c->scan_id,
+				       channels, n_channels);
+	if (!ret) {
+		/* Allow two seconds beyond the firmware dwell and event budget. */
+		unsigned long delay = msecs_to_jiffies(3000 + 150 * n_channels);
+
+		c->scan_channels = n_channels;
+		c->scan_deadline = jiffies + delay;
+		mod_delayed_work(system_wq, &c->scan_timeout, delay);
+	}
+	release = f21_own(c, false);
+	if (release) {
+		dev_err(c->hif->dev, "WLAN scan handoff failed: %d, unwind %d\n",
+			 release, f21_stop(c));
+		ret = release;
+	}
+	return ret;
+}
+
 /* Bring-up only. Passive dwell on one channel or the US 2.4 GHz set. */
 static ssize_t wlan_scan_store(struct device *dev, struct device_attribute *attr,
 			       const char *buf, size_t count)
@@ -461,7 +518,7 @@ static ssize_t wlan_scan_store(struct device *dev, struct device_attribute *attr
 	static const u8 us_channels[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
 	const u8 *channels = us_channels;
 	u8 n_channels = ARRAY_SIZE(us_channels);
-	int ret, release;
+	int ret;
 	u8 channel;
 
 	if (!sysfs_streq(buf, "1-11")) {
@@ -472,27 +529,7 @@ static ssize_t wlan_scan_store(struct device *dev, struct device_attribute *attr
 		n_channels = 1;
 	}
 	mutex_lock(&c->lock);
-	if (c->shutdown || !c->servicing) {
-		ret = -EHOSTDOWN;
-		goto out;
-	}
-	if (c->scan_channels) {
-		ret = -EBUSY;
-		goto out;
-	}
-	ret = f21_own(c, true);
-	if (ret)
-		goto out;
-	ret = mt6761_wifi_passive_scan(&c->pdma, &c->sequence, ++c->scan_id,
-				       channels, n_channels);
-	if (!ret)
-		c->scan_channels = n_channels;
-	release = f21_own(c, false);
-	if (release) {
-		dev_err(dev, "WLAN scan handoff failed: %d, unwind %d\n", release, f21_stop(c));
-		ret = release;
-	}
-out:
+	ret = f21_scan_submit(c, channels, n_channels);
 	mutex_unlock(&c->lock);
 	return ret ? ret : count;
 }
@@ -558,6 +595,7 @@ static int f21_conn_probe(struct platform_device *pdev)
 	mutex_init(&c->lock);
 	init_completion(&c->writable);
 	INIT_WORK(&c->service, f21_service);
+	INIT_DELAYED_WORK(&c->scan_timeout, f21_scan_timeout);
 	atomic_set(&c->pending, 0);
 	ret = f21_supplier(dev, c, false);
 	if (!ret)
@@ -591,6 +629,7 @@ static void f21_conn_shutdown(struct platform_device *pdev)
 	if (ret)
 		dev_err(&pdev->dev, "CONSYS shutdown failed: %d\n", ret);
 	mutex_unlock(&c->lock);
+	cancel_delayed_work_sync(&c->scan_timeout);
 	/* Only successful teardown guarantees that the IRQ producer is gone. */
 	if (!ret)
 		cancel_work_sync(&c->service);

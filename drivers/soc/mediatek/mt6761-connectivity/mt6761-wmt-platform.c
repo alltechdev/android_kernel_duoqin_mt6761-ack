@@ -12,6 +12,7 @@
 #include "../mt6761-idc.h"
 #include "mt6761-wifi-fwdl.h"
 #include "mt6761-wifi-event.h"
+#include "mt6761-wifi-bss.h"
 
 struct f21_conn {
 	struct mt6761_wmt_link link;
@@ -27,6 +28,7 @@ struct f21_conn {
 	u32 rx_events;
 	u32 rx_invalid;
 	u32 rx_data;
+	u32 rx_bss;
 	u8 sequence;
 	u8 scan_id;
 	bool scanning;
@@ -109,7 +111,18 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 {
 	struct f21_conn *c = data;
 	struct mt6761_wifi_event msg;
+	struct mt6761_wifi_bss bss;
 
+	/*
+	 * Both RX rings can carry descriptors. Consume borrowed frames before
+	 * PDMA reposts the buffer. Never log addresses or network names.
+	 */
+	if (!mt6761_wifi_bss_decode(frame, len, &bss)) {
+		if (!c->rx_bss++)
+			dev_info(c->hif->dev, "WLAN first BSS channel %u RCPI %u ring %s\n",
+				 bss.channel, bss.rcpi, event ? "event" : "data");
+		return;
+	}
 	if (!event) {
 		c->rx_data++;
 		return;
@@ -216,8 +229,8 @@ static int f21_stop(struct f21_conn *c)
 	lockdep_assert_held(&c->lock);
 	mt6761_idc_ready(MT6761_IDC_WMT, c, false);
 	if (c->servicing)
-		dev_info(c->hif->dev, "WLAN received %u events, %u undecoded and %u data frames\n",
-			 c->rx_events, c->rx_invalid, c->rx_data);
+		dev_info(c->hif->dev, "WLAN received %u events, %u undecoded, %u data and %u BSS frames\n",
+			 c->rx_events, c->rx_invalid, c->rx_data, c->rx_bss);
 	if (c->scanning)
 		dev_warn(c->hif->dev, "WLAN scan %u stopped before completion\n", c->scan_id);
 	c->scanning = false;
@@ -289,6 +302,7 @@ static int f21_download(struct f21_conn *c)
 	c->rx_events = 0;
 	c->rx_invalid = 0;
 	c->rx_data = 0;
+	c->rx_bss = 0;
 	c->sequence = 0;
 	ret = f21_own(c, true);
 	if (!ret)

@@ -127,6 +127,11 @@ int mt6761_md1_ports_frame(void *data, u32 queue, const u8 *frame, u32 bytes)
 	if (!skb)
 		return -ENOMEM;
 	skb_put_data(skb, frame, bytes);
+	if (p->ctrl->power.shmem->state == MD1_SM_WAIT_HS2 &&
+	    skb_queue_empty(&port->rx))
+		dev_info_ratelimited(p->ctrl->power.res->dev,
+				     "MD1 boot queue %u channel %u opened %d\n",
+				     queue, rx, atomic_read(&port->opened));
 	skb_queue_tail(&port->rx, skb);
 	wake_up_interruptible(&port->wait);
 	return 0;

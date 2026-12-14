@@ -129,8 +129,10 @@ static int md1_control_drain(struct mt6761_md1_controller *c, u32 q)
 		len = mt6761_md1_shmem_rx(sm, q, c->frame, MD1_FRAME_MAX);
 		if (len == -EAGAIN)
 			return 0;
-		if (len < 0)
+		if (len < 0) {
+			dev_err(c->power.res->dev, "MD1 queue %u ring read failed: %d\n", q, len);
 			return len;
+		}
 		hs2 = sm->hs2;
 		if (!hs2) {
 			if (!c->ops || !c->ops->frame) {
@@ -147,8 +149,12 @@ static int md1_control_drain(struct mt6761_md1_controller *c, u32 q)
 				c->throttled |= BIT(q);
 				return 0;
 			}
-			if (ret)
+			if (ret) {
+				dev_err(c->power.res->dev,
+					"MD1 queue %u channel %u length %d dispatch failed: %d\n",
+					q, get_unaligned_le16(c->frame + 8), len, ret);
 				return ret;
+			}
 		}
 		ret = mt6761_md1_shmem_accept(sm);
 		if (ret)

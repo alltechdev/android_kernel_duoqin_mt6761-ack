@@ -190,7 +190,22 @@ static inline int mt6761_md1_shmem_window(struct mt6761_md1_shmem *sm, u32 q,
 	for (off = r->offset; off < r->rx.offset; off += 4)
 		put_unaligned_le32(readl(w->base + off), sm->scratch + off);
 	memcpy_fromio(sm->scratch + end, w->base + end, 8);
-	return mt6761_ccif_parse_ring(sm->scratch, w->size, w->exception, q, r);
+	ret = mt6761_ccif_parse_ring(sm->scratch, w->size, w->exception, q, r);
+#ifdef __KERNEL__
+	if (ret) {
+		const u8 *p = sm->scratch + r->offset;
+
+		pr_err_ratelimited("MD1 q%u descriptor rx %u/%u/%u tx %u/%u/%u markers %d/%d\n",
+			q, get_unaligned_le32(p + 8), get_unaligned_le32(p + 12),
+			get_unaligned_le32(p + 16), get_unaligned_le32(p + 20),
+			get_unaligned_le32(p + 24), get_unaligned_le32(p + 28),
+			get_unaligned_le32(p) == MT6761_CCIF_RING_HEAD &&
+			get_unaligned_le32(p + 4) == MT6761_CCIF_RING_HEAD,
+			get_unaligned_le32(sm->scratch + end) == MT6761_CCIF_RING_TAIL &&
+			get_unaligned_le32(sm->scratch + end + 4) == MT6761_CCIF_RING_TAIL);
+	}
+#endif
+	return ret;
 }
 
 /* Peek exactly one complete frame, leaving ownership with the modem until accepted. */
@@ -214,8 +229,13 @@ static inline int mt6761_md1_shmem_rx(struct mt6761_md1_shmem *sm, u32 q, u8 *bu
 	rmb();
 	start = f->offset + f->rd;
 	len = readl(w.base + start + 4);
-	if (len < 16 || len > f->length - 24)
+	if (len < 16 || len > f->length - 24) {
+#ifdef __KERNEL__
+		pr_err_ratelimited("MD1 q%u invalid length %u rd %u wr %u\n",
+				   q, len, f->rd, f->wr);
+#endif
 		return -EBADMSG;
+	}
 	span = (len + 23) & ~7U;
 	if (span > available)
 		return -EAGAIN;
@@ -228,8 +248,18 @@ static inline int mt6761_md1_shmem_rx(struct mt6761_md1_shmem *sm, u32 q, u8 *bu
 	if (get_unaligned_le32(sm->scratch + start + 4) != len)
 		return -EAGAIN;
 	ret = mt6761_ccif_rx_peek(sm->scratch, w.size, w.exception, q, buf, capacity, &sm->next);
-	if (ret < 0)
+	if (ret < 0) {
+#ifdef __KERNEL__
+		u32 tail = f->offset + (f->rd + span - 8) % f->length;
+
+		pr_err_ratelimited("MD1 q%u frame %u rd %u wr %u markers %d/%d/%d\n",
+			q, len, f->rd, f->wr,
+			get_unaligned_le32(sm->scratch + start) == MT6761_CCIF_PACKET_HEAD,
+			get_unaligned_le32(sm->scratch + tail) == MT6761_CCIF_PACKET_TAIL,
+			get_unaligned_le32(sm->scratch + tail + 4) == MT6761_CCIF_PACKET_TAIL);
+#endif
 		return ret;
+	}
 	mt6761_ccif_decode_header(buf, len, &h);
 	sm->hs2 = sm->state == MD1_SM_WAIT_HS2 && !q && !h.channel && !h.data[1] &&
 		  h.reserved != MT6761_CCIF_BOOT_CHECK;

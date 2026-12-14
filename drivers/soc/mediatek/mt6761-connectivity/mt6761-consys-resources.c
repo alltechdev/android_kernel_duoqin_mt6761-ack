@@ -211,15 +211,20 @@ static int consys_check_power(struct mt6761_consys_resources *r)
 
 	for (i = 0; i <= MT6761_VCN33_BT; i++) {
 		ret = regulator_is_enabled(r->rails[i]);
-		if (ret <= 0)
+		if (ret <= 0) {
+			dev_err(r->dev, "CONSYS rail %u status %d\n", i, ret);
 			return ret ?: -EHOSTDOWN;
+		}
 	}
 	for (i = 0; i < ARRAY_SIZE(checks); i++) {
 		ret = regmap_read(checks[i].map, checks[i].reg, &val);
 		if (ret)
 			return ret;
-		if ((val & checks[i].mask) != checks[i].expected)
+		if ((val & checks[i].mask) != checks[i].expected) {
+			dev_err(r->dev, "CONSYS power check %#x got %#x expected %#x\n",
+				checks[i].reg, val & checks[i].mask, checks[i].expected);
 			return -EHOSTDOWN;
+		}
 	}
 	return 0;
 }
@@ -231,8 +236,10 @@ int mt6761_consys_read_version(struct mt6761_consys_resources *r,
 	int ret;
 
 	ret = pm_runtime_get_if_in_use(r->dev);
-	if (ret <= 0)
+	if (ret <= 0) {
+		dev_err(r->dev, "CONSYS runtime reference %d\n", ret);
 		return ret ?: -EHOSTDOWN;
+	}
 	for (i = 0; i < 10; i++) {
 		ret = consys_check_power(r);
 		if (ret)

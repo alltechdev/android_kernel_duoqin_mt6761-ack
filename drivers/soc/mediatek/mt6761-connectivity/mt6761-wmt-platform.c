@@ -28,6 +28,8 @@ struct f21_conn {
 	u32 rx_invalid;
 	u32 rx_data;
 	u8 sequence;
+	u8 scan_id;
+	bool scanning;
 	bool servicing;
 	bool shutdown;
 };
@@ -117,6 +119,14 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 		return;
 	}
 	c->rx_events++;
+	if (msg.id == 0x0d && c->scanning && msg.len >= 12 &&
+	    msg.payload[0] == c->scan_id) {
+		/* EVENT_SCAN_DONE uses the request token, not the TX sequence. */
+		c->scanning = false;
+		dev_info(c->hif->dev, "WLAN scan %u channels %u state %u beacons %u\n",
+			 c->scan_id, msg.payload[4], msg.payload[5],
+			 get_unaligned_le32(msg.payload + 8));
+	}
 	dev_dbg_ratelimited(c->hif->dev, "WLAN event %#x seq %u length %u\n",
 			    msg.id, msg.seq, msg.len);
 }
@@ -208,6 +218,9 @@ static int f21_stop(struct f21_conn *c)
 	if (c->servicing)
 		dev_info(c->hif->dev, "WLAN received %u events, %u undecoded and %u data frames\n",
 			 c->rx_events, c->rx_invalid, c->rx_data);
+	if (c->scanning)
+		dev_warn(c->hif->dev, "WLAN scan %u stopped before completion\n", c->scan_id);
+	c->scanning = false;
 	c->servicing = false;
 	/*
 	 * Never cancel work synchronously here: the worker takes this lock.
@@ -360,8 +373,45 @@ static ssize_t wlan_power_store(struct device *dev, struct device_attribute *att
 }
 static DEVICE_ATTR_WO(wlan_power);
 
+/* Bring-up only. Request one passive dwell, with no automatic RF activity. */
+static ssize_t wlan_scan_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct f21_conn *c = dev_get_drvdata(dev);
+	int ret, release;
+	u8 channel;
+
+	ret = kstrtou8(buf, 10, &channel);
+	if (ret || !channel || channel > 11)
+		return -EINVAL;
+	mutex_lock(&c->lock);
+	if (c->shutdown || !c->servicing) {
+		ret = -EHOSTDOWN;
+		goto out;
+	}
+	if (c->scanning) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = f21_own(c, true);
+	if (ret)
+		goto out;
+	ret = mt6761_wifi_passive_scan(&c->pdma, &c->sequence, ++c->scan_id, &channel, 1);
+	c->scanning = !ret;
+	release = f21_own(c, false);
+	if (release) {
+		dev_err(dev, "WLAN scan handoff failed: %d, unwind %d\n", release, f21_stop(c));
+		ret = release;
+	}
+out:
+	mutex_unlock(&c->lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(wlan_scan);
+
 static struct attribute *f21_attrs[] = {
 	&dev_attr_wlan_power.attr,
+	&dev_attr_wlan_scan.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(f21);

@@ -279,6 +279,68 @@ static int n9_poll(struct n9_transfer *x)
 	return -ETIMEDOUT;
 }
 
+static void n9_header(u8 *cmd, u16 bytes, u8 id, bool set, u8 seq)
+{
+	memset(cmd, 0, N9_HEADER);
+	put_unaligned_le16(bytes, cmd);
+	put_unaligned_le16(0x8000, cmd + 2);
+	cmd[5] = 0xa0;
+	cmd[7] = 2;
+	put_unaligned_le16(bytes - 32, cmd + 32);
+	cmd[37] = 0xa0;
+	cmd[42] = 3;
+	cmd[36] = id;
+	cmd[38] = set;
+	cmd[39] = seq;
+}
+
+/*
+ * F21 gen4m mgmt/scan_fsm.c scnSendScanReqV2 and include/mgmt/scan.h,
+ * same revision as the download path. Send the entire CMD_SCAN_REQ_V2
+ * including the reserved tail. Passive scans do not send probe frames.
+ */
+int mt6761_wifi_passive_scan(struct mt6761_wifi_pdma *p, u8 *seq, u8 scan_id,
+			     const u8 *channels, size_t count)
+{
+	const u16 bytes = N9_HEADER + 1188;
+	u8 *cmd, *req;
+	size_t i;
+	int ret;
+
+	if (!p || !seq || !channels || !count || count > 14)
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	for (i = 0; i < count; i++)
+		if (!channels[i] || channels[i] > 14)
+			return -EINVAL;
+
+	cmd = kmalloc(bytes, GFP_KERNEL);
+	if (!cmd)
+		return -ENOMEM;
+	n9_header(cmd, bytes, 0x03, true, *seq + 1);
+	req = cmd + N9_HEADER;
+	memset(req, 0, bytes - N9_HEADER);
+	req[0] = scan_id;
+	req[3] = BIT(0); /* wildcard SSID on BSS 0, passive */
+	req[6] = BIT(1); /* single radio */
+	req[7] = 1;
+	put_unaligned_le16(120, req + 154);
+	put_unaligned_le16(1000 + count * 150, req + 156);
+	req[158] = 4; /* SCAN_CHANNEL_SPECIFIED */
+	req[159] = count;
+	for (i = 0; i < count; i++) {
+		req[160 + 2 * i] = 1; /* BAND_2G4 */
+		req[161 + 2 * i] = channels[i];
+	}
+	memset(req + 1112, 0xff, 6);
+	ret = mt6761_wifi_pdma_command(p, false, cmd, bytes);
+	if (!ret)
+		*seq = cmd[39];
+	kfree(cmd);
+	return ret;
+}
+
 /* Same transaction order as wlanSendDummyCmd and wlanQueryNicCapabilityV2.
  * Keep synchronous IRQ ownership until the command slot and reply complete.
  */
@@ -290,18 +352,9 @@ static int n9_runtime_query(struct n9_transfer *x)
 
 	x->runtime = true;
 	x->deadline = jiffies + msecs_to_jiffies(2000);
-	put_unaligned_le16(sizeof(cmd), cmd);
-	put_unaligned_le16(0x8000, cmd + 2);
-	cmd[5] = 0xa0;
-	cmd[7] = 2;
-	put_unaligned_le16(sizeof(cmd) - 32, cmd + 32);
-	cmd[37] = 0xa0;
-	cmd[42] = 3;
 	for (i = 0; i < 2; i++) {
-		cmd[36] = i ? 0x8a : 0;
-		cmd[38] = !i;
 		x->query_seq = ++*x->seq;
-		cmd[39] = x->query_seq;
+		n9_header(cmd, sizeof(cmd), i ? 0x8a : 0, !i, x->query_seq);
 		x->slot = p->rings[MT6761_TX_CMD].producer;
 		x->done = false;
 		x->ack = !i;

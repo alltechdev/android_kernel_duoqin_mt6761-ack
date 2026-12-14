@@ -17,4 +17,12 @@ int mt6761_wifi_scheduler(struct mt6761_wifi_pdma *p);
 int mt6761_wifi_fwdl(struct mt6761_wifi_pdma *p, struct mt6761_wmt_wifi *wifi,
 		      u8 *sequence, bool delay_cal);
 
+/*
+ * Serialize with PDMA service while the host owns AXI. Pass permitted
+ * 2.4 GHz channels. Success means queued only. Match EVENT_SCAN_DONE
+ * by scan_id, independent of the command sequence.
+ */
+int mt6761_wifi_passive_scan(struct mt6761_wifi_pdma *p, u8 *seq, u8 scan_id,
+			     const u8 *channels, size_t count);
+
 #endif

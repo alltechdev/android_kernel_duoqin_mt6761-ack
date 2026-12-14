@@ -682,6 +682,8 @@ static int f21_start(struct f21_conn *c)
 	return ret;
 }
 
+static int f21_register_phy(struct f21_conn *c, const u8 *addr);
+
 /* The board record arrives after Android mounts nvdata. Keep the firmware payload only. */
 static ssize_t wlan_nvram_write(struct file *file, struct kobject *kobj,
 				const struct bin_attribute *attr, char *buf,
@@ -705,6 +707,12 @@ static ssize_t wlan_nvram_write(struct file *file, struct kobject *kobj,
 	else {
 		memcpy(c->nvram, buf, sizeof(c->nvram));
 		memcpy(c->board_addr, addr, sizeof(addr));
+		/* Expose wlan0 to Android without powering the radio until ndo_open. */
+		ret = f21_register_phy(c, addr);
+		if (ret) {
+			eth_zero_addr(c->board_addr);
+			memzero_explicit(c->nvram, sizeof(c->nvram));
+		}
 	}
 	mutex_unlock(&c->power_lock);
 	return ret ? ret : count;
@@ -1200,11 +1208,10 @@ static const struct net_device_ops f21_netdev_ops = {
 	.ndo_start_xmit = f21_station_xmit,
 };
 
-static struct net_device *f21_station_register(struct wiphy *wiphy)
+static struct net_device *f21_station_alloc(struct wiphy *wiphy)
 {
 	struct f21_phy *phy = wiphy_priv(wiphy);
 	struct net_device *dev;
-	int ret;
 
 	dev = alloc_netdev(0, "wlan%d", NET_NAME_ENUM, ether_setup);
 	if (!dev)
@@ -1215,21 +1222,57 @@ static struct net_device *f21_station_register(struct wiphy *wiphy)
 	SET_NETDEV_DEV(dev, wiphy_dev(wiphy));
 	eth_hw_addr_set(dev, wiphy->perm_addr);
 	netif_carrier_off(dev);
-	ret = register_netdev(dev);
-	if (ret) {
-		phy->station.netdev = NULL;
-		free_netdev(dev);
-		return ERR_PTR(ret);
-	}
 	return dev;
+}
+
+/* Registration may call the regulatory notifier, which takes c->lock. */
+static int f21_register_phy(struct f21_conn *c, const u8 *addr)
+{
+	struct net_device *netdev = NULL;
+	struct wiphy *wiphy;
+
+	lockdep_assert_held(&c->power_lock);
+	wiphy = f21_phy_register(c->hif->dev, addr, c, &f21_cfg_ops);
+	if (IS_ERR(wiphy))
+		return PTR_ERR(wiphy);
+	if (is_valid_ether_addr(addr)) {
+		netdev = f21_station_alloc(wiphy);
+		if (IS_ERR(netdev)) {
+			wiphy_unregister(wiphy);
+			wiphy_free(wiphy);
+			return PTR_ERR(netdev);
+		}
+	}
+	mutex_lock(&c->lock);
+	c->wiphy = wiphy;
+	c->netdev = netdev;
+	mutex_unlock(&c->lock);
+	/* ndo_open can run immediately once registration releases RTNL. */
+	if (netdev) {
+		int ret = register_netdev(netdev);
+
+		if (ret) {
+			mutex_lock(&c->lock);
+			c->netdev = NULL;
+			c->wiphy = NULL;
+			mutex_unlock(&c->lock);
+			netdev->ieee80211_ptr->netdev = NULL;
+			free_netdev(netdev);
+			wiphy_unregister(wiphy);
+			wiphy_free(wiphy);
+			return ret;
+		}
+	}
+	dev_info(c->hif->dev, "WLAN PHY registered, address source %s\n",
+		 !is_zero_ether_addr(c->board_addr) ? "board" :
+		 is_zero_ether_addr(addr) ? "absent" : "firmware");
+	return 0;
 }
 
 static ssize_t wlan_power_store(struct device *dev, struct device_attribute *attr,
 				const char *buf, size_t count)
 {
 	struct f21_conn *c = dev_get_drvdata(dev);
-	struct wiphy *wiphy;
-	struct net_device *netdev = NULL;
 	u8 addr[ETH_ALEN];
 	bool on;
 	int ret;
@@ -1252,29 +1295,13 @@ static ssize_t wlan_power_store(struct device *dev, struct device_attribute *att
 		else
 			memcpy(addr, c->pdma.caps.permanent_addr, sizeof(addr));
 		mutex_unlock(&c->lock);
-		wiphy = f21_phy_register(c->hif->dev, addr, c, &f21_cfg_ops);
-		if (!IS_ERR(wiphy) && is_valid_ether_addr(addr)) {
-			netdev = f21_station_register(wiphy);
-			if (IS_ERR(netdev)) {
-				wiphy_unregister(wiphy);
-				wiphy_free(wiphy);
-				wiphy = ERR_CAST(netdev);
-			}
-		}
+		ret = f21_register_phy(c, addr);
 		mutex_lock(&c->lock);
-		if (IS_ERR(wiphy)) {
-			ret = PTR_ERR(wiphy);
+		if (ret)
 			dev_err(dev, "WLAN PHY registration failed: %d, unwind %d\n",
 				ret, f21_stop(c));
-		} else {
-			c->wiphy = wiphy;
-			c->netdev = netdev;
-			dev_info(dev, "WLAN PHY registered, address source %s\n",
-				 !is_zero_ether_addr(c->board_addr) ? "board" :
-				 is_zero_ether_addr(addr) ? "absent" : "firmware");
-			if (!c->servicing)
-				ret = -EIO;
-		}
+		else if (!c->servicing)
+			ret = -EIO;
 	}
 	mutex_unlock(&c->lock);
 	mutex_unlock(&c->power_lock);

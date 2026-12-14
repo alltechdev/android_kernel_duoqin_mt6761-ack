@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: GPL-2.0-only
+load("@rules_devicetree//devicetree:devicetree_library.bzl", "devicetree_library")
+load("@rules_devicetree//devicetree:dtb.bzl", "dtb")
+load("//build/kernel/kleaf:kernel.bzl", "dtbo_image")
+
+exports_files(["f21-provider.fragment"])
+
+devicetree_library(
+    name = "f21_includes",
+    hdrs = [
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-backlight.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-bc12.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-controller.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-devinfo.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-disp-pwm.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-display.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-gpu.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-dsi-phy.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-i2c.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-keys.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-m4u.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-mmc.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-mt6371.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-mutex.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-pinctrl.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-pmic.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-reservations.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-rsz.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-scanout.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-spi.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-touch.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-usb.dtsi",
+    ],
+    deps = ["//common:dtc_includes_aarch64"],
+)
+
+dtb(
+    name = "f21_early_dtb",
+    srcs = ["//common:arch/arm64/boot/dts/mediatek/mt6761-f21-pro-early.dts"],
+    out = "mt6761-f21-pro-early.dtb",
+    deps = [":f21_includes"],
+)
+
+# The boot source includes the early board as a header. Each dtb rule takes
+# exactly one .dts translation unit in srcs.
+devicetree_library(
+    name = "f21_boot_includes",
+    hdrs = [
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-lk.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-md1.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-md1-power.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-consys-resources.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-consys-power.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-connectivity.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-amp.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-card.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-pro-early.dts",
+    ],
+    deps = [":f21_includes"],
+)
+
+dtb(
+    name = "f21_boot_dtb",
+    srcs = ["//common:arch/arm64/boot/dts/mediatek/mt6761-f21-pro.dts"],
+    generate_symbols = True,
+    out = "mt6761-f21-pro.dtb",
+    deps = [":f21_boot_includes"],
+)
+
+# LK reads an Android DT table from the v2 boot image before applying DTBO.
+dtbo_image(
+    name = "f21_boot_table",
+    srcs = [":f21_boot_dtb"],
+    opts = ["--page_size=2048"],
+    out = "dtb.img",
+    tool = "mkdtimg",
+    visibility = ["//common:__pkg__"],
+)

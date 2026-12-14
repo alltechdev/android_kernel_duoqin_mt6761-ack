@@ -1,0 +1,5 @@
+[abi_symbol_list]
+  mt6371_hidden_get
+  mt6371_hidden_put
+  mt6371_pmu_lock
+  mt6371_pmu_unlock

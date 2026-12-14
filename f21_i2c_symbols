@@ -1,0 +1,8 @@
+[abi_symbol_list]
+  dump_i2c_status
+  hw_trig_i2c_disable
+  hw_trig_i2c_enable
+  hw_trig_i2c_transfer
+  i2c_ccu_disable
+  i2c_ccu_enable
+  mtk_i2c_transfer

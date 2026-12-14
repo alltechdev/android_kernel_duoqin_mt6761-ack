@@ -91,6 +91,17 @@ int mt6761_wifi_pdma_stop(struct mt6761_wifi_pdma *p);
 int mt6761_wifi_pdma_service(struct mt6761_wifi_pdma *p);
 int mt6761_wifi_pdma_command(struct mt6761_wifi_pdma *p, bool download,
 			      const void *buf, size_t len);
+/* Selected by the station after association and key setup. */
+struct mt6761_wifi_peer {
+	u8 wlan_idx;
+	u8 own_mac;
+	u8 queue;
+	u8 tid;
+	bool protected_frame;
+};
+
+int mt6761_wifi_pdma_ethernet(struct mt6761_wifi_pdma *p, u16 token,
+			       const struct mt6761_wifi_peer *peer, const u8 *frame, size_t len);
 /* Caller supplies a free token and builds its 32-byte TXD and 32-byte append
  * followed by up to 1532 bytes of payload. Reuse needs both DMA and FW done.
  */

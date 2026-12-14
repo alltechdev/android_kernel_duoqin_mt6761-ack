@@ -355,6 +355,51 @@ int mt6761_wifi_pdma_data(struct mt6761_wifi_pdma *p, u16 token)
 	return ret;
 }
 
+/*
+ * CONNAC AXI, gen4m nic/nic_txd_v1.c and chips/common/cmm_asic_connac.c
+ * (fillTxDescAppendByHostV2) at 9e222acca6c03c28372ff303dbb2b50cb412dbe5.
+ * Single Ethernet II MSDU to the associated AP. The ring carries only the
+ * long descriptor and append. N9 counts the descriptor and payload instead.
+ */
+int mt6761_wifi_pdma_ethernet(struct mt6761_wifi_pdma *p, u16 token,
+			       const struct mt6761_wifi_peer *peer, const u8 *frame, size_t len)
+{
+	struct mt6761_wifi_buffer buf;
+	dma_addr_t payload;
+	u8 *tx;
+	int ret;
+
+	if (!peer || !frame || len < 14 || len > 1532 ||
+	    peer->queue > 31 || peer->tid > 7 || peer->own_mac > 63)
+		return -EINVAL;
+	/* LLC, VLAN and security frames require separate descriptor handling. */
+	if (frame[12] < 6 || (frame[12] == 0x81 && !frame[13]) ||
+	    (frame[12] == 0x88 && (frame[13] == 0x8e || frame[13] == 0xa8)))
+		return -EOPNOTSUPP;
+	ret = mt6761_wifi_pdma_buffer(p, token, &buf);
+	if (ret)
+		return ret;
+	/* The AXI ring has four high address bits but the append has three. */
+	if (buf.dma > (1ULL << 35) - 64 - len)
+		return -ERANGE;
+	payload = buf.dma + 64;
+	tx = buf.cpu;
+	memset(tx, 0, 64);
+	put_unaligned_le16(32 + len, tx);
+	tx[2] = (12 + 4) / 2; /* EtherType offset in words including PSE header */
+	tx[3] = peer->queue << 2;
+	tx[4] = peer->wlan_idx;
+	tx[5] = BIT(7) | BIT(4); /* long format, Ethernet II */
+	tx[6] = peer->tid << 5;
+	tx[7] = peer->own_mac << 2;
+	put_unaligned_le16((30 << 11) | (peer->protected_frame ? BIT(1) : 0), tx + 12);
+	put_unaligned_le16(token | BIT(15), tx + 32);
+	put_unaligned_le32(lower_32_bits(payload), tx + 40);
+	put_unaligned_le16(len | (upper_32_bits(payload) << 12) | BIT(15), tx + 44);
+	memcpy(tx + 64, frame, len);
+	return mt6761_wifi_pdma_data(p, token);
+}
+
 static void complete_tx(struct mt6761_wifi_pdma *p, unsigned int id)
 {
 	struct mt6761_wifi_ring *r = &p->rings[id];

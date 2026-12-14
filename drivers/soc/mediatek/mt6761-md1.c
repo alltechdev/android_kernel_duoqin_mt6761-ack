@@ -264,7 +264,7 @@ static ssize_t modem_power_store(struct device *dev, struct device_attribute *at
 	ret = kstrtobool(buf, &on);
 	if (ret)
 		return ret;
-	ret = md1_control(md, on);
+	ret = mt6761_md1_manual_power(md->ports, on);
 	return ret ? ret : count;
 }
 static DEVICE_ATTR_WO(modem_power);

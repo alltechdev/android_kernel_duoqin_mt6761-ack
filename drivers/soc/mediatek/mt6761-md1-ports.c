@@ -266,6 +266,16 @@ static const struct file_operations md1_status_ops = {
 };
 
 
+/* The monitor file and the diagnostic sysfs switch share a modem.
+ * Keep sysfs ownership for the entire powered interval, including stop.
+ */
+enum md1_owner {
+	MD1_FREE,
+	MD1_FILE,
+	MD1_SYSFS,
+	MD1_SWITCHING,
+};
+
 static int md1_open(struct inode *inode, struct file *file)
 {
 	struct md1_port *port = container_of(file->private_data, struct md1_port, misc);
@@ -273,7 +283,7 @@ static int md1_open(struct inode *inode, struct file *file)
 	if (READ_ONCE(port->ports->dead) ||
 	    !smp_load_acquire(&port->ports->monitor_registered))
 		return -ENODEV;
-	if (atomic_cmpxchg(&port->opened, 0, 1))
+	if (atomic_cmpxchg(&port->opened, MD1_FREE, MD1_FILE))
 		return -EBUSY;
 	kref_get(&port->ports->refs);
 	file->private_data = port;
@@ -588,6 +598,23 @@ static int md1_monitor_control(struct mt6761_md1_ports *p, bool start)
 	return ret;
 }
 
+int mt6761_md1_manual_power(struct mt6761_md1_ports *p, bool on)
+{
+	atomic_t *owner = &p->monitor.opened;
+	int expected = on ? MD1_FREE : MD1_SYSFS;
+	int ret;
+
+	if (atomic_cmpxchg(owner, expected, MD1_SWITCHING) != expected) {
+		/* Permit cleanup after a failed start, never during a file session. */
+		if (on || atomic_cmpxchg(owner, MD1_FREE, MD1_SWITCHING) != MD1_FREE)
+			return -EBUSY;
+	}
+	ret = md1_monitor_control(p, on);
+	/* A failed stop may leave live DMA. Only allow another stop. */
+	atomic_set_release(owner, ret ? expected : (on ? MD1_SYSFS : MD1_FREE));
+	return ret;
+}
+
 static int md1_monitor_release(struct inode *inode, struct file *file)
 {
 	struct md1_port *port = file->private_data;
@@ -597,7 +624,7 @@ static int md1_monitor_release(struct inode *inode, struct file *file)
 	if (ret && ret != -ENODEV && ret != -ESHUTDOWN)
 		pr_warn_ratelimited("MD1 monitor close: stop failed (%d)\n", ret);
 	skb_queue_purge(&port->rx);
-	atomic_set(&port->opened, 0);
+	atomic_set_release(&port->opened, MD1_FREE);
 	md1_put(port->ports);
 	return 0;
 }
@@ -719,6 +746,8 @@ static long md1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return ret;
 	}
 	case _IO('C', 12):
+		if (port != &p->monitor)
+			return -EACCES;
 		if (copy_from_user(&state, ptr, sizeof(state)))
 			return -EFAULT;
 		/* Flight shutdown needs a separate modem sleep handshake. */
@@ -726,6 +755,8 @@ static long md1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			return -EOPNOTSUPP;
 		return md1_monitor_control(p, false);
 	case _IO('C', 13):
+		if (port != &p->monitor)
+			return -EACCES;
 		if (strncmp(current->comm, "ccci_mdinit", strlen("ccci_mdinit")))
 			return -EACCES;
 		return md1_monitor_control(p, true);

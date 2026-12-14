@@ -210,6 +210,7 @@ int mt6761_md1_set_boot_data(void *data, const u32 words[16]);
 struct mt6761_md1_ports *mt6761_md1_ports_alloc(struct device *dev,
 						struct mt6761_md1_controller *c);
 int mt6761_md1_ports_register(struct mt6761_md1_ports *p, int (*control)(void *, bool));
+int mt6761_md1_manual_power(struct mt6761_md1_ports *p, bool on);
 int mt6761_md1_monitor_send(struct mt6761_md1_ports *p, u32 message);
 int mt6761_md1_ports_frame(void *data, u32 queue, const u8 *frame, u32 bytes);
 int mt6761_md1_ports_rpc_tx_locked(struct mt6761_md1_ports *p, u8 *frame, u32 bytes);

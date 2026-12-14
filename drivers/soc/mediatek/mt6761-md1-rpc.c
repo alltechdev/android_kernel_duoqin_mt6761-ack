@@ -255,11 +255,16 @@ static int rpc_decode(const u8 *frame, u32 bytes, struct rpc_arg *arg)
 			return -EBADMSG;
 		len = get_unaligned_le32(frame + off);
 		off += 4;
-		if (len > bytes - off || ALIGN(len, 4) > bytes - off)
+		if (len > bytes - off)
 			return -EBADMSG;
 		arg[i].data = frame + off;
 		arg[i].len = len;
-		off += ALIGN(len, 4);
+		/* Only the next argument needs a four-byte aligned start. */
+		if (i + 1 < n) {
+			if (ALIGN(len, 4) > bytes - off)
+				return -EBADMSG;
+			off += ALIGN(len, 4);
+		}
 	}
 	return n;
 }

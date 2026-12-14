@@ -13,6 +13,7 @@
 #include "mt6761-wifi-fwdl.h"
 #include "mt6761-wifi-event.h"
 #include "mt6761-wifi-cfg80211.h"
+#include "mt6761-wifi-nvram.h"
 
 struct f21_conn {
 	struct mt6761_wmt_link link;
@@ -23,6 +24,7 @@ struct f21_conn {
 	struct mutex power_lock;
 	struct mutex lock;
 	struct wiphy *wiphy;
+	u8 board_addr[ETH_ALEN];
 	u32 reported;
 	struct completion writable;
 	struct work_struct service;
@@ -377,6 +379,33 @@ static int f21_start(struct f21_conn *c)
 	return ret;
 }
 
+/* The board record arrives after Android mounts nvdata. Keep only the MAC. */
+static ssize_t wlan_nvram_write(struct file *file, struct kobject *kobj,
+				const struct bin_attribute *attr, char *buf,
+				loff_t off, size_t count)
+{
+	struct f21_conn *c = dev_get_drvdata(kobj_to_dev(kobj));
+	u8 addr[ETH_ALEN];
+	int ret;
+
+	if (off)
+		return -EINVAL;
+	ret = mt6761_wifi_nvram_addr((const u8 *)buf, count, addr);
+	if (ret)
+		return ret;
+
+	mutex_lock(&c->power_lock);
+	if (c->shutdown)
+		ret = -ESHUTDOWN;
+	else if (c->wiphy || !is_zero_ether_addr(c->board_addr))
+		ret = -EBUSY;
+	else
+		memcpy(c->board_addr, addr, sizeof(addr));
+	mutex_unlock(&c->power_lock);
+	return ret ? ret : count;
+}
+static const BIN_ATTR_WO(wlan_nvram, 0);
+
 /* Bring-up control. Firmware is unavailable during early built-in probe. */
 static ssize_t wlan_power_store(struct device *dev, struct device_attribute *attr,
 				const char *buf, size_t count)
@@ -398,7 +427,10 @@ static ssize_t wlan_power_store(struct device *dev, struct device_attribute *att
 		ret = on ? f21_start(c) : f21_stop(c);
 	if (!ret && on && !c->wiphy) {
 		/* wiphy_register takes RTNL. Keep it outside the IRQ service lock. */
-		memcpy(addr, c->pdma.caps.permanent_addr, sizeof(addr));
+		if (!is_zero_ether_addr(c->board_addr))
+			memcpy(addr, c->board_addr, sizeof(addr));
+		else
+			memcpy(addr, c->pdma.caps.permanent_addr, sizeof(addr));
 		mutex_unlock(&c->lock);
 		wiphy = f21_phy_register(c->hif->dev, addr);
 		mutex_lock(&c->lock);
@@ -408,8 +440,9 @@ static ssize_t wlan_power_store(struct device *dev, struct device_attribute *att
 				ret, f21_stop(c));
 		} else {
 			c->wiphy = wiphy;
-			dev_info(dev, "WLAN PHY registered, firmware address %s\n",
-				 is_zero_ether_addr(addr) ? "absent" : "present");
+			dev_info(dev, "WLAN PHY registered, address source %s\n",
+				 !is_zero_ether_addr(c->board_addr) ? "board" :
+				 is_zero_ether_addr(addr) ? "absent" : "firmware");
 			if (!c->servicing)
 				ret = -EIO;
 		}
@@ -470,7 +503,15 @@ static struct attribute *f21_attrs[] = {
 	&dev_attr_wlan_scan.attr,
 	NULL,
 };
-ATTRIBUTE_GROUPS(f21);
+static const struct bin_attribute *const f21_bin_attrs[] = {
+	&bin_attr_wlan_nvram,
+	NULL,
+};
+static const struct attribute_group f21_group = {
+	.attrs = f21_attrs,
+	.bin_attrs = f21_bin_attrs,
+};
+static const struct attribute_group *f21_groups[] = { &f21_group, NULL };
 
 /* Exactly one integrated device of each kind on MT6761. */
 static int f21_supplier(struct device *dev, struct f21_conn *c, bool wifi)

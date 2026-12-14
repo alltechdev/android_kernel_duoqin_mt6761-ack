@@ -8,7 +8,7 @@ struct mt6761_aal_bl *mt6761_pwm_adopt(struct pwm_device *pwm,
 	struct pwm_state cached, live = {};
 	struct mt6761_aal_bl *bl;
 	struct mtk_disp_pwm *mdp;
-	u32 con0, con1, width;
+	u32 con0, con1, width, divider;
 	u64 rate;
 	int ret;
 
@@ -42,16 +42,20 @@ struct mt6761_aal_bl *mt6761_pwm_adopt(struct pwm_device *pwm,
 
 	con0 = readl(mdp->base + mdp->data->con0);
 	con1 = readl(mdp->base + mdp->data->con1);
+	divider = FIELD_GET(PWM_CLKDIV_MASK, con0);
 	width = FIELD_GET(PWM_HIGH_WIDTH_MASK, con1);
 	if (readl(mdp->base + mdp->data->commit) || !(readl(mdp->base) & 1))
 		goto fail;
 	rate = clk_get_rate(mdp->clk_main);
-	if (!rate || live.duty_cycle != DIV64_U64_ROUND_UP(4ULL * width * NSEC_PER_SEC, rate) ||
-	    live.period != DIV64_U64_ROUND_UP(4096ULL * NSEC_PER_SEC, rate))
+	/* LK leaves divider 0, while Android uses 3. Check the inherited
+	 * waveform against its own divider before handing it to AAL.
+	 */
+	if ((divider != 0 && divider != 3) || !rate ||
+	    live.duty_cycle != DIV64_U64_ROUND_UP((divider + 1ULL) * width * NSEC_PER_SEC, rate) ||
+	    live.period != DIV64_U64_ROUND_UP((divider + 1ULL) * 1024 * NSEC_PER_SEC, rate))
 		goto fail;
 	ret = -EOPNOTSUPP;
-	if (FIELD_GET(PWM_CLKDIV_MASK, con0) != 3 || (con1 & 0x3ff) != 1023 ||
-	    !width || width > 1023)
+	if ((con1 & 0x3ff) != 1023 || !width || width > 1023)
 		goto fail;
 
 	/* Clipping makes raw width ambiguous. Seed only the enable cache.
@@ -65,6 +69,7 @@ struct mt6761_aal_bl *mt6761_pwm_adopt(struct pwm_device *pwm,
 	bl->requested = -1;
 	bl->enable_cache = 1;
 	bl->cpu_enabled = true;
+	bl->lk_divider = divider == 0;
 	bl->force_reprogram = true;
 	bl->leased = true;
 	mdp->aal_owner = bl;

@@ -17,6 +17,7 @@ struct mt6761_aal_bl {
 	s32 requested, pending_request, enable_cache;
 	u32 maximum, pending_width;
 	bool has_request, cache_valid, leased, faulted, force_reprogram, cpu_enabled;
+	bool lk_divider;
 	struct cmdq_pkt *pending;
 };
 
@@ -129,12 +130,20 @@ static int mt6761_aal_bl_apply_locked(struct mt6761_aal_bl *bl, s32 level,
 		ret = mt6761_aal_bl_append(pkt, 0x0c, 1, U32_MAX);
 		if (!ret)
 			ret = mt6761_aal_bl_append(pkt, 0x0c, 0, U32_MAX);
-	} else {
+		if (ret)
+			goto rollback;
+	}
+	/* Keep LK's output intact through bind. Change the divider with the
+	 * first accepted duty update, before CPU commit or CMDQ submission.
+	 */
+	if (bl->lk_divider) {
+		mtk_disp_pwm_update_bits(mdp, 0x18, PWM_CLKDIV_MASK, 3 << 16);
+		bl->lk_divider = false;
+	}
+	if (!pkt) {
 		writel(1, mdp->base + 0x0c);
 		writel(0, mdp->base + 0x0c);
 	}
-	if (ret)
-		goto rollback;
 	mdp->enabled = bl->cpu_enabled = width != 0;
 	bl->requested = level;
 	bl->cache_valid = bl->has_request = true;

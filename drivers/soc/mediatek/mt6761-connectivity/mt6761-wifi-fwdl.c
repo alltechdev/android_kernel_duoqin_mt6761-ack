@@ -23,6 +23,7 @@
 #endif
 #include "mt6761-wifi-fwdl.h"
 #include "mt6761-wifi-event.h"
+#include "mt6761-wifi-nvram.h"
 
 #define F21_N9_NAME	"WIFI_RAM_CODE_soc1_0_1_1.bin"
 #define F21_N9_SIZE	622360U
@@ -301,6 +302,35 @@ static void n9_header(u8 *cmd, u16 bytes, u8 id, bool set, u8 seq)
 	cmd[36] = id;
 	cmd[38] = set;
 	cmd[39] = seq;
+}
+
+/*
+ * wlanLoadManufactureData selects the unfragmented CMD_NVRAM_SETTING
+ * on F21. This set command has no firmware acknowledgment.
+ */
+int mt6761_wifi_nvram(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *record, size_t len)
+{
+	const u16 bytes = N9_HEADER + MT6761_WIFI_NVRAM_BYTES;
+	u8 addr[6], *cmd;
+	int ret;
+
+	if (!p || !seq)
+		return -EINVAL;
+	ret = mt6761_wifi_nvram_addr(record, len, addr);
+	if (ret)
+		return ret;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	cmd = kmalloc(bytes, GFP_KERNEL);
+	if (!cmd)
+		return -ENOMEM;
+	n9_header(cmd, bytes, 0x48, true, *seq + 1);
+	memcpy(cmd + N9_HEADER, record, MT6761_WIFI_NVRAM_BYTES);
+	ret = mt6761_wifi_pdma_command(p, false, cmd, bytes);
+	if (!ret)
+		*seq = cmd[39];
+	kfree_sensitive(cmd);
+	return ret;
 }
 
 /*

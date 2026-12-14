@@ -17,6 +17,8 @@ int mt6761_wifi_scheduler(struct mt6761_wifi_pdma *p);
 int mt6761_wifi_fwdl(struct mt6761_wifi_pdma *p, struct mt6761_wmt_wifi *wifi,
 		      u8 *sequence, bool delay_cal);
 
+int mt6761_wifi_nvram(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *record, size_t len);
+
 /* Channel 0 releases the outstanding firmware privilege. */
 int mt6761_wifi_roc(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel, u32 duration);
 

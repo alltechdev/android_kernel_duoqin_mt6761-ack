@@ -33,6 +33,7 @@ struct f21_conn {
 	bool station_up;
 	bool station_power;
 	u8 board_addr[ETH_ALEN];
+	u8 nvram[MT6761_WIFI_NVRAM_BYTES];
 	u32 reported;
 	struct completion writable;
 	struct work_struct service;
@@ -401,6 +402,11 @@ static int f21_download(struct f21_conn *c)
 		ret = mt6761_wifi_pdma_start(&c->pdma);
 	if (!ret)
 		ret = mt6761_wifi_fwdl(&c->pdma, &c->wifi, &c->sequence, false);
+	if (!ret && !is_zero_ether_addr(c->board_addr)) {
+		ret = mt6761_wifi_nvram(&c->pdma, &c->sequence, c->nvram, sizeof(c->nvram));
+		if (!ret)
+			dev_info(c->hif->dev, "WLAN factory settings queued\n");
+	}
 	if (!ret)
 		ret = f21_own(c, false);
 	if (!ret)
@@ -456,7 +462,7 @@ static int f21_start(struct f21_conn *c)
 	return ret;
 }
 
-/* The board record arrives after Android mounts nvdata. Keep only the MAC. */
+/* The board record arrives after Android mounts nvdata. Keep the firmware payload only. */
 static ssize_t wlan_nvram_write(struct file *file, struct kobject *kobj,
 				const struct bin_attribute *attr, char *buf,
 				loff_t off, size_t count)
@@ -476,8 +482,10 @@ static ssize_t wlan_nvram_write(struct file *file, struct kobject *kobj,
 		ret = -ESHUTDOWN;
 	else if (c->wiphy || !is_zero_ether_addr(c->board_addr))
 		ret = -EBUSY;
-	else
+	else {
+		memcpy(c->nvram, buf, sizeof(c->nvram));
 		memcpy(c->board_addr, addr, sizeof(addr));
+	}
 	mutex_unlock(&c->power_lock);
 	return ret ? ret : count;
 }

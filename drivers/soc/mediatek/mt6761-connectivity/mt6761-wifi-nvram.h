@@ -14,7 +14,9 @@
 #include <linux/unaligned.h>
 #endif
 
-/* Parse only the address field. Never forward the NVRAM file trailer to N9. */
+#define MT6761_WIFI_NVRAM_BYTES 2048
+
+/* Never forward the NVRAM file trailer to N9. */
 static inline int mt6761_wifi_nvram_addr(const u8 *record, size_t len, u8 *addr)
 {
 	static const u8 zero[6];
@@ -22,7 +24,7 @@ static inline int mt6761_wifi_nvram_addr(const u8 *record, size_t len, u8 *addr)
 
 	if (!record || !addr)
 		return -EINVAL;
-	if (len != 2048 && len != 2050)
+	if (len != MT6761_WIFI_NVRAM_BYTES && len != MT6761_WIFI_NVRAM_BYTES + 2)
 		return -EMSGSIZE;
 	/* This F21 image uses part-one version 1, peer version 8. */
 	if (get_unaligned_le16(record) != 1 || get_unaligned_le16(record + 2) != 8)

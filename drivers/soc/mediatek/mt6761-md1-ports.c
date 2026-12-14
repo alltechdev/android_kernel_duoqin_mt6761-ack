@@ -42,6 +42,9 @@ struct mt6761_md1_ports {
 	struct device *dev;
 	struct md1_port port[MD1_PORT_COUNT];
 	struct md1_port monitor;
+	struct mutex config_lock;
+	u32 user_boot_mode;
+	u32 sim_setting[3];
 	struct md1_status_node status[2];
 	struct list_head subscribers;
 	spinlock_t events_lock;
@@ -501,7 +504,7 @@ static __poll_t md1_poll(struct file *file, poll_table *wait)
 	return mask;
 }
 
-int mt6761_md1_monitor_send(struct mt6761_md1_ports *p, u32 message)
+static int md1_monitor_post(struct mt6761_md1_ports *p, u32 message, u32 reserved)
 {
 	struct md1_port *port = &p->monitor;
 	struct sk_buff *skb;
@@ -511,7 +514,7 @@ int mt6761_md1_monitor_send(struct mt6761_md1_ports *p, u32 message)
 	skb = alloc_skb(MD1_PORT_HDR, GFP_KERNEL);
 	if (!skb)
 		return -ENOMEM;
-	md1_monitor_encode(skb_put(skb, MD1_PORT_HDR), message, 0);
+	md1_monitor_encode(skb_put(skb, MD1_PORT_HDR), message, reserved);
 	spin_lock_bh(&port->rx.lock);
 	if (port->rx.qlen >= 1024) {
 		spin_unlock_bh(&port->rx.lock);
@@ -522,6 +525,41 @@ int mt6761_md1_monitor_send(struct mt6761_md1_ports *p, u32 message)
 	spin_unlock_bh(&port->rx.lock);
 	wake_up_interruptible(&port->wait);
 	return 0;
+}
+
+int mt6761_md1_monitor_send(struct mt6761_md1_ports *p, u32 message)
+{
+	return md1_monitor_post(p, message, 0);
+}
+
+/* The F21 CCCI ioctl numbers encode one word even for the array operations.
+ * Slot updates carry a notification flag followed by mode, slot1 and slot2.
+ * The reader takes the same lock before fetching a notified configuration.
+ */
+static int md1_sim_update(struct mt6761_md1_ports *p, void __user *ptr, bool slots)
+{
+	u32 cfg[4] = { 1 };
+	int ret = 0;
+
+	if (slots) {
+		if (copy_from_user(cfg, ptr, sizeof(cfg)))
+			return -EFAULT;
+	} else if (get_user(cfg[1], (u32 __user *)ptr)) {
+		return -EFAULT;
+	}
+
+	mutex_lock(&p->config_lock);
+	if (slots || p->sim_setting[0] != cfg[1]) {
+		ret = md1_monitor_post(p, MD1_MONITOR_CFG_UPDATE, cfg[0]);
+		if (!ret) {
+			if (slots)
+				memcpy(p->sim_setting, cfg + 1, sizeof(p->sim_setting));
+			else
+				p->sim_setting[0] = cfg[1];
+		}
+	}
+	mutex_unlock(&p->config_lock);
+	return ret;
 }
 
 static int md1_monitor_control(struct mt6761_md1_ports *p, bool start)
@@ -619,6 +657,29 @@ static long md1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return ret;
 	}
 	switch (cmd) {
+	case _IOW('C', 58, unsigned int):
+		/* Per-modem userspace selection, separate from the LK boot ID. */
+		if (get_user(state, (u32 __user *)ptr))
+			return -EFAULT;
+		WRITE_ONCE(p->user_boot_mode, state);
+		return 0;
+	case _IOR('C', 59, unsigned int):
+		return put_user(READ_ONCE(p->user_boot_mode), (u32 __user *)ptr);
+	case _IOW('C', 23, unsigned int):
+		return md1_sim_update(p, ptr, false);
+	case _IOW('C', 38, unsigned int):
+		return md1_sim_update(p, ptr, true);
+	case _IOR('C', 24, unsigned int):
+	case _IOW('C', 39, unsigned int): {
+		u32 settings[3];
+
+		mutex_lock(&p->config_lock);
+		memcpy(settings, p->sim_setting, sizeof(settings));
+		mutex_unlock(&p->config_lock);
+		if (_IOC_NR(cmd) == 24)
+			return put_user(settings[0], (u32 __user *)ptr);
+		return copy_to_user(ptr, settings, sizeof(settings)) ? -EFAULT : 0;
+	}
 	case _IOW('C', 47, unsigned int[16]): {
 		u32 words[16];
 		int ret;
@@ -736,6 +797,7 @@ struct mt6761_md1_ports *mt6761_md1_ports_alloc(struct device *dev,
 	p->ctrl = c;
 	p->dev = dev;
 	INIT_LIST_HEAD(&p->subscribers);
+	mutex_init(&p->config_lock);
 	spin_lock_init(&p->events_lock);
 	init_waitqueue_head(&p->events_wait);
 	for (i = 0; i < ARRAY_SIZE(p->status); i++) {

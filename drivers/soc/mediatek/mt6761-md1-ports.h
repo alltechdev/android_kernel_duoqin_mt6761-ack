@@ -131,6 +131,7 @@ static inline void md1_port_encode(const struct mt6761_md1_route *r, u8 *frame,
  * MediaTek eccci/fsm/{ccci_fsm_internal.h,ccci_fsm_monitor.c,ccci_fsm_ioctl.c}.
  */
 #define MD1_MONITOR_EXCEPTION	0xfaf50006U
+#define MD1_MONITOR_CFG_UPDATE	0xfaf50009U
 
 static inline u32 md1_monitor_request(unsigned int cmd)
 {

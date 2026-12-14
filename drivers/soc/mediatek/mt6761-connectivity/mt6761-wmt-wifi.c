@@ -224,7 +224,15 @@ int mt6761_wmt_wifi_calibrate(struct mt6761_wmt_wifi *w)
 	/* Both MT6761 PALDO hooks are compiled out. The shared power owner
 	 * already holds VCN33_BT. VCN33_WIFI also feeds the IR transmitter.
 	 */
-	ret = wifi_expect(w, start, sizeof(start), 1);
+	/* F21 firmware also returns 448 bytes after the calibration echo.
+	 * Stock wmt_core_init_script_retry reads the six-byte prefix and
+	 * exempts opcode 0x14 from its fixed comparison. Keep validating
+	 * the complete WMT envelope, status and subcommand here. Backup
+	 * data is requested separately with subcommand 3.
+	 */
+	ret = wifi_command(w, start, sizeof(start));
+	if (!ret && ((w->size != 6 && w->size != 454) || w->event[5] != 1))
+		ret = -EPROTO;
 	if (ret)
 		goto out;
 	ret = wifi_command(w, backup, sizeof(backup));

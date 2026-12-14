@@ -58,6 +58,18 @@ int mt6761_wifi_station_auth(struct mt6761_wifi_pdma *p, u8 pid, const u8 *local
 /* Supported Operating Classes and Extended Capabilities, each with ID and length. */
 #define MT6761_ASSOC_EXTRA_MAX (2 * (2 + 255))
 
+#define MT6761_WIFI_GROUP_MAX 32
+
+struct mt6761_wifi_groups {
+	bool broadcast;
+	bool multicast;
+	bool all;
+	u8 count;
+	u8 addr[MT6761_WIFI_GROUP_MAX][6];
+};
+
+int mt6761_wifi_station_groups(struct mt6761_wifi_pdma *p, u8 *seq,
+			       const struct mt6761_wifi_groups *groups);
 int mt6761_wifi_pm_link(struct mt6761_wifi_pdma *p, u8 *seq, u16 aid,
 			 u16 beacon_interval, u8 dtim);
 int mt6761_wifi_pm_active(struct mt6761_wifi_pdma *p, u8 *seq);

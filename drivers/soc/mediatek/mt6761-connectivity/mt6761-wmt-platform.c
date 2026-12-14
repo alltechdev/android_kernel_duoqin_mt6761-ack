@@ -55,6 +55,7 @@ struct f21_conn {
 	struct cfg80211_scan_request *scan_req;
 	struct sk_buff_head tx_queue;
 	struct work_struct tx_work;
+	struct work_struct groups_work;
 	struct f21_join join;
 	struct delayed_work join_timeout;
 	bool join_fault;
@@ -1201,6 +1202,7 @@ static int f21_station_close(struct net_device *dev)
 	netif_carrier_off(dev);
 	mutex_unlock(&c->lock);
 	cancel_work_sync(&c->tx_work);
+	cancel_work_sync(&c->groups_work);
 	skb_queue_purge(&c->tx_queue);
 	return 0;
 }
@@ -1259,7 +1261,57 @@ static netdev_tx_t f21_station_xmit(struct sk_buff *skb, struct net_device *dev)
 	return NETDEV_TX_OK;
 }
 
+/* ndo_set_rx_mode runs under the address lock. Snapshot the list in
+ * process context and drop the spinlock before acquiring AXI ownership.
+ */
+static void f21_station_groups(struct work_struct *work)
+{
+	struct f21_conn *c = container_of(work, struct f21_conn, groups_work);
+	struct mt6761_wifi_groups groups = {};
+	struct netdev_hw_addr *ha;
+	struct net_device *dev;
+	int ret;
+
+	mutex_lock(&c->lock);
+	if (c->shutdown || !c->station_up || !c->servicing)
+		goto out;
+	dev = c->netdev;
+	netif_addr_lock_bh(dev);
+	groups.broadcast = dev->flags & IFF_BROADCAST;
+	groups.multicast = dev->flags & IFF_MULTICAST;
+	if (groups.multicast) {
+		groups.all = (dev->flags & IFF_ALLMULTI) ||
+			     netdev_mc_count(dev) > MT6761_WIFI_GROUP_MAX;
+		if (!groups.all) {
+			netdev_for_each_mc_addr(ha, dev) {
+				if (WARN_ON_ONCE(groups.count >= ARRAY_SIZE(groups.addr)))
+					break;
+				memcpy(groups.addr[groups.count++], ha->addr, ETH_ALEN);
+			}
+		}
+	}
+	netif_addr_unlock_bh(dev);
+	ret = f21_own(c, true);
+	if (!ret) {
+		ret = mt6761_wifi_station_groups(&c->pdma, &c->sequence, &groups);
+		if (f21_own(c, false))
+			f21_stop(c);
+	}
+	if (ret)
+		dev_warn_ratelimited(c->hif->dev, "station group update failed: %d\n", ret);
+out:
+	mutex_unlock(&c->lock);
+}
+
+static void f21_station_rx_mode(struct net_device *dev)
+{
+	struct f21_conn *c = f21_station_conn(dev);
+
+	schedule_work(&c->groups_work);
+}
+
 static const struct net_device_ops f21_netdev_ops = {
+	.ndo_set_rx_mode = f21_station_rx_mode,
 	.ndo_open = f21_station_open,
 	.ndo_stop = f21_station_close,
 	.ndo_start_xmit = f21_station_xmit,
@@ -1513,6 +1565,7 @@ static int f21_conn_probe(struct platform_device *pdev)
 	mutex_init(&c->lock);
 	init_completion(&c->writable);
 	skb_queue_head_init(&c->tx_queue);
+	INIT_WORK(&c->groups_work, f21_station_groups);
 	INIT_WORK(&c->tx_work, f21_station_tx);
 	INIT_WORK(&c->service, f21_service);
 	INIT_DELAYED_WORK(&c->join_timeout, f21_join_timeout);
@@ -1559,6 +1612,7 @@ static void f21_conn_shutdown(struct platform_device *pdev)
 		cancel_work_sync(&c->service);
 	if (c->netdev) {
 		unregister_netdev(c->netdev);
+		cancel_work_sync(&c->groups_work);
 		free_netdev(c->netdev);
 		c->netdev = NULL;
 	}

@@ -660,6 +660,51 @@ int mt6761_wifi_station_auth(struct mt6761_wifi_pdma *p, u8 pid, const u8 *local
 }
 
 /*
+ * gen4m os/linux/gl_init.c wlanSetMulticastListWorkQueue and
+ * common/wlan_oid.c wlanoidSetPacketFilter / wlanoidSetMulticastList.
+ * The firmware applies these settings to ordinary station reception.
+ */
+int mt6761_wifi_station_groups(struct mt6761_wifi_pdma *p, u8 *seq,
+			       const struct mt6761_wifi_groups *groups)
+{
+	u8 cmd[N9_HEADER + 8 + MT6761_WIFI_GROUP_MAX * 6] = {};
+	u8 *data = cmd + N9_HEADER;
+	u32 filter;
+	int ret;
+
+	if (!p || !seq || !groups || groups->count > MT6761_WIFI_GROUP_MAX ||
+	    (!groups->multicast && (groups->all || groups->count)) ||
+	    (groups->all && groups->count))
+		return -EINVAL;
+	for (unsigned int i = 0; i < groups->count; i++)
+		if (!(groups->addr[i][0] & 1))
+			return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+
+	filter = groups->broadcast ? BIT(3) : 0;
+	if (groups->multicast)
+		filter |= groups->all ? BIT(2) : BIT(1);
+	n9_header(cmd, N9_HEADER + 68, 0x0a, true, *seq + 1);
+	put_unaligned_le32(filter, data);
+	ret = mt6761_wifi_pdma_command(p, false, cmd, N9_HEADER + 68);
+	if (ret)
+		return ret;
+	*seq = cmd[39];
+	if (!(filter & BIT(1)))
+		return 0;
+
+	/* Set the full table for BSS 0, including a zero count on last leave. */
+	n9_header(cmd, sizeof(cmd), 0xc1, true, *seq + 1);
+	put_unaligned_le32(groups->count, data);
+	memcpy(data + 8, groups->addr, groups->count * 6);
+	ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
+	if (!ret)
+		*seq = cmd[39];
+	return ret;
+}
+
+/*
  * gen4m nic/nic.c nicPmIndicateBssConnected, nicPmIndicateBssAbort
  * and nicConfigPowerSaveProfile. BSS 0 uses legacy infrastructure mode.
  * ATIM and U-APSD are absent. A zero AID with no timing aborts the link.

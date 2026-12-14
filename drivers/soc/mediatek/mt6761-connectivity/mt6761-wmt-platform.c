@@ -32,6 +32,7 @@ struct f21_join {
 	u64 connected_at;
 	u64 rx_bytes;
 	u32 rx_packets;
+	u16 rx_rate;
 	u8 ssid[IEEE80211_MAX_SSID_LEN];
 	unsigned long deadline;
 	u8 peer_seq;
@@ -391,6 +392,7 @@ static void f21_rx_ethernet(struct f21_conn *c, const u8 *frame, size_t bytes)
 	}
 	j->rx_packets++;
 	j->rx_bytes += msdu.length;
+	j->rx_rate = msdu.legacy_rate;
 	dev->stats.rx_packets++;
 	dev->stats.rx_bytes += msdu.length;
 }
@@ -1079,6 +1081,10 @@ static int f21_get_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 			       BIT_ULL(NL80211_STA_INFO_SIGNAL) |
 			       BIT_ULL(NL80211_STA_INFO_RX_BYTES64) |
 			       BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
+		if (j->rx_rate) {
+			info->rxrate = (struct rate_info){ .legacy = j->rx_rate };
+			info->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
+		}
 		ret = 0;
 	}
 	mutex_unlock(&c->lock);

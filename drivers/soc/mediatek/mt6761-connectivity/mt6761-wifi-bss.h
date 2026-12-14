@@ -115,7 +115,26 @@ static inline int mt6761_wifi_unicast(const u8 *addr)
 struct mt6761_wifi_msdu {
 	const u8 *ethernet;
 	u16 length;
+	u16 legacy_rate;
 };
+
+/* gen4m nic/nic_rate.c nicHwRateOfdmStr and include/nic/nic_rx.h.
+ * RX vector 0 uses a hardware index, not an 802.11 supported-rate IE.
+ * Return 100 kbit/s units for cfg80211, or zero for unknown formats.
+ */
+static inline u16 mt6761_wifi_rx_rate(u16 vector)
+{
+	static const u16 cck[] = { 10, 20, 55, 110 };
+	static const u16 ofdm[] = { 480, 240, 120, 60, 540, 360, 180, 90 };
+	u8 mode = (vector >> 12) & 7;
+	u8 index = vector & 127;
+
+	if (!mode && index < 4)
+		return cck[index];
+	if (mode == 1 && index >= 8 && index <= 15)
+		return ofdm[index - 8];
+	return 0;
+}
 
 static inline int mt6761_wifi_open_msdu(const u8 *buf, size_t bytes,
 					const u8 *local, const u8 *ap, u8 channel,
@@ -123,6 +142,7 @@ static inline int mt6761_wifi_open_msdu(const u8 *buf, size_t bytes,
 {
 	u16 count, type, status, fc;
 	size_t off = 16 + 16; /* F21 RXD V1 and group 4 */
+	size_t vector;
 	const u8 *eth;
 
 	if (!buf || !local || !ap || !out)
@@ -152,6 +172,7 @@ static inline int mt6761_wifi_open_msdu(const u8 *buf, size_t bytes,
 		off += 16;
 	if (type & 0x400)
 		off += 8;
+	vector = off;
 	if (type & 0x800)
 		off += 24;
 	if (buf[6] & 0x40)
@@ -165,6 +186,7 @@ static inline int mt6761_wifi_open_msdu(const u8 *buf, size_t bytes,
 		return -EBADMSG;
 	out->ethernet = eth;
 	out->length = count - off;
+	out->legacy_rate = type & 0x800 ? mt6761_wifi_rx_rate(get_unaligned_le16(buf + vector)) : 0;
 	return 0;
 }
 

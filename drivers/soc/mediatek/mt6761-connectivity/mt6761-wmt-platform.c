@@ -35,6 +35,7 @@ struct f21_conn {
 	u8 board_addr[ETH_ALEN];
 	u8 nvram[MT6761_WIFI_NVRAM_BYTES];
 	u32 reported;
+	u32 rate_sets;
 	struct completion writable;
 	struct work_struct service;
 	struct delayed_work roc_timeout;
@@ -192,6 +193,11 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 	 * PDMA reposts the buffer. Never log addresses or network names.
 	 */
 	if (!mt6761_wifi_bss_decode(frame, len, &bss)) {
+		struct mt6761_wifi_rates rates;
+
+		/* Keep scan visibility independent of support for the AP's basic rates. */
+		if (!mt6761_wifi_rates_parse(bss.frame + 36, bss.length - 36, &rates))
+			c->rate_sets++;
 		if (c->wiphy && f21_phy_inform(c->wiphy, &bss))
 			c->reported++;
 		if (!c->rx_bss++)
@@ -312,8 +318,10 @@ static int f21_stop(struct f21_conn *c)
 	if (c->servicing)
 		dev_info(c->hif->dev, "WLAN received %u events, %u undecoded, %u data and %u BSS frames\n",
 			 c->rx_events, c->rx_invalid, c->rx_data, c->rx_bss);
-	if (c->servicing && c->wiphy)
+	if (c->servicing && c->wiphy) {
 		dev_info(c->hif->dev, "WLAN cfg80211 accepted %u BSS frames\n", c->reported);
+		dev_info(c->hif->dev, "WLAN decoded %u legacy rate sets\n", c->rate_sets);
+	}
 	if (c->scan_channels)
 		dev_warn(c->hif->dev, "WLAN scan %u stopped before completion\n", c->scan_id);
 	cancel_delayed_work(&c->scan_timeout);
@@ -394,6 +402,7 @@ static int f21_download(struct f21_conn *c)
 	c->rx_data = 0;
 	c->rx_bss = 0;
 	c->reported = 0;
+	c->rate_sets = 0;
 	c->sequence = 0;
 	ret = f21_own(c, true);
 	if (!ret)

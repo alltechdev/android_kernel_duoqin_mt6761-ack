@@ -21,6 +21,79 @@ struct mt6761_wifi_bss {
 	u8 rcpi;
 };
 
+struct mt6761_wifi_rates {
+	u16 supported;
+	u16 basic;
+	u16 fixed;
+	u8 phy;
+};
+
+/*
+ * gen4m include/nic/wlan_def.h and nicTxUpdateStaRecDefaultRate.
+ * Values on air are half-Mbps units. Firmware uses a sparse bitmap
+ * with two unused DSSS slots before OFDM and separate fixed-rate codes.
+ */
+static inline int mt6761_wifi_rates_parse(const u8 *ies, size_t len,
+					  struct mt6761_wifi_rates *out)
+{
+	static const u8 rates[] = { 2, 4, 11, 22, 0, 0, 12, 18, 24, 36, 48, 72, 96, 108 };
+	static const u8 codes[] = { 0, 1, 2, 3, 0, 0, 0x4b, 0x4f, 0x4a, 0x4e,
+				    0x49, 0x4d, 0x48, 0x4c };
+	struct mt6761_wifi_rates r = {};
+	unsigned int seen = 0;
+
+	if (!ies || !out)
+		return -EINVAL;
+	while (len) {
+		u8 id, n;
+
+		if (len < 2 || ies[1] > len - 2)
+			return -EMSGSIZE;
+		id = ies[0];
+		n = ies[1];
+		ies += 2;
+		len -= 2 + n;
+		if (id == 1 || id == 50) {
+			unsigned int flag = id == 1 ? 1 : 2;
+
+			if ((seen & flag) || !n || (id == 1 && n > 8))
+				return -EBADMSG;
+			seen |= flag;
+			for (unsigned int j = 0; j < n; j++) {
+				unsigned int i;
+				u8 rate = ies[j] & 0x7f;
+
+				for (i = 0; i < sizeof(rates); i++)
+					if (rate && rates[i] == rate)
+						break;
+				if (i == sizeof(rates)) {
+					if (ies[j] & 0x80)
+						return -EOPNOTSUPP;
+					continue;
+				}
+				r.supported |= 1U << i;
+				if (ies[j] & 0x80)
+					r.basic |= 1U << i;
+			}
+		}
+		ies += n;
+	}
+	if (!(seen & 1) || !r.supported)
+		return -ENODATA;
+	if (r.supported & 0xf)
+		r.phy |= 1;
+	if (r.supported & 0x3fc0)
+		r.phy |= 2;
+	for (unsigned int i = 0; i < sizeof(rates); i++) {
+		if ((r.basic ? r.basic : r.supported) & (1U << i)) {
+			r.fixed = codes[i];
+			break;
+		}
+	}
+	*out = r;
+	return 0;
+}
+
 /* RCPI has half-dBm resolution. cfg80211 expects hundredths of a dBm. */
 static inline int mt6761_wifi_rcpi_mbm(u8 rcpi)
 {

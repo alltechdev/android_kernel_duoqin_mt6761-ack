@@ -4,13 +4,13 @@ Android Common Kernel 6.18.39 for the MediaTek MT6761, based on
 [AOSP android17-6.18](https://android.googlesource.com/kernel/common/+/58e1a36bc54cdd07a88ad6196c92340ba2797a9f).
 
 [LineageOS 24](https://github.com/alltechdev/android_device_duoqin_f21pro)
-reached the launcher on a revision 1 phone. USB, eMMC, display, touch and
-battery reporting have been exercised.
+boots to the launcher. USB, eMMC, display, touch and battery reporting
+have been exercised on the F21 Pro.
 
-With manual modem startup and LTE enabled, Android loaded the SIM and
-registered on LTE. Voice service and mobile data remain unavailable.
-Wi-Fi receives beacons. Association, Bluetooth, audio, suspend and
-revision 2 hardware still need testing.
+The modem starts automatically. IMS registers, outgoing calls connect
+and LTE data passes traffic. Wi-Fi receives beacons during passive scans
+on channels 1–11. Association, Bluetooth, two-way audio and suspend
+still need testing.
 
 ## Build
 

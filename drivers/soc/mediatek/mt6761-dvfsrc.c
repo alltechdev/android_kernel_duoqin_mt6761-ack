@@ -157,15 +157,18 @@ static int mt6761_wait_level(void __iomem *base, u32 gear,
 	u32 level;
 	int ret;
 
+	/* Match the MT6761 4.19 driver's 1 us sampling interval. Sleeping
+	 * between reads can miss an idle window during rapid vote changes.
+	 */
 	udelay(1);
-	ret = readl_poll_timeout(base + MT6761_DVFSRC_LEVEL, level,
-				 !(level & 0xffff), 1, 1000);
+	ret = readl_poll_timeout_atomic(base + MT6761_DVFSRC_LEVEL, level,
+					!(level & 0xffff), 1, 1000);
 	if (status)
 		status->idle_seen = !ret;
 	if (!ret) {
 		udelay(1);
-		ret = readl_poll_timeout(base + MT6761_DVFSRC_LEVEL, level,
-					 mt6761_vcore_ready(level, gear), 1, 1000);
+		ret = readl_poll_timeout_atomic(base + MT6761_DVFSRC_LEVEL, level,
+						mt6761_vcore_ready(level, gear), 1, 1000);
 	}
 	if (status)
 		status->level = level;

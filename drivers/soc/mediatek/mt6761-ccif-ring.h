@@ -207,11 +207,16 @@ static inline int mt6761_ccif_init_bank(u8 *bank, u32 bytes, bool exception)
 	return used;
 }
 
-static inline bool mt6761_ccif_valid_fifo(const u8 *ctrl, struct mt6761_ccif_fifo *fifo)
+/* TX read is a peer progress counter used only for space accounting.
+ * MD6293 advances it a word at a time. Keep all frame offsets 8-byte aligned.
+ */
+static inline bool mt6761_ccif_valid_fifo(const u8 *ctrl, struct mt6761_ccif_fifo *fifo,
+					  bool tx)
 {
 	fifo->rd = get_unaligned_le32(ctrl);
 	fifo->wr = get_unaligned_le32(ctrl + 4);
-	if (get_unaligned_le32(ctrl + 8) != fifo->length || ((fifo->rd | fifo->wr) & 7))
+	if (get_unaligned_le32(ctrl + 8) != fifo->length ||
+	    (fifo->rd & (tx ? 3 : 7)) || (fifo->wr & 7))
 		return false;
 	if (!fifo->length)
 		return !fifo->rd && !fifo->wr;
@@ -236,8 +241,8 @@ static inline int mt6761_ccif_parse_ring(const u8 *bank, u32 bytes, bool excepti
 	    get_unaligned_le32(p + 4) != MT6761_CCIF_RING_HEAD ||
 	    get_unaligned_le32(end) != MT6761_CCIF_RING_TAIL ||
 	    get_unaligned_le32(end + 4) != MT6761_CCIF_RING_TAIL ||
-	    !mt6761_ccif_valid_fifo(p + 8, &r.rx) ||
-	    !mt6761_ccif_valid_fifo(p + 20, &r.tx))
+	    !mt6761_ccif_valid_fifo(p + 8, &r.rx, false) ||
+	    !mt6761_ccif_valid_fifo(p + 20, &r.tx, true))
 		return -EBADMSG;
 	*ring = r;
 	return 0;

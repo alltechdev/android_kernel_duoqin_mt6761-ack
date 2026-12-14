@@ -13,6 +13,14 @@
 #endif
 #include "mt6761-md1-controller.h"
 
+#include "mt6761-md1-status.h"
+
+static void md1_status(struct mt6761_md1_controller *c, int type)
+{
+	if (c->ops && c->ops->status)
+		c->ops->status(c->data, type);
+}
+
 #define MD1_BOOT_MS	30000
 #define MD1_FRAME_MAX	3584
 #define MD1_DRAIN_MAX	32
@@ -112,6 +120,7 @@ static int md1_control_hs1(struct mt6761_md1_controller *c)
 	if (ret)
 		return ret;
 	sm->state = MD1_SM_WAIT_HS2;
+	md1_status(c, MD1_EVENT_HS1);
 	dev_info(c->power.res->dev, "MD1 HS1 replied with %d runtime bytes\n", len);
 	return 0;
 }
@@ -163,6 +172,7 @@ static int md1_control_drain(struct mt6761_md1_controller *c, u32 q)
 			ret = mt6761_md1_power_ready(&c->power);
 			if (ret)
 				return ret;
+			md1_status(c, MD1_EVENT_READY);
 			if (c->ops && c->ops->ready)
 				c->ops->ready(c->data);
 			dev_info(c->power.res->dev, "MD1 HS2 accepted\n");
@@ -244,6 +254,7 @@ static int md1_exception(struct mt6761_md1_controller *c, u32 bits)
 						 MT6761_CCIF_BUSY_US);
 		if (ret)
 			return ret;
+		md1_status(c, MD1_EVENT_EXCEPTION);
 		c->ee = MD1_EE_WAIT_RESET;
 		c->deadline = jiffies + msecs_to_jiffies(5000);
 	}
@@ -298,7 +309,9 @@ static void md1_control_fail(struct mt6761_md1_controller *c, int error)
 		"MD1 failure %d in phase %d, pending %#x, missing features %#llx\n",
 		error, c->power.shmem->state, c->last_bits, (unsigned long long)c->missing);
 	c->stop_error = mt6761_md1_power_down(&c->power);
-	if (c->stop_error)
+	if (!c->stop_error)
+		md1_status(c, MD1_EVENT_STOP);
+	else
 		dev_err(c->power.res->dev, "MD1 shutdown failed (%d)\n", c->stop_error);
 }
 
@@ -396,6 +409,7 @@ out:
 
 int mt6761_md1_controller_stop(struct mt6761_md1_controller *c)
 {
+	bool was_active;
 	int ret;
 
 	if (!c->bound)
@@ -405,11 +419,15 @@ int mt6761_md1_controller_stop(struct mt6761_md1_controller *c)
 		mutex_unlock(&c->lock);
 		return -EBUSY;
 	}
+	was_active = c->active;
+
 	c->stopping = true;
 	c->active = false;
 	c->throttled = 0;
 	ret = mt6761_md1_power_down(&c->power);
 	c->stop_error = ret;
+	if (!ret && was_active)
+		md1_status(c, MD1_EVENT_STOP);
 	mutex_unlock(&c->lock);
 	cancel_delayed_work_sync(&c->work);
 	mutex_lock(&c->lock);

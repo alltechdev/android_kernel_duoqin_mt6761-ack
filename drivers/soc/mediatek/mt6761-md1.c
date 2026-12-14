@@ -72,6 +72,13 @@ static void md1_packet(void *data, u32 id, const u8 *payload, u32 bytes)
 	mt6761_md1_net_packet(md->net, id, payload, bytes);
 }
 
+static void md1_status_event(void *data, int type)
+{
+	struct mt6761_md1 *md = data;
+
+	mt6761_md1_ports_status(md->ports, type);
+}
+
 static void md1_ready(void *data)
 {
 	struct mt6761_md1 *md = data;
@@ -118,6 +125,7 @@ static const struct mt6761_md1_controller_ops md1_ops = {
 	.frame = md1_dispatch,
 	.packet = md1_packet,
 	.ready = md1_ready,
+	.status = md1_status_event,
 	.flush = md1_flush,
 };
 

@@ -173,5 +173,6 @@ int mt6761_md1_monitor_send(struct mt6761_md1_ports *p, u32 message);
 int mt6761_md1_ports_frame(void *data, u32 queue, const u8 *frame, u32 bytes);
 int mt6761_md1_ports_rpc_tx_locked(struct mt6761_md1_ports *p, u8 *frame, u32 bytes);
 void mt6761_md1_ports_flush(void *data);
+void mt6761_md1_ports_status(struct mt6761_md1_ports *p, int type);
 #endif
 #endif

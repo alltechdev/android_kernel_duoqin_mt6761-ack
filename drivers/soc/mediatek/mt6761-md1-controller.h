@@ -20,6 +20,7 @@ struct mt6761_md1_controller_ops {
 	void (*signal)(void *data, u32 bits);
 	/* Called under the controller lock only after HS2 and VCORE release. */
 	void (*ready)(void *data);
+	void (*status)(void *data, int type);
 	void (*flush)(void *data);
 };
 

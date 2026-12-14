@@ -164,6 +164,7 @@ static inline void md1_monitor_encode(u8 *frame, u32 message, u32 reserved)
 struct device;
 struct mt6761_md1_controller;
 struct mt6761_md1_ports;
+int mt6761_md1_set_boot_data(void *data, const u32 words[16]);
 
 struct mt6761_md1_ports *mt6761_md1_ports_alloc(struct device *dev,
 						struct mt6761_md1_controller *c);

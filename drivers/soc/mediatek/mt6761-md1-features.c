@@ -73,7 +73,11 @@ int mt6761_md1_features_parse(struct mt6761_md1_features *f, const u8 *tags,
 		"opt_using_lk_val", "opt_md1_support", "opt_md3_support", "opt_c2k_lte_mode",
 		"opt_eccci_c2k",
 	};
-	struct mt6761_md1_features next = { .support = F21_MD1_SUPPORT, .eccci_c2k = true };
+	struct mt6761_md1_features next = {
+		.support = F21_MD1_SUPPORT,
+		.eccci_c2k = true,
+		.dump_mask = 0xffff,
+	};
 	u32 opts[ARRAY_SIZE(names)] = { 0, F21_MD1_SUPPORT, 0, 0, 1 };
 	u32 i, j, pos = 0, seen = 0, world;
 	int ret;

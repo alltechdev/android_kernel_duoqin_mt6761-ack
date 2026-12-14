@@ -416,6 +416,17 @@ static long md1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	if (request)
 		return mt6761_md1_monitor_send(p, request);
 	switch (cmd) {
+	case _IOW('C', 47, unsigned int[16]): {
+		u32 words[16];
+		int ret;
+
+		if (copy_from_user(words, ptr, sizeof(words)))
+			return -EFAULT;
+		down_read(&p->access);
+		ret = p->dead ? -ENODEV : mt6761_md1_set_boot_data(p->ctrl->data, words);
+		up_read(&p->access);
+		return ret;
+	}
 	case _IO('C', 12):
 		if (copy_from_user(&state, ptr, sizeof(state)))
 			return -EFAULT;

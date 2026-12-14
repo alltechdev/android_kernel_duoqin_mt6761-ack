@@ -88,6 +88,17 @@ static void md1_flush(void *data)
 	mt6761_md1_rpc_reset(&md->rpc);
 }
 
+int mt6761_md1_set_boot_data(void *data, const u32 words[16])
+{
+	struct mt6761_md1 *md = data;
+	int ret;
+
+	mutex_lock(&md->lifecycle);
+	ret = md->shutdown ? -ESHUTDOWN : mt6761_md1_boot_config(&md->features, words);
+	mutex_unlock(&md->lifecycle);
+	return ret;
+}
+
 static int md1_control(void *data, bool on);
 
 static void md1_signal(void *data, u32 bits)

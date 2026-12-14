@@ -19,9 +19,24 @@ struct mt6761_md1_features {
 	/* SET_BOOT_DATA and IPC time zone, initially zero as in CCCI. */
 	u8 logging_mode;
 	u32 sbp;
+	u32 dump_mask;
 	s32 timezone;
 	s32 dst;
 };
+
+/* F21 eccci/ccci_modem.c: ccci_md_set_boot_data and get_booting_start_id.
+ * The log selector occupies only bits 15:8 of BOOT_INFO. SBP is a full word.
+ */
+static inline int mt6761_md1_boot_config(struct mt6761_md1_features *f, const u32 data[16])
+{
+	/* Raw port dumps and custom register capture are not supported. */
+	if (data[2] != ~0U && data[2] != 0xffff && data[2] != 0)
+		return -EOPNOTSUPP;
+	f->logging_mode = data[0] & 0xff;
+	f->sbp = data[1];
+	f->dump_mask = data[2] == ~0U ? f->dump_mask : data[2];
+	return 0;
+}
 
 int mt6761_md1_features_parse(struct mt6761_md1_features *f, const u8 *tags,
 			      u32 len, u32 count);

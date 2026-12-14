@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* MT6761 fixed SoC transport suppliers and shared WLAN power ownership. */
 #include <linux/delay.h>
+#include <linux/etherdevice.h>
 #include <linux/jiffies.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -24,6 +25,13 @@ struct f21_conn {
 	struct mutex power_lock;
 	struct mutex lock;
 	struct wiphy *wiphy;
+	struct net_device *netdev;
+	struct cfg80211_scan_request *scan_req;
+	struct sk_buff_head tx_queue;
+	struct work_struct tx_work;
+	struct mt6761_wifi_peer ap;
+	bool station_up;
+	bool station_power;
 	u8 board_addr[ETH_ALEN];
 	u32 reported;
 	struct completion writable;
@@ -114,6 +122,18 @@ static void f21_schedule(void *data)
 	schedule_work(&c->service);
 }
 
+/* cfg80211 queues completion on the wiphy worker. Serialize with ndo_stop. */
+static void f21_scan_finish(struct f21_conn *c, bool aborted)
+{
+	struct cfg80211_scan_info info = { .aborted = aborted };
+
+	lockdep_assert_held(&c->lock);
+	if (c->scan_req) {
+		cfg80211_scan_done(c->scan_req, &info);
+		c->scan_req = NULL;
+	}
+}
+
 static void f21_rx(void *data, bool event, const void *frame, size_t len)
 {
 	struct f21_conn *c = data;
@@ -149,6 +169,7 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 				 c->scan_id, c->scan_channels);
 		cancel_delayed_work(&c->scan_timeout);
 		c->scan_channels = 0;
+		f21_scan_finish(c, result != 0);
 		dev_info(c->hif->dev, "WLAN scan %u channels %u state %u beacons %u\n",
 			 c->scan_id, msg.payload[4], msg.payload[5],
 			 get_unaligned_le32(msg.payload + 8));
@@ -250,6 +271,11 @@ static int f21_stop(struct f21_conn *c)
 		dev_warn(c->hif->dev, "WLAN scan %u stopped before completion\n", c->scan_id);
 	cancel_delayed_work(&c->scan_timeout);
 	c->scan_channels = 0;
+	f21_scan_finish(c, true);
+	if (c->netdev) {
+		netif_carrier_off(c->netdev);
+		netif_stop_queue(c->netdev);
+	}
 	c->servicing = false;
 	/*
 	 * Never cancel work synchronously here: the worker takes this lock.
@@ -411,11 +437,182 @@ static ssize_t wlan_nvram_write(struct file *file, struct kobject *kobj,
 static const BIN_ATTR_WO(wlan_nvram, 0);
 
 /* Bring-up control. Firmware is unavailable during early built-in probe. */
+static int f21_scan_submit(struct f21_conn *c, const u8 *channels, u8 n_channels);
+
+static int f21_station_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req)
+{
+	struct f21_phy *phy = wiphy_priv(wiphy);
+	struct f21_conn *c = phy->conn;
+	u8 channels[ARRAY_SIZE(phy->channels)];
+	int ret;
+
+	if (req->wdev != &phy->station || !req->n_channels ||
+	    req->n_channels > ARRAY_SIZE(channels))
+		return -EINVAL;
+	if (req->n_ssids || req->ie_len || req->duration_mandatory ||
+	    (req->flags & ~NL80211_SCAN_FLAG_FLUSH) || !is_broadcast_ether_addr(req->bssid))
+		return -EOPNOTSUPP;
+	for (unsigned int i = 0; i < req->n_channels; i++) {
+		if (req->channels[i]->band != NL80211_BAND_2GHZ)
+			return -EINVAL;
+		channels[i] = req->channels[i]->hw_value;
+	}
+	mutex_lock(&c->lock);
+	ret = c->station_up ? f21_scan_submit(c, channels, req->n_channels) : -ENETDOWN;
+	if (!ret)
+		c->scan_req = req;
+	mutex_unlock(&c->lock);
+	return ret;
+}
+
+static void f21_station_abort(struct wiphy *wiphy, struct wireless_dev *wdev)
+{
+	struct f21_phy *phy = wiphy_priv(wiphy);
+	struct f21_conn *c = phy->conn;
+
+	mutex_lock(&c->lock);
+	/* Keep the firmware token busy until its event or the timeout. */
+	if (wdev == &phy->station)
+		f21_scan_finish(c, true);
+	mutex_unlock(&c->lock);
+}
+
+static const struct cfg80211_ops f21_cfg_ops = {
+	.scan = f21_station_scan,
+	.abort_scan = f21_station_abort,
+};
+
+static struct f21_conn *f21_station_conn(struct net_device *dev)
+{
+	struct f21_phy *phy = wiphy_priv(dev->ieee80211_ptr->wiphy);
+
+	return phy->conn;
+}
+
+static int f21_station_open(struct net_device *dev)
+{
+	struct f21_conn *c = f21_station_conn(dev);
+	int ret = 0;
+
+	mutex_lock(&c->lock);
+	if (c->shutdown || c->netdev != dev)
+		ret = -ENODEV;
+	else if (!c->servicing) {
+		ret = f21_start(c);
+		c->station_power = !ret;
+	}
+	if (!ret) {
+		c->station_up = true;
+		netif_carrier_off(dev);
+		netif_stop_queue(dev);
+	}
+	mutex_unlock(&c->lock);
+	return ret;
+}
+
+static int f21_station_close(struct net_device *dev)
+{
+	struct f21_conn *c = f21_station_conn(dev);
+
+	netif_tx_disable(dev);
+	mutex_lock(&c->lock);
+	c->station_up = false;
+	f21_scan_finish(c, true);
+	if (c->station_power && c->servicing && f21_stop(c))
+		netdev_err(dev, "WLAN shutdown failed\n");
+	c->station_power = false;
+	netif_carrier_off(dev);
+	mutex_unlock(&c->lock);
+	cancel_work_sync(&c->tx_work);
+	skb_queue_purge(&c->tx_queue);
+	return 0;
+}
+
+/* AXI ownership can sleep. Only submit after a station link raises carrier. */
+static void f21_station_tx(struct work_struct *work)
+{
+	struct f21_conn *c = container_of(work, struct f21_conn, tx_work);
+	struct net_device *dev = c->netdev;
+	struct sk_buff *skb;
+
+	while ((skb = skb_dequeue(&c->tx_queue))) {
+		int ret = -ENETDOWN;
+
+		mutex_lock(&c->lock);
+		if (c->station_up && c->servicing && netif_carrier_ok(dev) &&
+		    !skb_linearize(skb)) {
+			unsigned int token;
+
+			for (token = 0; token < ARRAY_SIZE(c->pdma.data_busy); token++)
+				if (!c->pdma.data_busy[token])
+					break;
+			ret = token == ARRAY_SIZE(c->pdma.data_busy) ? -ENOSPC : f21_own(c, true);
+			if (!ret) {
+				ret = mt6761_wifi_pdma_ethernet(&c->pdma, token, &c->ap,
+								  skb->data, skb->len);
+				if (f21_own(c, false))
+					f21_stop(c);
+			}
+		}
+		if (!ret) {
+			dev->stats.tx_packets++;
+			dev->stats.tx_bytes += skb->len;
+		} else {
+			dev->stats.tx_dropped++;
+		}
+		if (c->station_up && netif_carrier_ok(dev))
+			netif_wake_queue(dev);
+		mutex_unlock(&c->lock);
+		dev_kfree_skb_any(skb);
+	}
+}
+
+static netdev_tx_t f21_station_xmit(struct sk_buff *skb, struct net_device *dev)
+{
+	struct f21_conn *c = f21_station_conn(dev);
+
+	netif_stop_queue(dev);
+	skb_queue_tail(&c->tx_queue, skb);
+	schedule_work(&c->tx_work);
+	return NETDEV_TX_OK;
+}
+
+static const struct net_device_ops f21_netdev_ops = {
+	.ndo_open = f21_station_open,
+	.ndo_stop = f21_station_close,
+	.ndo_start_xmit = f21_station_xmit,
+};
+
+static struct net_device *f21_station_register(struct wiphy *wiphy)
+{
+	struct f21_phy *phy = wiphy_priv(wiphy);
+	struct net_device *dev;
+	int ret;
+
+	dev = alloc_netdev(0, "wlan%d", NET_NAME_ENUM, ether_setup);
+	if (!dev)
+		return ERR_PTR(-ENOMEM);
+	dev->netdev_ops = &f21_netdev_ops;
+	dev->ieee80211_ptr = &phy->station;
+	phy->station.netdev = dev;
+	SET_NETDEV_DEV(dev, wiphy_dev(wiphy));
+	eth_hw_addr_set(dev, wiphy->perm_addr);
+	netif_carrier_off(dev);
+	ret = register_netdev(dev);
+	if (ret) {
+		phy->station.netdev = NULL;
+		free_netdev(dev);
+		return ERR_PTR(ret);
+	}
+	return dev;
+}
+
 static ssize_t wlan_power_store(struct device *dev, struct device_attribute *attr,
 				const char *buf, size_t count)
 {
 	struct f21_conn *c = dev_get_drvdata(dev);
 	struct wiphy *wiphy;
+	struct net_device *netdev = NULL;
 	u8 addr[ETH_ALEN];
 	bool on;
 	int ret;
@@ -427,6 +624,8 @@ static ssize_t wlan_power_store(struct device *dev, struct device_attribute *att
 	mutex_lock(&c->lock);
 	if (c->shutdown)
 		ret = -ESHUTDOWN;
+	else if (c->station_up)
+		ret = -EBUSY;
 	else
 		ret = on ? f21_start(c) : f21_stop(c);
 	if (!ret && on && !c->wiphy) {
@@ -436,7 +635,15 @@ static ssize_t wlan_power_store(struct device *dev, struct device_attribute *att
 		else
 			memcpy(addr, c->pdma.caps.permanent_addr, sizeof(addr));
 		mutex_unlock(&c->lock);
-		wiphy = f21_phy_register(c->hif->dev, addr);
+		wiphy = f21_phy_register(c->hif->dev, addr, c, &f21_cfg_ops);
+		if (!IS_ERR(wiphy) && is_valid_ether_addr(addr)) {
+			netdev = f21_station_register(wiphy);
+			if (IS_ERR(netdev)) {
+				wiphy_unregister(wiphy);
+				wiphy_free(wiphy);
+				wiphy = ERR_CAST(netdev);
+			}
+		}
 		mutex_lock(&c->lock);
 		if (IS_ERR(wiphy)) {
 			ret = PTR_ERR(wiphy);
@@ -444,6 +651,7 @@ static ssize_t wlan_power_store(struct device *dev, struct device_attribute *att
 				ret, f21_stop(c));
 		} else {
 			c->wiphy = wiphy;
+			c->netdev = netdev;
 			dev_info(dev, "WLAN PHY registered, address source %s\n",
 				 !is_zero_ether_addr(c->board_addr) ? "board" :
 				 is_zero_ether_addr(addr) ? "absent" : "firmware");
@@ -594,6 +802,8 @@ static int f21_conn_probe(struct platform_device *pdev)
 	mutex_init(&c->power_lock);
 	mutex_init(&c->lock);
 	init_completion(&c->writable);
+	skb_queue_head_init(&c->tx_queue);
+	INIT_WORK(&c->tx_work, f21_station_tx);
 	INIT_WORK(&c->service, f21_service);
 	INIT_DELAYED_WORK(&c->scan_timeout, f21_scan_timeout);
 	atomic_set(&c->pending, 0);
@@ -633,6 +843,11 @@ static void f21_conn_shutdown(struct platform_device *pdev)
 	/* Only successful teardown guarantees that the IRQ producer is gone. */
 	if (!ret)
 		cancel_work_sync(&c->service);
+	if (c->netdev) {
+		unregister_netdev(c->netdev);
+		free_netdev(c->netdev);
+		c->netdev = NULL;
+	}
 	if (c->wiphy) {
 		wiphy_unregister(c->wiphy);
 		wiphy_free(c->wiphy);

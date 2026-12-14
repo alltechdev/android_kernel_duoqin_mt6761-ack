@@ -11,24 +11,29 @@
 #include "mt6761-wifi-bss.h"
 
 struct f21_phy {
+	struct f21_conn *conn;
+	struct wireless_dev station;
 	struct ieee80211_supported_band band;
 	struct ieee80211_channel channels[13];
 	struct ieee80211_rate rates[12];
 };
 
-static struct wiphy *f21_phy_register(struct device *dev, const u8 *addr)
+static struct wiphy *f21_phy_register(struct device *dev, const u8 *addr,
+				      struct f21_conn *conn, const struct cfg80211_ops *ops)
 {
-	static const struct cfg80211_ops ops = {};
 	static const int rates[] = { 10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540 };
 	struct f21_phy *phy;
 	struct wiphy *wiphy;
 	int ret;
 
-	wiphy = wiphy_new(&ops, sizeof(*phy));
+	wiphy = wiphy_new(ops, sizeof(*phy));
 	if (!wiphy)
 		return ERR_PTR(-ENOMEM);
 	set_wiphy_dev(wiphy, dev);
 	phy = wiphy_priv(wiphy);
+	phy->conn = conn;
+	phy->station.wiphy = wiphy;
+	phy->station.iftype = NL80211_IFTYPE_STATION;
 	for (unsigned int i = 0; i < ARRAY_SIZE(phy->channels); i++) {
 		struct ieee80211_channel *ch = &phy->channels[i];
 

@@ -123,8 +123,8 @@ static u32 consys_mpu_read(unsigned int field, unsigned int group)
 	return res.a0;
 }
 
-/* BSP region 25 grants only AP (0) and CONN (2) access. Group 0 locks
- * the region until reboot. Never replace a conflicting existing owner.
+/* BSP region 25 grants only AP (0) and CONN (2) access. Group 0 requests
+ * a lock until reboot. Never replace a conflicting existing owner.
  */
 static int consys_protect(struct mt6761_consys_resources *r)
 {
@@ -132,14 +132,16 @@ static int consys_protect(struct mt6761_consys_resources *r)
 	const u32 apc[] = { BIT(31) | (forbid & ~(7U | (7U << 6))), forbid };
 	u32 start = r->emi_base >> 16;
 	u32 end = (r->emi_base + r->emi_size - 1) >> 16;
-	u32 sa = consys_mpu_read(0, 0);
-	u32 ea = consys_mpu_read(1, 0);
+	/* mpu_v1.c uses the low 24 bits for DRAM-relative page numbers. */
+	u32 sa = consys_mpu_read(0, 0) & 0xffffff;
+	u32 ea = consys_mpu_read(1, 0) & 0xffffff;
+	u32 actual[2];
 	int i;
 
 	if ((sa || ea) && (sa != start - (CONN_DRAM_BASE >> 16) ||
 			   ea != end - (CONN_DRAM_BASE >> 16)))
 		return -EBUSY;
-	if (!(consys_mpu_read(2, 0) & BIT(31))) {
+	if (!r->emi_lock_requested && !(consys_mpu_read(2, 0) & BIT(31))) {
 		for (i = 1; i >= 0; i--) {
 			struct arm_smccc_res res;
 
@@ -148,11 +150,23 @@ static int consys_protect(struct mt6761_consys_resources *r)
 			if (res.a0)
 				return -EIO;
 		}
+		r->emi_lock_requested = true;
 	}
-	if (consys_mpu_read(0, 0) != start - (CONN_DRAM_BASE >> 16) ||
-	    consys_mpu_read(1, 0) != end - (CONN_DRAM_BASE >> 16) ||
-	    consys_mpu_read(2, 0) != apc[0] || consys_mpu_read(2, 1) != apc[1])
+	sa = consys_mpu_read(0, 0) & 0xffffff;
+	ea = consys_mpu_read(1, 0) & 0xffffff;
+	/* The lock request is not echoed by the F21 firmware. Check all
+	 * sixteen 3-bit domain permissions on every power-up.
+	 */
+	actual[0] = consys_mpu_read(2, 0);
+	actual[1] = consys_mpu_read(2, 1);
+	if (sa != start - (CONN_DRAM_BASE >> 16) || ea != end - (CONN_DRAM_BASE >> 16) ||
+	    ((actual[0] ^ apc[0]) & ~BIT(31)) || actual[1] != apc[1]) {
+#ifdef __KERNEL__
+		dev_err(r->dev, "CONSYS region %d readback pages %#x-%#x APC %#x/%#x\n",
+			CONN_MPU_REGION, sa, ea, actual[0], actual[1]);
+#endif
 		return -EACCES;
+	}
 	return 0;
 }
 

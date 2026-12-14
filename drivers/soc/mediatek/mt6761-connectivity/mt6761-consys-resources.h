@@ -30,6 +30,7 @@ struct mt6761_consys_resources {
 	void __iomem *misc_off;
 	phys_addr_t emi_base;
 	size_t emi_size;
+	bool emi_lock_requested;
 };
 
 struct mt6761_consys_version {

@@ -55,6 +55,9 @@ int mt6761_wifi_station_peer(struct mt6761_wifi_pdma *p, u8 *seq,
 int mt6761_wifi_station_auth(struct mt6761_wifi_pdma *p, u8 pid, const u8 *local,
 			     const struct mt6761_wifi_ap *ap);
 
+/* Supported Operating Classes and Extended Capabilities, each with ID and length. */
+#define MT6761_ASSOC_EXTRA_MAX (2 * (2 + 255))
+
 /* Parameters negotiated with a legacy 2.4 GHz infrastructure AP. */
 struct mt6761_wifi_link {
 	const struct mt6761_wifi_ap *ap;
@@ -65,7 +68,11 @@ struct mt6761_wifi_link {
 	bool short_slot;
 	bool erp_protection;
 	bool wpa2_psk_ccmp;
+	u16 extra_len;
+	u8 extra[MT6761_ASSOC_EXTRA_MAX];
 };
+
+int mt6761_wifi_assoc_extra(const u8 *ies, size_t len);
 
 int mt6761_wifi_station_assoc(struct mt6761_wifi_pdma *p, u8 pid, const u8 *local,
 			      const struct mt6761_wifi_link *link);

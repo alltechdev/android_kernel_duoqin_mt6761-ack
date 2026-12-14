@@ -659,6 +659,42 @@ int mt6761_wifi_station_auth(struct mt6761_wifi_pdma *p, u8 pid, const u8 *local
 	return submit_join(p, tx, sizeof(tx));
 }
 
+/* Android supplies these two IEs even for an open infrastructure BSS.
+ * Leave SSID and rate construction to the driver and reject security IEs
+ * until the corresponding key management path is available.
+ */
+int mt6761_wifi_assoc_extra(const u8 *ies, size_t len)
+{
+	bool classes = false, ext = false;
+
+	if (len > MT6761_ASSOC_EXTRA_MAX || (len && !ies))
+		return -EINVAL;
+	while (len) {
+		size_t n;
+
+		if (len < 2 || ies[1] > len - 2)
+			return -EINVAL;
+		n = 2 + ies[1];
+		switch (ies[0]) {
+		case 59: /* Supported Operating Classes */
+			if (classes || ies[1] < 2)
+				return -EINVAL;
+			classes = true;
+			break;
+		case 127: /* Extended Capabilities */
+			if (ext || !ies[1])
+				return -EINVAL;
+			ext = true;
+			break;
+		default:
+			return -EOPNOTSUPP;
+		}
+		ies += n;
+		len -= n;
+	}
+	return 0;
+}
+
 /* gen4m mgmt/assoc.c assocBuildCapabilityInfo and assocBuildReAssocReqFrameCommonIEs.
  * Open infrastructure association after successful Open System authentication.
  * RSN associations require negotiated security IEs and a key installation path.
@@ -667,7 +703,7 @@ int mt6761_wifi_station_assoc(struct mt6761_wifi_pdma *p, u8 pid, const u8 *loca
 			      const struct mt6761_wifi_link *link)
 {
 	static const u8 rate[] = { 2, 4, 11, 22, 0, 0, 12, 18, 24, 36, 48, 72, 96, 108 };
-	u8 tx[32 + 24 + 4 + 34 + 10 + 6] = {};
+	u8 tx[32 + 24 + 4 + 34 + 10 + 6 + MT6761_ASSOC_EXTRA_MAX] = {};
 	struct mt6761_wifi_rates rates;
 	const struct mt6761_wifi_ap *ap;
 	u8 *ie = tx + 32 + 28;
@@ -681,6 +717,9 @@ int mt6761_wifi_station_assoc(struct mt6761_wifi_pdma *p, u8 pid, const u8 *loca
 		return -EINVAL;
 	if (link->wpa2_psk_ccmp)
 		return -EOPNOTSUPP;
+	ret = mt6761_wifi_assoc_extra(link->extra, link->extra_len);
+	if (ret)
+		return ret;
 	ap = link->ap;
 	if (!ap->listen_interval || ap->aid || !mt6761_wifi_unicast(local) ||
 	    !mt6761_wifi_unicast(ap->bssid) || !memcmp(local, ap->bssid, 6))
@@ -712,6 +751,8 @@ int mt6761_wifi_station_assoc(struct mt6761_wifi_pdma *p, u8 pid, const u8 *loca
 		*ie++ = rate[i];
 		(*count)++;
 	}
+	memcpy(ie, link->extra, link->extra_len);
+	ie += link->extra_len;
 	join_header(tx, ie - tx, 0, pid, rates.fixed, local, ap->bssid);
 	return submit_join(p, tx, ie - tx);
 }

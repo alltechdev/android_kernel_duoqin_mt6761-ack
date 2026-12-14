@@ -905,9 +905,12 @@ static int f21_connect(struct wiphy *wiphy, struct net_device *dev,
 	if (sme->pbss || sme->mfp != NL80211_MFP_NO || sme->prev_bssid ||
 	    sme->privacy || sme->crypto.wpa_versions || sme->crypto.n_akm_suites ||
 	    sme->crypto.n_ciphers_pairwise || sme->crypto.cipher_group || sme->key_len ||
-	    sme->ie_len || (sme->auth_type != NL80211_AUTHTYPE_OPEN_SYSTEM &&
-			    sme->auth_type != NL80211_AUTHTYPE_AUTOMATIC))
+	    (sme->auth_type != NL80211_AUTHTYPE_OPEN_SYSTEM &&
+	     sme->auth_type != NL80211_AUTHTYPE_AUTOMATIC))
 		return -EOPNOTSUPP;
+	ret = mt6761_wifi_assoc_extra(sme->ie, sme->ie_len);
+	if (ret)
+		return ret;
 	if (!sme->ssid || !sme->ssid_len || sme->ssid_len > sizeof(j->ssid))
 		return -EINVAL;
 	bss = cfg80211_get_bss(wiphy, sme->channel, sme->bssid, sme->ssid, sme->ssid_len,
@@ -952,6 +955,9 @@ static int f21_connect(struct wiphy *wiphy, struct net_device *dev,
 	j->link.ap = &j->ap;
 	j->link.ssid = j->ssid;
 	j->link.ssid_len = sme->ssid_len;
+	if (sme->ie_len)
+		memcpy(j->link.extra, sme->ie, sme->ie_len);
+	j->link.extra_len = sme->ie_len;
 	j->link.channel = bss->channel->hw_value;
 	j->link.short_preamble = bss->capability & WLAN_CAPABILITY_SHORT_PREAMBLE;
 	j->link.short_slot = bss->capability & WLAN_CAPABILITY_SHORT_SLOT_TIME;

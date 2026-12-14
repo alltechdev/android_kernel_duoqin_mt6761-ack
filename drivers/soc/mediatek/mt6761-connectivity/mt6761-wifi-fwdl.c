@@ -167,6 +167,14 @@ static int n9_caps(struct mt6761_wifi_caps *caps, const struct mt6761_wifi_event
 		if (len > left)
 			return -EBADMSG;
 		switch (type) {
+		case 3: /* gen4m mgmt/rlm_domain.c TAG_CAP_SINGLE_SKU */
+			if (len < 5 || next.single_sku || p[4] > 1)
+				return -EBADMSG;
+			next.single_sku = true;
+			next.efuse_country_valid = p[4];
+			if (next.efuse_country_valid)
+				next.efuse_country = get_unaligned_le32(p);
+			break;
 		case 5: /* TAG_CAP_HW_VERSION */
 			if (len < 3 || next.product || !get_unaligned_le16(p))
 				return -EBADMSG;
@@ -471,6 +479,8 @@ static int n9_runtime_query(struct n9_transfer *x)
 	}
 	p->caps = x->caps;
 #ifdef __KERNEL__
+	dev_info(p->hif->dev, "WLAN single SKU %d eFuse country valid %d\n",
+		 p->caps.single_sku, p->caps.efuse_country_valid);
 	dev_info(p->hif->dev, "WLAN capability V2 chip %#x ECO %u NSS %u bandwidth %u 5GHz %d\n",
 		 p->caps.product, p->caps.eco, p->caps.nss, p->caps.bandwidth, p->caps.band5);
 #endif

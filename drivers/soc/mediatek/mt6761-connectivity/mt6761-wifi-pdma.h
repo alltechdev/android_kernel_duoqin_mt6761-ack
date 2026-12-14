@@ -49,6 +49,9 @@ struct mt6761_wifi_pdma_ops {
 
 /* Runtime firmware capabilities. Valid only after the matching 0xec event. */
 struct mt6761_wifi_caps {
+	u32 efuse_country;
+	bool single_sku;
+	bool efuse_country_valid;
 	u16 product;
 	u8 eco;
 	u8 nss;

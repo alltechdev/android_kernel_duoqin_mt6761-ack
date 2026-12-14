@@ -5,9 +5,12 @@ Android Common Kernel 6.18.39 for the MediaTek MT6761, based on
 
 [LineageOS 24](https://github.com/alltechdev/android_device_duoqin_f21pro)
 reached the launcher on a revision 1 phone. USB, eMMC, display, touch and
-battery reporting have been exercised. Cellular, Wi-Fi and Bluetooth
-remain offline. Audio, suspend and long-term stability need further
-testing. Revision 2 is untested.
+battery reporting have been exercised.
+
+With manual modem startup and LTE enabled, Android loaded the SIM and
+registered on LTE. Voice service and mobile data remain unavailable.
+Wi-Fi receives beacons. Association, Bluetooth, audio, suspend and
+revision 2 hardware still need testing.
 
 ## Build
 

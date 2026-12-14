@@ -21,6 +21,18 @@ struct mt6761_wifi_bss {
 	u8 rcpi;
 };
 
+/* RCPI has half-dBm resolution. cfg80211 expects hundredths of a dBm. */
+static inline int mt6761_wifi_rcpi_mbm(u8 rcpi)
+{
+	return (int)rcpi * 50 - 11000;
+}
+
+static inline int mt6761_wifi_unicast(const u8 *addr)
+{
+	return !(addr[0] & 1) &&
+	       (addr[0] | addr[1] | addr[2] | addr[3] | addr[4] | addr[5]);
+}
+
 /* Frame lifetime ends when the caller returns the descriptor to PDMA. */
 static inline int mt6761_wifi_bss_decode(const u8 *buf, size_t bytes,
 					 struct mt6761_wifi_bss *result)
@@ -59,7 +71,10 @@ static inline int mt6761_wifi_bss_decode(const u8 *buf, size_t bytes,
 	fc = get_unaligned_le16(buf + off);
 	if ((fc & 0xff) != 0x80 && (fc & 0xff) != 0x50)
 		return -ENOMSG;
-	if ((fc & 0xc700) || !buf[5] || buf[5] > 14 || rcpi > 220)
+	if ((fc & 0xc700) || (buf[off + 22] & 0x0f) ||
+	    !mt6761_wifi_unicast(buf + off + 10) ||
+	    !mt6761_wifi_unicast(buf + off + 16) ||
+	    !buf[5] || buf[5] > 14 || rcpi > 220)
 		return -EBADMSG;
 
 	/* Only accept complete information elements, excluding DMA padding. */

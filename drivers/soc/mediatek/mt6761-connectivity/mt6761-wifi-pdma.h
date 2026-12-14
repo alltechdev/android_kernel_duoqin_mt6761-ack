@@ -53,6 +53,7 @@ struct mt6761_wifi_caps {
 	u8 eco;
 	u8 nss;
 	u8 bandwidth;
+	u8 permanent_addr[6];
 	bool band5;
 	bool valid;
 };

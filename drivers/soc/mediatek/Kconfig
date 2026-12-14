@@ -8,6 +8,7 @@ menu "MediaTek SoC drivers"
 config MTK_MT6761_BTIF
 	bool "MediaTek MT6761 shared connectivity transport"
 	depends on ARCH_MEDIATEK && OF && PM && COMMON_CLK_MT6761
+	depends on CFG80211=y
 	select CRC16
 	select CRC32
 	select FW_LOADER

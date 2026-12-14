@@ -12,7 +12,7 @@
 #include "../mt6761-idc.h"
 #include "mt6761-wifi-fwdl.h"
 #include "mt6761-wifi-event.h"
-#include "mt6761-wifi-bss.h"
+#include "mt6761-wifi-cfg80211.h"
 
 struct f21_conn {
 	struct mt6761_wmt_link link;
@@ -20,7 +20,10 @@ struct f21_conn {
 	struct mt6761_wmt_wifi wifi;
 	struct mt6761_wifi_hif *hif;
 	struct mt6761_wifi_pdma pdma;
+	struct mutex power_lock;
 	struct mutex lock;
+	struct wiphy *wiphy;
+	u32 reported;
 	struct completion writable;
 	struct work_struct service;
 	atomic_t pending;
@@ -119,6 +122,8 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 	 * PDMA reposts the buffer. Never log addresses or network names.
 	 */
 	if (!mt6761_wifi_bss_decode(frame, len, &bss)) {
+		if (c->wiphy && f21_phy_inform(c->wiphy, &bss))
+			c->reported++;
 		if (!c->rx_bss++)
 			dev_info(c->hif->dev, "WLAN first BSS channel %u RCPI %u ring %s\n",
 				 bss.channel, bss.rcpi, event ? "event" : "data");
@@ -234,6 +239,8 @@ static int f21_stop(struct f21_conn *c)
 	if (c->servicing)
 		dev_info(c->hif->dev, "WLAN received %u events, %u undecoded, %u data and %u BSS frames\n",
 			 c->rx_events, c->rx_invalid, c->rx_data, c->rx_bss);
+	if (c->servicing && c->wiphy)
+		dev_info(c->hif->dev, "WLAN cfg80211 accepted %u BSS frames\n", c->reported);
 	if (c->scan_channels)
 		dev_warn(c->hif->dev, "WLAN scan %u stopped before completion\n", c->scan_id);
 	c->scan_channels = 0;
@@ -306,6 +313,7 @@ static int f21_download(struct f21_conn *c)
 	c->rx_invalid = 0;
 	c->rx_data = 0;
 	c->rx_bss = 0;
+	c->reported = 0;
 	c->sequence = 0;
 	ret = f21_own(c, true);
 	if (!ret)
@@ -374,18 +382,40 @@ static ssize_t wlan_power_store(struct device *dev, struct device_attribute *att
 				const char *buf, size_t count)
 {
 	struct f21_conn *c = dev_get_drvdata(dev);
+	struct wiphy *wiphy;
+	u8 addr[ETH_ALEN];
 	bool on;
 	int ret;
 
 	ret = kstrtobool(buf, &on);
 	if (ret)
 		return ret;
+	mutex_lock(&c->power_lock);
 	mutex_lock(&c->lock);
 	if (c->shutdown)
 		ret = -ESHUTDOWN;
 	else
 		ret = on ? f21_start(c) : f21_stop(c);
+	if (!ret && on && !c->wiphy) {
+		/* wiphy_register takes RTNL. Keep it outside the IRQ service lock. */
+		memcpy(addr, c->pdma.caps.permanent_addr, sizeof(addr));
+		mutex_unlock(&c->lock);
+		wiphy = f21_phy_register(c->hif->dev, addr);
+		mutex_lock(&c->lock);
+		if (IS_ERR(wiphy)) {
+			ret = PTR_ERR(wiphy);
+			dev_err(dev, "WLAN PHY registration failed: %d, unwind %d\n",
+				ret, f21_stop(c));
+		} else {
+			c->wiphy = wiphy;
+			dev_info(dev, "WLAN PHY registered, firmware address %s\n",
+				 is_zero_ether_addr(addr) ? "absent" : "present");
+			if (!c->servicing)
+				ret = -EIO;
+		}
+	}
 	mutex_unlock(&c->lock);
+	mutex_unlock(&c->power_lock);
 	return ret ? ret : count;
 }
 static DEVICE_ATTR_WO(wlan_power);
@@ -483,6 +513,7 @@ static int f21_conn_probe(struct platform_device *pdev)
 	c = devm_kzalloc(dev, sizeof(*c), GFP_KERNEL);
 	if (!c)
 		return -ENOMEM;
+	mutex_init(&c->power_lock);
 	mutex_init(&c->lock);
 	init_completion(&c->writable);
 	INIT_WORK(&c->service, f21_service);
@@ -512,6 +543,7 @@ static void f21_conn_shutdown(struct platform_device *pdev)
 	struct f21_conn *c = platform_get_drvdata(pdev);
 	int ret;
 
+	mutex_lock(&c->power_lock);
 	mutex_lock(&c->lock);
 	c->shutdown = true;
 	ret = f21_stop(c);
@@ -521,6 +553,12 @@ static void f21_conn_shutdown(struct platform_device *pdev)
 	/* Only successful teardown guarantees that the IRQ producer is gone. */
 	if (!ret)
 		cancel_work_sync(&c->service);
+	if (c->wiphy) {
+		wiphy_unregister(c->wiphy);
+		wiphy_free(c->wiphy);
+		c->wiphy = NULL;
+	}
+	mutex_unlock(&c->power_lock);
 }
 
 static const struct of_device_id f21_conn_match[] = {

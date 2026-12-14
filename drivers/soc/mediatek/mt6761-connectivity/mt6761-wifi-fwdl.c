@@ -5,7 +5,7 @@
  * 9e222acca6c03c28372ff303dbb2b50cb412dbe5, drivers/misc/mediatek/connectivity/
  * wlan/gen4m/{chips/common/{cmm_asic_connac,fw_dl}.c,chips/connac/connac.c,
  * include/{nic_cmd_event,nic_init_cmd_event,wsys_cmd_handler_fw,nic/connac_dmashdl}.h,
- * nic/nic_tx.c,common/wlan_lib.c}.
+ * nic/{nic_tx,nic_cmd_event}.c,common/wlan_lib.c}.
  */
 #ifdef __KERNEL__
 #include <crypto/sha2.h>
@@ -146,6 +146,7 @@ static int n9_caps(struct mt6761_wifi_caps *caps, const struct mt6761_wifi_event
 	struct mt6761_wifi_caps next = {};
 	const u8 *p = msg->payload;
 	u32 left = msg->len;
+	bool have_addr = false;
 	u16 count;
 
 	if (left < 4)
@@ -170,6 +171,14 @@ static int n9_caps(struct mt6761_wifi_caps *caps, const struct mt6761_wifi_event
 				return -EBADMSG;
 			next.product = get_unaligned_le16(p);
 			next.eco = p[2];
+			break;
+		case 7: /* TAG_CAP_MAC_ADDR, gen4m nicCfgChipCapMacAddr */
+			if (have_addr || len < sizeof(next.permanent_addr))
+				return -EBADMSG;
+			have_addr = true;
+			/* Keep zero as the unavailable marker for unprogrammed parts. */
+			if (!(p[0] & 1))
+				memcpy(next.permanent_addr, p, sizeof(next.permanent_addr));
 			break;
 		case 8: /* TAG_CAP_PHY_CAP */
 			if (len < 5 || next.nss || !p[4])

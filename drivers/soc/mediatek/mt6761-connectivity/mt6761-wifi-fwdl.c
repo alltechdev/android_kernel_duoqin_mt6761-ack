@@ -625,6 +625,19 @@ static void join_header(u8 *tx, size_t len, u8 subtype, u8 pid, u16 rate,
 	memcpy(frame + 16, bssid, 6);
 }
 
+/* gen4m nicTxSetMngPacket assigns a 12-bit sequence, distinct from PID. */
+static int submit_join(struct mt6761_wifi_pdma *p, u8 *tx, size_t len)
+{
+	u16 sn = (p->management_sn + 1) & 0xfff;
+	int ret;
+
+	put_unaligned_le16(BIT(15) | sn, tx + 14);
+	ret = mt6761_wifi_pdma_command(p, false, tx, len);
+	if (!ret)
+		p->management_sn = sn;
+	return ret;
+}
+
 int mt6761_wifi_station_auth(struct mt6761_wifi_pdma *p, u8 pid, const u8 *local,
 			     const struct mt6761_wifi_ap *ap)
 {
@@ -643,7 +656,7 @@ int mt6761_wifi_station_auth(struct mt6761_wifi_pdma *p, u8 pid, const u8 *local
 		return ret;
 	join_header(tx, sizeof(tx), 11, pid, rates.fixed, local, ap->bssid);
 	tx[32 + 26] = 1; /* Open System authentication, transaction one */
-	return mt6761_wifi_pdma_command(p, false, tx, sizeof(tx));
+	return submit_join(p, tx, sizeof(tx));
 }
 
 /* gen4m mgmt/assoc.c assocBuildCapabilityInfo and assocBuildReAssocReqFrameCommonIEs.
@@ -700,7 +713,7 @@ int mt6761_wifi_station_assoc(struct mt6761_wifi_pdma *p, u8 pid, const u8 *loca
 		(*count)++;
 	}
 	join_header(tx, ie - tx, 0, pid, rates.fixed, local, ap->bssid);
-	return mt6761_wifi_pdma_command(p, false, tx, ie - tx);
+	return submit_join(p, tx, ie - tx);
 }
 
 /*

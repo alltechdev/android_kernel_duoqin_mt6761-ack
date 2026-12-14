@@ -17,6 +17,10 @@ int mt6761_wifi_scheduler(struct mt6761_wifi_pdma *p);
 int mt6761_wifi_fwdl(struct mt6761_wifi_pdma *p, struct mt6761_wmt_wifi *wifi,
 		      u8 *sequence, bool delay_cal);
 
+/* Queue the first AIS BSS while holding AXI ownership and the transport lock. */
+int mt6761_wifi_station_bss(struct mt6761_wifi_pdma *p, u8 *seq,
+			    const u8 *addr, bool active);
+
 /*
  * Serialize with PDMA service while the host owns AXI. Pass permitted
  * 2.4 GHz channels. Success means queued only. Match EVENT_SCAN_DONE

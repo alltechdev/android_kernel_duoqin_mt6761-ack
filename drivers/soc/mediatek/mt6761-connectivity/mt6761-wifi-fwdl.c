@@ -304,6 +304,36 @@ static void n9_header(u8 *cmd, u16 bytes, u8 id, bool set, u8 seq)
 }
 
 /*
+ * gen4m nic/nic.c nicActivateNetwork and nicDeactivateNetwork,
+ * mgmt/cnm.c cnmGetBssInfoAndInit and mgmt/privacy.c secPrivacySeekForBcEntry
+ * at 9e222acca6c03c28372ff303dbb2b50cb412dbe5. First AIS uses BSS 0,
+ * own MAC 1 (0 reserved for MBSS) and broadcast WTBL 2 (0/1 for BIP).
+ * CMD_BSS_ACTIVATE_CTRL is a set command without a firmware response.
+ */
+int mt6761_wifi_station_bss(struct mt6761_wifi_pdma *p, u8 *seq,
+			    const u8 *addr, bool active)
+{
+	u8 cmd[N9_HEADER + 12] = {};
+	u8 *bss = cmd + N9_HEADER;
+	int ret;
+
+	if (!p || !seq || !addr)
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	n9_header(cmd, sizeof(cmd), 0x11, true, *seq + 1);
+	bss[1] = active;
+	bss[3] = 1;
+	if (active)
+		memcpy(bss + 4, addr, 6);
+	bss[10] = 2;
+	ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
+	if (!ret)
+		*seq = cmd[39];
+	return ret;
+}
+
+/*
  * F21 gen4m mgmt/scan_fsm.c scnSendScanReqV2 and include/mgmt/scan.h,
  * same revision as the download path. Send the entire CMD_SCAN_REQ_V2
  * including the reserved tail. Passive scans do not send probe frames.

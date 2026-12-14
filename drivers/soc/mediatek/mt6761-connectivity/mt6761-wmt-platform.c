@@ -489,6 +489,19 @@ static struct f21_conn *f21_station_conn(struct net_device *dev)
 	return phy->conn;
 }
 
+static int f21_station_bss(struct f21_conn *c, bool active)
+{
+	int ret, release;
+
+	lockdep_assert_held(&c->lock);
+	ret = f21_own(c, true);
+	if (ret)
+		return ret;
+	ret = mt6761_wifi_station_bss(&c->pdma, &c->sequence, c->netdev->dev_addr, active);
+	release = f21_own(c, false);
+	return release ?: ret;
+}
+
 static int f21_station_open(struct net_device *dev)
 {
 	struct f21_conn *c = f21_station_conn(dev);
@@ -500,6 +513,13 @@ static int f21_station_open(struct net_device *dev)
 	else if (!c->servicing) {
 		ret = f21_start(c);
 		c->station_power = !ret;
+	}
+	if (!ret) {
+		ret = f21_station_bss(c, true);
+		if (ret) {
+			netdev_err(dev, "BSS startup failed: %d, unwind %d\n", ret, f21_stop(c));
+			c->station_power = false;
+		}
 	}
 	if (!ret) {
 		c->station_up = true;
@@ -518,7 +538,13 @@ static int f21_station_close(struct net_device *dev)
 	mutex_lock(&c->lock);
 	c->station_up = false;
 	f21_scan_finish(c, true);
-	if (c->station_power && c->servicing && f21_stop(c))
+	/* A full function shutdown discards the BSS and any in-flight scan. */
+	if (c->servicing && !c->station_power && !c->scan_channels &&
+	    f21_station_bss(c, false)) {
+		netdev_err(dev, "BSS teardown failed, stopping WLAN\n");
+		c->station_power = true;
+	}
+	if (c->servicing && (c->station_power || c->scan_channels) && f21_stop(c))
 		netdev_err(dev, "WLAN shutdown failed\n");
 	c->station_power = false;
 	netif_carrier_off(dev);

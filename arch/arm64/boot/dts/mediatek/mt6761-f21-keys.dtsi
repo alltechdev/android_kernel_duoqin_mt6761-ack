@@ -69,6 +69,7 @@
 
 &mt6357 {
 	keys {
+		status = "okay";
 		compatible = "qin,f21-pro-mt6357-keys", "mediatek,mt6357-keys";
 		mediatek,long-press-mode = <1>;
 		power-off-time-sec = <0>;
@@ -92,12 +93,6 @@
 
 &{/odm/gpio-keys/voice-key} {
 	status = "disabled";
-};
-
-&mt6357 {
-	keys {
-		status = "disabled";
-	};
 };
 
 /* Addressless namespace: retain Linux OF child traversal, not an MMIO bus. */

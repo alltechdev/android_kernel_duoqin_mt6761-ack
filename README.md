@@ -1,3 +1,31 @@
+# Qin F21 Pro kernel
+
+Android Common Kernel 6.18.39 for the MediaTek MT6761, based on
+[AOSP android17-6.18](https://android.googlesource.com/kernel/common/+/58e1a36bc54cdd07a88ad6196c92340ba2797a9f).
+
+[LineageOS 24](https://github.com/alltechdev/android_device_duoqin_f21pro)
+reached the launcher on a revision 1 phone. USB, eMMC, display, touch and
+battery reporting have been exercised. Cellular, Wi-Fi and Bluetooth
+remain offline. Audio, suspend and long-term stability need further
+testing. Revision 2 is untested.
+
+## Build
+
+Place this checkout at `common/` in an Android 17 6.18 Kleaf workspace.
+From the workspace root, export the F21 board package and build the
+kernel, modules and device tree.
+
+```sh
+git -C common archive HEAD f21 | tar -x
+tools/bazel --batch run //common:kernel_f21_aarch64_dist
+```
+
+The distribution requires a matching Android ramdisk, modules and DTBO.
+The separate `//f21:f21_early_dtb` target is for early boot diagnostics.
+
+<details>
+<summary>Upstream Android Common Kernel contribution guidelines</summary>
+
 # How do I submit patches to Android Common Kernels
 
 1. BEST: Make all of your changes to upstream Linux. If appropriate, backport to the stable releases.
@@ -181,3 +209,5 @@ these in the commit message
         Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
         Signed-off-by: Joe Smith <joe.smith@foo.org>
 ```
+
+</details>

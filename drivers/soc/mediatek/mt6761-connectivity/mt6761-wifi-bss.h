@@ -107,6 +107,67 @@ static inline int mt6761_wifi_unicast(const u8 *addr)
 	       (addr[0] | addr[1] | addr[2] | addr[3] | addr[4] | addr[5]);
 }
 
+/*
+ * gen4m nic/nic_rxd_v1.c and include/nic/nic_rx.h. Initial open station
+ * data path. Hardware-translated MSDUs retain the transmitter and original
+ * frame control in group 4. Reject aggregates until reorder support is ready.
+ */
+struct mt6761_wifi_msdu {
+	const u8 *ethernet;
+	u16 length;
+};
+
+static inline int mt6761_wifi_open_msdu(const u8 *buf, size_t bytes,
+					const u8 *local, const u8 *ap, u8 channel,
+					struct mt6761_wifi_msdu *out)
+{
+	u16 count, type, status, fc;
+	size_t off = 16 + 16; /* F21 RXD V1 and group 4 */
+	const u8 *eth;
+
+	if (!buf || !local || !ap || !out)
+		return -EINVAL;
+	if (bytes < 16)
+		return -EMSGSIZE;
+	count = get_unaligned_le16(buf);
+	type = get_unaligned_le16(buf + 2);
+	if ((type >> 13) != 2)
+		return -ENOMSG;
+	if (count > bytes || count < off)
+		return -EMSGSIZE;
+	if (!(type & 0x1000) || !(buf[6] & 0x80) || (buf[7] & 3))
+		return -EOPNOTSUPP;
+	if (!channel || channel > 13 || buf[5] != channel || (buf[9] & 0xf0))
+		return -EBADMSG;
+	status = get_unaligned_le16(buf + 10);
+	/* FCS, cipher, length, LLC, fragment, null and non-data indications. */
+	if (!(status & 0x8000)) /* AMPDU format bit is inverted */
+		return -EOPNOTSUPP;
+	if (status & 0x3ffe)
+		return -EBADMSG;
+	fc = get_unaligned_le16(buf + 16);
+	if ((fc & 0xc77f) != 0x0208 || (buf[24] & 15) || memcmp(buf + 18, ap, 6))
+		return -EBADMSG;
+	if (type & 0x200)
+		off += 16;
+	if (type & 0x400)
+		off += 8;
+	if (type & 0x800)
+		off += 24;
+	if (buf[6] & 0x40)
+		off += 2;
+	if (count < off + 14 || count > off + 1518)
+		return -EMSGSIZE;
+	eth = buf + off;
+	if (!(eth[0] & 1) && memcmp(eth, local, 6))
+		return -ENOENT;
+	if (!mt6761_wifi_unicast(eth + 6) || !memcmp(eth + 6, local, 6))
+		return -EBADMSG;
+	out->ethernet = eth;
+	out->length = count - off;
+	return 0;
+}
+
 /* Frame lifetime ends when the caller returns the descriptor to PDMA. */
 static inline int mt6761_wifi_mgmt_decode(const u8 *buf, size_t bytes,
 					 struct mt6761_wifi_bss *result)

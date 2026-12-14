@@ -340,6 +340,38 @@ static void f21_join_reply(struct f21_conn *c, const struct mt6761_wifi_bss *rx)
 		f21_join_abort(c, 0, 0, true);
 }
 
+static void f21_rx_ethernet(struct f21_conn *c, const u8 *frame, size_t bytes)
+{
+	struct net_device *dev = c->netdev;
+	struct f21_join *j = &c->join;
+	struct mt6761_wifi_msdu msdu;
+	struct sk_buff *skb;
+	int ret;
+
+	if (j->state != F21_CONNECTED || !c->station_up || !netif_carrier_ok(dev))
+		return;
+	ret = mt6761_wifi_open_msdu(frame, bytes, dev->dev_addr, j->ap.bssid,
+				    j->link.channel, &msdu);
+	if (ret) {
+		if (ret != -ENOMSG)
+			dev->stats.rx_dropped++;
+		return;
+	}
+	skb = netdev_alloc_skb_ip_align(dev, msdu.length);
+	if (!skb) {
+		dev->stats.rx_dropped++;
+		return;
+	}
+	skb_put_data(skb, msdu.ethernet, msdu.length);
+	skb->protocol = eth_type_trans(skb, dev);
+	if (netif_rx(skb) == NET_RX_DROP) {
+		dev->stats.rx_dropped++;
+		return;
+	}
+	dev->stats.rx_packets++;
+	dev->stats.rx_bytes += msdu.length;
+}
+
 static void f21_rx(void *data, bool event, const void *frame, size_t len)
 {
 	struct f21_conn *c = data;
@@ -370,6 +402,7 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 	}
 	if (!event) {
 		c->rx_data++;
+		f21_rx_ethernet(c, frame, len);
 		return;
 	}
 	if (mt6761_wifi_event_decode(frame, len, &msg)) {

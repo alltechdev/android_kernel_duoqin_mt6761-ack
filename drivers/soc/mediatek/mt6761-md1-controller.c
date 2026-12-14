@@ -22,6 +22,7 @@ static void md1_status(struct mt6761_md1_controller *c, int type)
 }
 
 #define MD1_BOOT_MS	30000
+#define MD1_HS2_RECHECK_MS	250
 #define MD1_FRAME_MAX	3584
 #define MD1_DRAIN_MAX	32
 #define MD1_QUEUES	0x7fU
@@ -143,6 +144,8 @@ static int md1_control_drain(struct mt6761_md1_controller *c, u32 q)
 			return len;
 		}
 		hs2 = sm->hs2;
+		if (!c->last_bits && sm->state == MD1_SM_WAIT_HS2)
+			c->hs2_recovered |= BIT(q);
 		if (!hs2) {
 			if (!c->ops || !c->ops->frame) {
 				dev_err(c->power.res->dev, "MD1 unbound queue %u channel %u\n",
@@ -168,6 +171,8 @@ static int md1_control_drain(struct mt6761_md1_controller *c, u32 q)
 		ret = mt6761_md1_shmem_accept(sm);
 		if (ret)
 			return ret;
+		if (sm->state == MD1_SM_WAIT_HS2 && q == 4)
+			c->fs_rx++;
 		if (hs2) {
 			ret = mt6761_md1_power_ready(&c->power);
 			if (ret)
@@ -175,7 +180,9 @@ static int md1_control_drain(struct mt6761_md1_controller *c, u32 q)
 			md1_status(c, MD1_EVENT_READY);
 			if (c->ops && c->ops->ready)
 				c->ops->ready(c->data);
-			dev_info(c->power.res->dev, "MD1 HS2 accepted\n");
+			dev_info(c->power.res->dev,
+				 "MD1 HS2 accepted, rescan %#x q4 RX %u TX %u last error %d\n",
+				 c->hs2_recovered, c->fs_rx, c->fs_tx, c->fs_error);
 		}
 	}
 	atomic_or(BIT(q), &c->pending);
@@ -290,6 +297,11 @@ static int md1_control_events(struct mt6761_md1_controller *c, u32 bits)
 	}
 	if (sm->state == MD1_SM_WAIT_HS1)
 		return 0;
+	/* A coalesced CCIF doorbell can leave a complete boot frame in the
+	 * ring. Only recheck on an idle HS2 timer, never during exceptions.
+	 */
+	if (!bits && sm->state == MD1_SM_WAIT_HS2)
+		bits = MD1_QUEUES;
 	for (q = 0; q < 7; q++) {
 		if (!(bits & BIT(q)) || (c->throttled & BIT(q)))
 			continue;
@@ -303,11 +315,15 @@ static int md1_control_events(struct mt6761_md1_controller *c, u32 bits)
 static void md1_control_fail(struct mt6761_md1_controller *c, int error)
 {
 	c->active = false;
-	c->throttled = 0;
 	c->error = error;
 	dev_err(c->power.res->dev,
 		"MD1 failure %d in phase %d, pending %#x, missing features %#llx\n",
 		error, c->power.shmem->state, c->last_bits, (unsigned long long)c->missing);
+	if (c->power.shmem->state == MD1_SM_WAIT_HS2)
+		dev_err(c->power.res->dev,
+			"MD1 HS2 rescan %#x throttled %#x q4 RX %u TX %u last error %d\n",
+			c->hs2_recovered, c->throttled, c->fs_rx, c->fs_tx, c->fs_error);
+	c->throttled = 0;
 	c->stop_error = mt6761_md1_power_down(&c->power);
 	if (!c->stop_error)
 		md1_status(c, MD1_EVENT_STOP);
@@ -334,9 +350,14 @@ static void md1_control_work(struct work_struct *work)
 	now = jiffies;
 	if (atomic_read(&c->pending))
 		mod_delayed_work(system_wq, &c->work, 0);
-	else if (c->ee || c->power.shmem->state != MD1_SM_READY)
-		queue_delayed_work(system_wq, &c->work,
-				   time_before(now, c->deadline) ? c->deadline - now : 0);
+	else if (c->ee || c->power.shmem->state != MD1_SM_READY) {
+		unsigned long delay = time_before(now, c->deadline) ? c->deadline - now : 0;
+		unsigned long recheck = msecs_to_jiffies(MD1_HS2_RECHECK_MS);
+
+		if (!c->ee && c->power.shmem->state == MD1_SM_WAIT_HS2 && delay > recheck)
+			delay = recheck;
+		queue_delayed_work(system_wq, &c->work, delay);
+	}
 out:
 	mutex_unlock(&c->lock);
 }
@@ -388,6 +409,10 @@ int mt6761_md1_controller_start(struct mt6761_md1_controller *c,
 	c->missing = 0;
 	c->error = 0;
 	c->last_bits = 0;
+	c->hs2_recovered = 0;
+	c->fs_rx = 0;
+	c->fs_tx = 0;
+	c->fs_error = 0;
 	c->ee = MD1_EE_IDLE;
 	c->ee_bits = 0;
 	c->throttled = 0;
@@ -446,6 +471,12 @@ int mt6761_md1_controller_tx_locked(struct mt6761_md1_controller *c, u32 queue,
 #endif
 	ret = c->active && !c->ee ? mt6761_md1_shmem_tx(c->power.shmem, &c->power.res->ccif,
 					      queue, frame, bytes) : -ESHUTDOWN;
+	if (queue == 4 && c->power.shmem->state == MD1_SM_WAIT_HS2) {
+		if (ret)
+			c->fs_error = ret;
+		else
+			c->fs_tx++;
+	}
 	if (c->active && c->power.res->ccif.tx_fault)
 		md1_control_fail(c, ret ?: -EIO);
 	return ret;

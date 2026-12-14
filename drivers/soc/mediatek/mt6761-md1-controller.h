@@ -39,6 +39,10 @@ struct mt6761_md1_controller {
 	u64 missing;
 	u8 *frame;
 	u32 last_bits;
+	u32 hs2_recovered;
+	u32 fs_rx;
+	u32 fs_tx;
+	int fs_error;
 	u32 ee_bits;
 	enum {
 		MD1_EE_IDLE,

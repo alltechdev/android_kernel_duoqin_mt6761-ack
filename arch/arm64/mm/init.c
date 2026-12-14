@@ -49,6 +49,8 @@
 #include <asm/alternative.h>
 #include <asm/xen/swiotlb-xen.h>
 
+#include "mt6761-f21-md1.h"
+
 /*
  * We need to be able to catch inadvertent references to memstart_addr
  * that occur (potentially in generic code) before arm64_memblock_init()
@@ -306,6 +308,8 @@ void __init arm64_memblock_init(void)
 		initrd_end = initrd_start + phys_initrd_size;
 	}
 
+	if (IS_ENABLED(CONFIG_ARCH_MEDIATEK))
+		f21_md1_reserve(initial_boot_params);
 	early_init_fdt_scan_reserved_mem();
 }
 

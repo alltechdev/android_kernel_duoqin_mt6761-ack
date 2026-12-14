@@ -195,23 +195,26 @@ static inline int mt6761_ccif_publish_hs(struct mt6761_ccif_io *io, void __iomem
  * bank over another queue, an incoming frame or the peer's consumer cursor.
  * bank and snapshot both start at the selected bank, not the NC base.
  */
-static inline int mt6761_ccif_publish_tx(struct mt6761_ccif_io *io, void __iomem *bank,
+static inline int mt6761_ccif_publish_ring(struct mt6761_ccif_io *io, void __iomem *bank,
 					u8 *snapshot, u32 bytes, bool exception, u32 q,
-					const u8 *frame, u32 len, u32 timeout_us)
+					const u8 *frame, u32 len, u32 timeout_us,
+					bool *deferred)
 {
 	struct mt6761_ccif_ring r;
 	u32 next, start, end;
 	int ret;
 
-	if (!bank)
+	if (!bank || !io || !io->ap || (deferred && (exception || q != 4)))
 		return -EINVAL;
+	if (io->tx_fault)
+		return -EIO;
 	ret = mt6761_ccif_parse_ring(snapshot, bytes, exception, q, &r);
 	if (ret)
 		return ret;
 	ret = mt6761_ccif_tx_stage(snapshot, bytes, exception, q, frame, len, &next);
 	if (ret < 0)
 		return ret;
-	ret = mt6761_ccif_wait_idle(io, q, timeout_us);
+	ret = deferred ? 0 : mt6761_ccif_wait_idle(io, q, timeout_us);
 	/*
 	 * Only the scratch copy has changed. Let blocking port writers retry
 	 * this fragment without forcing the mux to replay its frame prefix.
@@ -233,7 +236,32 @@ static inline int mt6761_ccif_publish_tx(struct mt6761_ccif_io *io, void __iomem
 	/* Finish both wrapped spans before updating the producer cursor. */
 	mb();
 	writel(next, bank + r.offset + 24);
+	if (deferred) {
+		/*
+		 * Like 4.19 md_ccif_op_send_skb(), publish the FS reply
+		 * before sampling BUSY. The MD may need this frame to
+		 * drain the queue and clear the previous notification.
+		 * Once committed, retry only the notification.
+		 */
+		mb();
+		ret = mt6761_ccif_wait_idle(io, q, 0);
+		*deferred = ret == -EBUSY;
+		if (*deferred)
+			return 0;
+		if (ret) {
+			io->tx_fault = true;
+			return -EIO;
+		}
+	}
 	return mt6761_ccif_kick_idle(io, q);
+}
+
+static inline int mt6761_ccif_publish_tx(struct mt6761_ccif_io *io, void __iomem *bank,
+					u8 *snapshot, u32 bytes, bool exception, u32 q,
+					const u8 *frame, u32 len, u32 timeout_us)
+{
+	return mt6761_ccif_publish_ring(io, bank, snapshot, bytes, exception, q,
+					frame, len, timeout_us, NULL);
 }
 
 /* Call only after accepting the frame returned by mt6761_ccif_rx_peek.

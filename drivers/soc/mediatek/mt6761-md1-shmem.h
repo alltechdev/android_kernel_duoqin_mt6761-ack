@@ -36,6 +36,7 @@ struct mt6761_md1_shmem {
 	} state;
 	bool pending;
 	bool hs2;
+	bool fs_notify;
 	u32 queue;
 	u32 next;
 	u32 rd;
@@ -155,6 +156,7 @@ static inline int mt6761_md1_shmem_exception(struct mt6761_md1_shmem *sm)
 	if (sm->state != MD1_SM_WAIT_HS1 && sm->state != MD1_SM_WAIT_HS2 &&
 	    sm->state != MD1_SM_READY)
 		return -EINVAL;
+	sm->fs_notify = false;
 	sm->pending = false;
 	sm->state = MD1_SM_EXCEPTION;
 	return 0;
@@ -300,8 +302,12 @@ static inline int mt6761_md1_shmem_tx(struct mt6761_md1_shmem *sm, struct mt6761
 	ret = mt6761_md1_shmem_window(sm, q, &w);
 	if (ret)
 		return ret;
-	ret = mt6761_ccif_publish_tx(io, w.base, sm->scratch, w.size, w.exception, q,
-				     frame, len, MT6761_CCIF_BUSY_US);
+	if (sm->state == MD1_SM_WAIT_HS2 && q == 4)
+		ret = mt6761_ccif_publish_ring(io, w.base, sm->scratch, w.size, w.exception,
+					       q, frame, len, 0, &sm->fs_notify);
+	else
+		ret = mt6761_ccif_publish_tx(io, w.base, sm->scratch, w.size, w.exception,
+					     q, frame, len, MT6761_CCIF_BUSY_US);
 	if (io && io->tx_fault)
 		sm->state = MD1_SM_FAULT;
 	return ret;

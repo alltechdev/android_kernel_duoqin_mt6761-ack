@@ -42,6 +42,7 @@ struct mt6761_md1_controller {
 	u32 hs2_recovered;
 	u32 fs_rx;
 	u32 fs_tx;
+	u32 fs_deferred;
 	int fs_error;
 	u32 ee_bits;
 	enum {

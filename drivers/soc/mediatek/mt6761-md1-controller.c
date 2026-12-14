@@ -181,8 +181,8 @@ static int md1_control_drain(struct mt6761_md1_controller *c, u32 q)
 			if (c->ops && c->ops->ready)
 				c->ops->ready(c->data);
 			dev_info(c->power.res->dev,
-				 "MD1 HS2 accepted, rescan %#x q4 RX %u TX %u last error %d\n",
-				 c->hs2_recovered, c->fs_rx, c->fs_tx, c->fs_error);
+				 "MD1 HS2 accepted, rescan %#x q4 RX %u TX %u deferred %u last error %d\n",
+				 c->hs2_recovered, c->fs_rx, c->fs_tx, c->fs_deferred, c->fs_error);
 		}
 	}
 	atomic_or(BIT(q), &c->pending);
@@ -297,6 +297,22 @@ static int md1_control_events(struct mt6761_md1_controller *c, u32 bits)
 	}
 	if (sm->state == MD1_SM_WAIT_HS1)
 		return 0;
+	/* Reuse the bounded HS2 worker under the TX lock. An intervening
+	 * successful queue 4 send already covers earlier committed frames.
+	 */
+	if (sm->state == MD1_SM_WAIT_HS2 && sm->fs_notify) {
+		struct mt6761_ccif_io *io = &c->power.res->ccif;
+
+		ret = mt6761_ccif_wait_idle(io, 4, 0);
+		if (!ret) {
+			ret = mt6761_ccif_kick_idle(io, 4);
+			if (ret)
+				return ret;
+			sm->fs_notify = false;
+		} else if (ret != -EBUSY) {
+			return ret;
+		}
+	}
 	/* A coalesced CCIF doorbell can leave a complete boot frame in the
 	 * ring. Only recheck on an idle HS2 timer, never during exceptions.
 	 */
@@ -321,8 +337,9 @@ static void md1_control_fail(struct mt6761_md1_controller *c, int error)
 		error, c->power.shmem->state, c->last_bits, (unsigned long long)c->missing);
 	if (c->power.shmem->state == MD1_SM_WAIT_HS2)
 		dev_err(c->power.res->dev,
-			"MD1 HS2 rescan %#x throttled %#x q4 RX %u TX %u last error %d\n",
-			c->hs2_recovered, c->throttled, c->fs_rx, c->fs_tx, c->fs_error);
+			"MD1 HS2 rescan %#x throttled %#x q4 RX %u TX %u deferred %u last error %d\n",
+			c->hs2_recovered, c->throttled, c->fs_rx, c->fs_tx,
+			c->fs_deferred, c->fs_error);
 	c->throttled = 0;
 	c->stop_error = mt6761_md1_power_down(&c->power);
 	if (!c->stop_error)
@@ -412,6 +429,7 @@ int mt6761_md1_controller_start(struct mt6761_md1_controller *c,
 	c->hs2_recovered = 0;
 	c->fs_rx = 0;
 	c->fs_tx = 0;
+	c->fs_deferred = 0;
 	c->fs_error = 0;
 	c->ee = MD1_EE_IDLE;
 	c->ee_bits = 0;
@@ -474,8 +492,11 @@ int mt6761_md1_controller_tx_locked(struct mt6761_md1_controller *c, u32 queue,
 	if (queue == 4 && c->power.shmem->state == MD1_SM_WAIT_HS2) {
 		if (ret)
 			c->fs_error = ret;
-		else
+		else {
 			c->fs_tx++;
+			if (c->power.shmem->fs_notify)
+				c->fs_deferred++;
+		}
 	}
 	if (c->active && c->power.res->ccif.tx_fault)
 		md1_control_fail(c, ret ?: -EIO);

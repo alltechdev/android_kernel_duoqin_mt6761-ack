@@ -659,6 +659,53 @@ int mt6761_wifi_station_auth(struct mt6761_wifi_pdma *p, u8 pid, const u8 *local
 	return submit_join(p, tx, sizeof(tx));
 }
 
+/*
+ * gen4m nic/nic.c nicPmIndicateBssConnected, nicPmIndicateBssAbort
+ * and nicConfigPowerSaveProfile. BSS 0 uses legacy infrastructure mode.
+ * ATIM and U-APSD are absent. A zero AID with no timing aborts the link.
+ */
+int mt6761_wifi_pm_link(struct mt6761_wifi_pdma *p, u8 *seq, u16 aid,
+			 u16 beacon_interval, u8 dtim)
+{
+	u8 cmd[N9_HEADER + 12] = {};
+	u8 *pm = cmd + N9_HEADER;
+	u16 len = N9_HEADER + (aid ? 12 : 4);
+	int ret;
+
+	if (!p || !seq || aid > 2007 || (aid && !beacon_interval) ||
+	    (!aid && (beacon_interval || dtim)))
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	n9_header(cmd, len, aid ? 0x16 : 0x17, true, *seq + 1);
+	if (aid) {
+		pm[1] = dtim;
+		put_unaligned_le16(aid, pm + 2);
+		put_unaligned_le16(beacon_interval, pm + 4);
+	}
+	ret = mt6761_wifi_pdma_command(p, false, cmd, len);
+	if (!ret)
+		*seq = cmd[39];
+	return ret;
+}
+
+/* Keep the receiver awake until station power saving is negotiated. */
+int mt6761_wifi_pm_active(struct mt6761_wifi_pdma *p, u8 *seq)
+{
+	u8 cmd[N9_HEADER + 4] = {}; /* CMD_PS_PROFILE, BSS 0, Param_PowerModeCAM */
+	int ret;
+
+	if (!p || !seq)
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	n9_header(cmd, sizeof(cmd), 0x05, true, *seq + 1);
+	ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
+	if (!ret)
+		*seq = cmd[39];
+	return ret;
+}
+
 /* Android supplies these two IEs even for an open infrastructure BSS.
  * Leave SSID and rate construction to the driver and reject security IEs
  * until the corresponding key management path is available.

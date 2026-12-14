@@ -38,6 +38,8 @@ struct f21_join {
 	u8 pid;
 	u8 token;
 	bool granted;
+	bool pm_link;
+	u32 beacons;
 };
 
 struct f21_conn {
@@ -241,6 +243,12 @@ static void f21_join_abort(struct f21_conn *c, u16 status, u16 reason, bool loca
 
 	if (j->state == F21_IDLE)
 		return;
+	if (j->state == F21_CONNECTED) {
+		netdev_info(c->netdev, "link ended: %u beacons, %u packets delivered, PM sent %u\n",
+			    j->beacons, j->rx_packets, j->pm_link);
+		if (mt6761_wifi_pm_link(&c->pdma, &c->sequence, 0, 0, 0))
+			c->join_fault = true;
+	}
 	if (j->state >= F21_WAIT_PEER && mt6761_wifi_station_link(&c->pdma, &c->sequence, NULL))
 		c->join_fault = true;
 	if (j->state >= F21_WAIT_AUTH && mt6761_wifi_station_peer(&c->pdma, &c->sequence, NULL))
@@ -379,6 +387,40 @@ static void f21_rx_ethernet(struct f21_conn *c, const u8 *frame, size_t bytes)
 	dev->stats.rx_bytes += msdu.length;
 }
 
+/* Like gen4m mgmt/scan.c, defer timing until a beacon from this AP.
+ * Probe responses have no TIM. The PDMA callback already owns AXI.
+ */
+static void f21_join_beacon(struct f21_conn *c, const struct mt6761_wifi_bss *bss)
+{
+	struct f21_join *j = &c->join;
+	const u8 *tim;
+	u16 interval;
+	u8 dtim = 0;
+	int ret;
+
+	if (bss->frame[0] != 0x80 || !ether_addr_equal(j->ap.bssid, bss->frame + 10))
+		return;
+	j->beacons++;
+	if (j->pm_link)
+		return;
+	interval = get_unaligned_le16(bss->frame + 32);
+	if (!interval)
+		return;
+	tim = cfg80211_find_ie(WLAN_EID_TIM, bss->frame + 36, bss->length - 36);
+	if (tim) {
+		if (tim[1] < 4 || !tim[3] || tim[2] >= tim[3])
+			return;
+		dtim = tim[3];
+	}
+	ret = mt6761_wifi_pm_link(&c->pdma, &c->sequence, j->ap.aid, interval, dtim);
+	if (ret) {
+		dev_warn_ratelimited(c->hif->dev, "beacon timing submit: %d\n", ret);
+		return;
+	}
+	j->pm_link = true;
+	netdev_info(c->netdev, "beacon timing queued: interval %u DTIM %u\n", interval, dtim);
+}
+
 static void f21_rx(void *data, bool event, const void *frame, size_t len)
 {
 	struct f21_conn *c = data;
@@ -394,8 +436,10 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 		struct mt6761_wifi_rates rates;
 
 		if (c->join.state == F21_CONNECTED && bss.channel == c->join.link.channel &&
-		    ether_addr_equal(c->join.ap.bssid, bss.frame + 16))
+		    ether_addr_equal(c->join.ap.bssid, bss.frame + 16)) {
 			c->join.ap.rcpi = bss.rcpi;
+			f21_join_beacon(c, &bss);
+		}
 		/* Keep scan visibility independent of support for the AP's basic rates. */
 		if (!mt6761_wifi_rates_parse(bss.frame + 36, bss.length - 36, &rates))
 			c->rate_sets++;
@@ -1099,6 +1143,8 @@ static int f21_station_bss(struct f21_conn *c, bool active)
 			goto release;
 	}
 	ret = mt6761_wifi_station_bss(&c->pdma, &c->sequence, c->netdev->dev_addr, active);
+	if (!ret && active)
+		ret = mt6761_wifi_pm_active(&c->pdma, &c->sequence);
 release:
 	release = f21_own(c, false);
 	return release ?: ret;

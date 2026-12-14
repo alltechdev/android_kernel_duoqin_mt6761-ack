@@ -8,9 +8,9 @@ boots to the launcher. USB, eMMC, display, touch and battery reporting
 have been exercised on the F21 Pro.
 
 The modem starts automatically. IMS registers, outgoing calls connect
-and LTE data passes traffic. Wi-Fi receives beacons during passive scans
-on channels 1–11. Association, Bluetooth, two-way audio and suspend
-still need testing.
+and LTE data passes traffic. The phone can scan and join
+an open 2.4 GHz Wi-Fi network. Wi-Fi data, WPA2, Bluetooth, two-way audio
+and suspend still need testing.
 
 ## Build
 

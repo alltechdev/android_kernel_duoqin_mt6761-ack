@@ -33,7 +33,8 @@ static int f21_ir_probe(struct spidev_data *data)
 	if (!ir)
 		return -ENOMEM;
 	mutex_init(&ir->worker_lock);
-	ir->supply = devm_regulator_get_exclusive(dev, "ir");
+	/* CONSYS also consumes VCN33_WIFI. Each driver owns its enable vote. */
+	ir->supply = devm_regulator_get(dev, "ir");
 	if (IS_ERR(ir->supply))
 		return PTR_ERR(ir->supply);
 	ret = regulator_set_voltage(ir->supply, 3300000, 3300000);

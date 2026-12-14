@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config SND_SOC_MT6761
+	tristate "MediaTek MT6761 audio front end"
+	depends on ARCH_MEDIATEK && OF && PM
+	depends on COMMON_CLK_MT6761 && COMMON_CLK_MT6765_AUDIOSYS
+	select MFD_SYSCON
+	select SND_SOC_MEDIATEK
+	help
+	  Register the MT6761 AFE memory interfaces and period timers.
+	  The module uses the shared audsys clock and register provider.
+	  Audio output and capture also require the board's machine driver,
+	  codec, digital interfaces and interconnect routes.
+
+config SND_SOC_MT6761_F21
+	tristate "Qin F21 Pro with MT6761 and MT6357"
+	depends on SND_SOC_MT6761 && PINCTRL_MT6761 && I2C
+	depends on MFD_MT6397 && MTK_PMIC_WRAP && REGULATOR_MT6357
+	select SND_SOC_MT6357
+	select SND_SOC_F21_AW87XXX
+	help
+	  This machine driver connects the MT6761 audio front end to the
+	  MT6357 codec on the Qin F21 Pro. It provides the main and deep
+	  buffer playback interfaces and the primary capture interface.
+
+config SND_SOC_F21_AW87XXX
+	tristate "Qin F21 Pro Awinic amplifier"
+	depends on I2C && OF && SND_SOC
+	select FW_LOADER
+	select CRYPTO_LIB_SHA256
+	help
+	  This driver supports the F21 Pro amplifier at I2C address 0x58.
+	  It selects the board profile by chip ID and requires the matching
+	  vendor firmware. The machine must connect the amplifier as an
+	  auxiliary component and provide the analog DAPM routes.

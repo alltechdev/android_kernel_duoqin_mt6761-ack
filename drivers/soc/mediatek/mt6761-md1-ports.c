@@ -16,6 +16,7 @@
 #include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 
+#include "mt6761-idc.h"
 #include "mt6761-md1-controller.h"
 #include "mt6761-md1-ports.h"
 #include "mt6761-md1-status.h"
@@ -114,6 +115,7 @@ static void md1_broadcast(struct mt6761_md1_ports *p, int type, const char *reas
 
 void mt6761_md1_ports_status(struct mt6761_md1_ports *p, int type)
 {
+	mt6761_idc_ready(MT6761_IDC_MD, p, type == MD1_EVENT_READY);
 	WRITE_ONCE(p->ipc_ready, type == MD1_EVENT_READY);
 	wake_up_interruptible_all(&p->events_wait);
 	md1_broadcast(p, type, NULL);
@@ -339,6 +341,18 @@ int mt6761_md1_ports_frame(void *data, u32 queue, const u8 *frame, u32 bytes)
 		dev_info_ratelimited(p->dev, "MD1 IPC task %u src %#x msg %#x bytes %u\n",
 				     port->route->task, get_unaligned_le32(frame + 16),
 				     get_unaligned_le32(frame + 28), bytes);
+	if (rx == MD1_PORT_IPC && port->route->task == 3) {
+		int ret = mt6761_idc_receive(MT6761_IDC_MD, p, frame, bytes);
+
+		/* Like wmt_idc_msg_from_lte_handing(), don't replay stale
+		 * coexistence messages when STP was powered off at receipt.
+		 */
+		if (ret == -ENETDOWN)
+			dev_info_ratelimited(p->dev, "IDC peer offline, skipping WMT delivery\n");
+		else if (ret)
+			dev_warn_ratelimited(p->dev, "IDC command rejected: %d\n", ret);
+		return 0;
+	}
 	if (READ_ONCE(port->header)) {
 		if (get_unaligned_le32(frame) == 0xffffffff)
 			bytes = MD1_PORT_HDR;
@@ -369,6 +383,7 @@ void mt6761_md1_ports_flush(void *data)
 	struct mt6761_md1_ports *p = data;
 	int i;
 
+	mt6761_idc_ready(MT6761_IDC_MD, p, false);
 	p->ipc_seq = 0;
 	WRITE_ONCE(p->ipc_ready, false);
 	atomic_inc(&p->generation);
@@ -458,6 +473,20 @@ static int md1_send_locked(struct md1_port *port, u8 *frame, u32 bytes, bool hea
 	if (!ret)
 		(*seq)++;
 	return ret;
+}
+
+static int md1_idc_send(void *data, u8 *frame, unsigned int bytes)
+{
+	struct mt6761_md1_ports *p = data;
+	unsigned int i;
+
+	lockdep_assert_held(&p->ctrl->lock);
+	if (p->ctrl->power.shmem->state != MD1_SM_READY)
+		return -ESHUTDOWN;
+	for (i = 0; i < MD1_PORT_COUNT; i++)
+		if (md1_routes[i].rx == MD1_PORT_IPC && md1_routes[i].task == 3)
+			return md1_send_locked(&p->port[i], frame, bytes, false);
+	return -ENOENT;
 }
 
 /* Kernel and userspace share one RPC TX channel and sequence counter. */
@@ -957,6 +986,11 @@ int mt6761_md1_ports_register(struct mt6761_md1_ports *p, int (*control)(void *,
 	if (ret) {
 		misc_deregister(&p->monitor.misc);
 		md1_unregister(p);
+		return ret;
+	}
+	ret = mt6761_idc_register(p->dev, MT6761_IDC_MD, &p->ctrl->lock, p, md1_idc_send);
+	if (ret) {
+		misc_deregister(&p->monitor.misc);
 		return ret;
 	}
 	smp_store_release(&p->monitor_registered, true);

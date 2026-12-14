@@ -33,6 +33,7 @@ void mt6761_wmt_wifi_init(struct mt6761_wmt_wifi *wifi, struct mt6761_wmt_link *
 bool mt6761_wmt_wifi_packet(struct mt6761_wmt_wifi *wifi, u8 channel,
 			    const u8 *data, unsigned int len);
 void mt6761_wmt_wifi_fault(struct mt6761_wmt_wifi *wifi, int error);
+int mt6761_wmt_wifi_idc(struct mt6761_wmt_wifi *w, const u8 *cmd, unsigned int len);
 int mt6761_wmt_wifi_calibrate(struct mt6761_wmt_wifi *wifi);
 int mt6761_wmt_wifi_set(struct mt6761_wmt_wifi *wifi, bool on,
 			 int (*transition)(void *context, bool on), void *context);

@@ -11,6 +11,6 @@ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
 obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
 obj-$(CONFIG_MTK_GPU_SUPPORT) += mt6761-dvfsrc.o
 obj-$(CONFIG_ARCH_MEDIATEK) += mt6761-md1.o mt6761-md1-hif.o mt6761-md1-controller.o mt6761-md1-net.o mt6761-md1-ports.o
-obj-$(CONFIG_ARCH_MEDIATEK) += mt6761-md1-features.o mt6761-md1-rpc.o
+obj-$(CONFIG_ARCH_MEDIATEK) += mt6761-md1-features.o mt6761-md1-rpc.o mt6761-idc.o
 obj-$(CONFIG_MTK_MT6761_BTIF) += mt6761-connectivity/
 obj-$(CONFIG_ARCH_MEDIATEK) += f21-amp-overlay.o

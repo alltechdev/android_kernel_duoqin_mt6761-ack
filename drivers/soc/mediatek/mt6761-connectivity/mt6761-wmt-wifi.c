@@ -253,6 +253,20 @@ out:
 	return ret;
 }
 
+/* WMT coexistence command 0x10 acknowledges with 02 10 01 00 00. */
+int mt6761_wmt_wifi_idc(struct mt6761_wmt_wifi *w, const u8 *cmd, unsigned int len)
+{
+	int ret;
+
+	if (len < 5 || cmd[0] != 1 || cmd[1] != 0x10 ||
+	    get_unaligned_le16(cmd + 2) != len - 4)
+		return -EINVAL;
+	mutex_lock(&w->lifecycle);
+	ret = w->active && wifi_link_ready(w) ? wifi_expect(w, cmd, len, -1) : -EHOSTDOWN;
+	mutex_unlock(&w->lifecycle);
+	return ret;
+}
+
 /* On this SoC wmt_func_wifi_on/off invoke the registered AXI probe and
  * remove callbacks. No WMT function-control packet is sent for Wi-Fi.
  */

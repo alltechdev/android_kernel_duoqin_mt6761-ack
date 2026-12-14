@@ -9,6 +9,7 @@
 #include <linux/workqueue.h>
 
 #include "mt6761-wmt-wifi.h"
+#include "../mt6761-idc.h"
 #include "mt6761-wifi-fwdl.h"
 #include "mt6761-wifi-event.h"
 
@@ -66,6 +67,13 @@ static void f21_packet(void *data, u8 channel, const u8 *buf, unsigned int len)
 {
 	struct f21_conn *c = data;
 
+	if (channel == MT6761_STP_COEX) {
+		int ret = mt6761_idc_receive(MT6761_IDC_WMT, c, buf, len);
+
+		if (ret && ret != -ENOMSG && ret != -ENETDOWN)
+			dev_warn_ratelimited(c->link.power.res.dev, "IDC event rejected: %d\n", ret);
+		return;
+	}
 	if (!mt6761_wmt_wifi_packet(&c->wifi, channel, buf, len))
 		dev_dbg_ratelimited(c->link.power.res.dev, "unclaimed STP channel %u\n", channel);
 }
@@ -176,11 +184,22 @@ static int f21_axi(void *data, bool on)
 	return mt6761_wifi_hif_stop(c->hif);
 }
 
+static int f21_idc_send(void *data, u8 *buf, unsigned int len)
+{
+	struct f21_conn *c = data;
+
+	lockdep_assert_held(&c->lock);
+	if (c->shutdown || !c->servicing)
+		return -ESHUTDOWN;
+	return mt6761_wmt_wifi_idc(&c->wifi, buf, len);
+}
+
 static int f21_stop(struct f21_conn *c)
 {
 	int ret;
 
 	lockdep_assert_held(&c->lock);
+	mt6761_idc_ready(MT6761_IDC_WMT, c, false);
 	if (c->servicing)
 		dev_info(c->hif->dev, "WLAN received %u events, %u undecoded and %u data frames\n",
 			 c->rx_events, c->rx_invalid, c->rx_data);
@@ -308,6 +327,7 @@ static int f21_start(struct f21_conn *c)
 		cleanup = f21_stop(c);
 		dev_err(dev, "%s failed: %d, unwind %d\n", stage, ret, cleanup);
 	} else {
+		mt6761_idc_ready(MT6761_IDC_WMT, c, true);
 		dev_info(dev, "RF calibrated, N9 ready, backup status %d\n",
 			 c->wifi.backup_error);
 	}
@@ -398,6 +418,9 @@ static int f21_conn_probe(struct platform_device *pdev)
 	ret = mt6761_wifi_pdma_prepare(&c->pdma, c->hif, &f21_pdma_ops, c);
 	if (ret)
 		return dev_err_probe(dev, ret, "WLAN PDMA preparation failed\n");
+	ret = mt6761_idc_register(dev, MT6761_IDC_WMT, &c->lock, c, f21_idc_send);
+	if (ret)
+		return dev_err_probe(dev, ret, "IDC registration failed\n");
 	platform_set_drvdata(pdev, c);
 	dev_info(dev, "CONSYS resources ready, waiting for firmware and WLAN demand\n");
 	return 0;

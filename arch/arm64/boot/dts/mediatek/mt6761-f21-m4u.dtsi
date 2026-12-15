@@ -34,3 +34,15 @@
 		status = "disabled";
 	};
 };
+
+/* LARB2, camera core and MM bridges in the stock SCPSYS enable order. */
+&scpsys {
+	power-domain@8 {
+		reg = <8>;
+		clocks = <&{/camsys@15000000} CLK_CAM_LARB2>,
+			 <&{/camsys@15000000} CLK_CAM>,
+			 <&mmsys CLK_MM_SMI_CAM>,
+			 <&mmsys CLK_MM_SMI_IMG>;
+		clock-names = "cam-0", "cam-1", "cam-2", "cam-3";
+	};
+};

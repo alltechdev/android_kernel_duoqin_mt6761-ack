@@ -19,6 +19,7 @@
 #include <soc/mediatek/mt6761-smi.h>
 
 #include "mt6761-mm-seq.h"
+#include "mt6761-cam-domain.h"
 #include "mt6761-mfg-domain.h"
 #include "mt6761-radio-domain.h"
 
@@ -315,7 +316,7 @@ static int mt6761_mm_power_off(struct generic_pm_domain *genpd)
 	struct mt6761_mm_domain *mm = container_of(genpd, struct mt6761_mm_domain, genpd);
 	int ret, state, cleanup;
 
-	if (mt6761_lk_active())
+	if (mt6761_lk_active() || mt6761_cam_busy(mm->domains[MT6761_CAM_ID]))
 		return -EBUSY;
 	mutex_lock(&mm->lock);
 	ret = mt6761_mm_basic_on(mm);
@@ -361,6 +362,9 @@ static struct generic_pm_domain *mt6761_mm_xlate(
 		return ERR_PTR(-EINVAL);
 	if (!domains->domains[spec->args[0]])
 		return ERR_PTR(-EOPNOTSUPP);
+	if (spec->args[0] == MT6761_CAM_ID &&
+	    !mt6761_cam_ready_for_clients(domains->domains[MT6761_CAM_ID]))
+		return ERR_PTR(-EPROBE_DEFER);
 	return domains->domains[spec->args[0]];
 }
 
@@ -447,7 +451,7 @@ static int mt6761_mm_probe(struct platform_device *pdev)
 	if (IS_ERR(mm->infra))
 		return dev_err_probe(dev, PTR_ERR(mm->infra), "INFRACFG_AO unavailable\n");
 	count = of_get_available_child_count(dev->of_node);
-	if (!count || count > 6)
+	if (!count || count > 7)
 		return -EOPNOTSUPP;
 	child = NULL;
 	while ((child = of_get_next_available_child(dev->of_node, child))) {
@@ -522,6 +526,16 @@ static int mt6761_mm_probe(struct platform_device *pdev)
 		ret = of_property_read_u32(radio, "reg", &id);
 		if (ret)
 			return ret;
+		if (id == MT6761_CAM_ID) {
+			if (mm->domains[id])
+				return -EINVAL;
+			ret = mt6761_cam_register(dev, radio, mm->spm, mm->infra,
+						  &mm->genpd, &mm->domains[id]);
+			if (ret)
+				return dev_err_probe(dev, ret, "CAM domain registration failed\n");
+			count--;
+			continue;
+		}
 		if (id > 1)
 			continue;
 		ret = mt6761_radio_register(dev, mm->spm, mm->infra,
@@ -553,6 +567,27 @@ static int mt6761_mm_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, mm);
 	return 0;
 }
+
+/* The built-in SMI common supplier is itself attached to the MM domain. */
+int mt6761_mm_attach_smi(struct device *dev, struct regmap *smi)
+{
+	struct generic_pm_domain *pd;
+	struct mt6761_mm_domain *mm;
+
+	if (IS_ERR_OR_NULL(dev->pm_domain) || !smi ||
+	    !of_device_is_compatible(dev->of_node, "mediatek,mt6761-smi-common"))
+		return -EINVAL;
+	pd = pd_to_genpd(dev->pm_domain);
+	if (pd->power_on != mt6761_mm_power_on)
+		return -EINVAL;
+	mm = container_of(pd, struct mt6761_mm_domain, genpd);
+	if (!mm->domains[MT6761_CAM_ID])
+		return 0;
+	if (!device_link_add(dev, mm->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
+		return -EINVAL;
+	return mt6761_cam_attach(mm->domains[MT6761_CAM_ID], dev, smi);
+}
+EXPORT_SYMBOL_GPL(mt6761_mm_attach_smi);
 
 static const struct of_device_id mt6761_mm_match[] = {
 	{ .compatible = "mediatek,mt6761-power-controller" },

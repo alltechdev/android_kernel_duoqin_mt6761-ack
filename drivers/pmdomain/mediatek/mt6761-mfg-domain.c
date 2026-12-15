@@ -13,6 +13,7 @@
 #include <linux/pm_domain.h>
 #include <linux/regmap.h>
 
+#include "mt6761-cam-domain.h"
 #include "mt6761-mfg-domain.h"
 #include "mt6761-mfg-seq.h"
 
@@ -217,7 +218,7 @@ static int mt6761_gpu_parse_domains(struct mt6761_gpu *gpu)
 				return -EINVAL;
 			gpu->hw_apm = true;
 		}
-		if (id <= 1 || id == 3)
+		if (id <= 1 || id == 3 || id == MT6761_CAM_ID)
 			continue;
 		if (id != 7 && id != 4 && id != 6)
 			return -EOPNOTSUPP;

@@ -7,9 +7,11 @@
 #include <linux/types.h>
 
 struct device;
+struct regmap;
 
 /* Never replace the translation table under inherited display DMA. */
 #if IS_ENABLED(CONFIG_MTK_SCPSYS_MT6761)
+int mt6761_mm_attach_smi(struct device *dev, struct regmap *smi);
 bool mt6761_mm_dma_ready(struct device *larb);
 bool mt6761_lk_active(void);
 void mt6761_lk_release(void);

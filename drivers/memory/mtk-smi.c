@@ -1224,6 +1224,15 @@ static int mtk_smi_common_probe(struct platform_device *pdev)
 
 	pm_runtime_enable(dev);
 	platform_set_drvdata(pdev, common);
+#if IS_ENABLED(CONFIG_MTK_SCPSYS_MT6761)
+	if (common->mt6761) {
+		ret = mt6761_mm_attach_smi(dev, common->regmap);
+		if (ret) {
+			pm_runtime_disable(dev);
+			return dev_err_probe(dev, ret, "CAM clamp attachment failed\n");
+		}
+	}
+#endif
 	return 0;
 }
 

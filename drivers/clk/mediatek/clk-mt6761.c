@@ -915,6 +915,20 @@ free_data:
 	return ret;
 }
 
+/* MT6761 INFRA_GLOBALCON_RST_0 bit 0 resets the thermal controller.
+ * Limit the provider to the documented line. Other bits are unrelated.
+ */
+static u16 mt6761_infra_rst_banks[] = { INFRA_RST0_SET_OFFSET };
+static u16 mt6761_infra_rst_map[] = { 0 };
+
+static const struct mtk_clk_rst_desc mt6761_infra_resets = {
+	.version = MTK_RST_SET_CLR,
+	.rst_bank_ofs = mt6761_infra_rst_banks,
+	.rst_bank_nr = ARRAY_SIZE(mt6761_infra_rst_banks),
+	.rst_idx_map = mt6761_infra_rst_map,
+	.rst_idx_map_nr = ARRAY_SIZE(mt6761_infra_rst_map),
+};
+
 static int clk_mt6761_ifr_probe(struct platform_device *pdev)
 {
 	struct device_node *node = pdev->dev.of_node;
@@ -929,8 +943,18 @@ static int clk_mt6761_ifr_probe(struct platform_device *pdev)
 	if (ret)
 		goto free_data;
 	ret = of_clk_add_hw_provider(node, of_clk_hw_onecell_get, data);
+	if (ret)
+		goto unregister_gates;
+
+	if (!of_property_present(node, "#reset-cells"))
+		return 0;
+
+	ret = mtk_register_reset_controller_with_dev(&pdev->dev, &mt6761_infra_resets);
 	if (!ret)
 		return 0;
+
+	of_clk_del_provider(node);
+unregister_gates:
 	mtk_clk_unregister_gates(ifr_clks, ARRAY_SIZE(ifr_clks), data);
 free_data:
 	mtk_free_clk_data(data);

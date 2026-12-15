@@ -221,6 +221,14 @@ static long gps_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return put_user((u32)gps->hw, out);
 	case 8: /* COMBO_IOC_GPS_IC_FW_VERSION */
 		return put_user((u32)gps->rom, out);
+	case 9: /* COMBO_IOC_D1_EFUSE_GET */
+	case 10: /* COMBO_IOC_RTC_FLAG */
+		/*
+		 * The F21 GPS ABI has no D1 fuse read on MT6761 and
+		 * reports no RTC loss, even on the first query. Both
+		 * return a scalar without writing to the caller.
+		 */
+		return 0;
 	case 11: /* COMBO_IOC_CO_CLOCK_FLAG */
 		/* F21 WMT_SOC.cfg selects the shared XO. Unlike the pin
 		 * query, this ABI returns the flag as the syscall result.

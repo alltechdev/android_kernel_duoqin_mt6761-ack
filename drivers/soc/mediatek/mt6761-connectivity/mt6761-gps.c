@@ -4,6 +4,7 @@
  * ABI reference: MediaTek 4.19 connectivity/gps/stp_chrdev_gps.c
  * at 032680ae0e12609682d8338738559392d79cbb1b and F21 USA 6.1.3 mnld.
  */
+#include <dt-bindings/pinctrl/mt65xx.h>
 #include <linux/compat.h>
 #include <linux/device.h>
 #include <linux/fs.h>
@@ -11,6 +12,7 @@
 #include <linux/kref.h>
 #include <linux/miscdevice.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
@@ -33,6 +35,7 @@ struct mt6761_gps {
 	bool opened;
 	u16 hw;
 	u16 rom;
+	u32 lna_pin;
 };
 
 /* STP dispatch serializes producers. Never wait for a user copy or a
@@ -218,8 +221,15 @@ static long gps_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return put_user((u32)gps->hw, out);
 	case 8: /* COMBO_IOC_GPS_IC_FW_VERSION */
 		return put_user((u32)gps->rom, out);
+	case 11: /* COMBO_IOC_CO_CLOCK_FLAG */
+		/* F21 WMT_SOC.cfg selects the shared XO. Unlike the pin
+		 * query, this ABI returns the flag as the syscall result.
+		 */
+		return 1;
 	case 13: /* COMBO_IOC_WMT_STATUS */
 		return atomic_read(&gps->error);
+	case 16: /* COMBO_IOC_GET_GPS_LNA_PIN */
+		return put_user(gps->lna_pin, out);
 	default:
 		return -ENOTTY;
 	}
@@ -251,6 +261,34 @@ static void gps_unregister(void *data)
 	kref_put(&gps->refs, gps_free);
 }
 
+/* Match 4.19 mtk_wcn_consys_hw.c, including its absent-pin sentinel.
+ * The GPIO belongs to pinctrl. Inspect the mux without requesting it.
+ */
+static u32 gps_lna_pin(struct device_node *node)
+{
+	struct device_node *state, *pins;
+	char name[24];
+	int index, ret;
+	u32 mux;
+
+	index = of_property_match_string(node, "pinctrl-names", "gps_lna_state_init");
+	if (index < 0)
+		return U32_MAX;
+	snprintf(name, sizeof(name), "pinctrl-%d", index);
+	state = of_parse_phandle(node, name, 0);
+	if (!state)
+		return U32_MAX;
+	pins = of_get_child_by_name(state, "pins_cmd_dat");
+	of_node_put(state);
+	if (!pins)
+		return U32_MAX;
+	ret = of_property_read_u32(pins, "pinmux", &mux);
+	if (ret)
+		ret = of_property_read_u32(pins, "pins", &mux);
+	of_node_put(pins);
+	return ret ? U32_MAX : MTK_GET_PIN_NO(mux);
+}
+
 int mt6761_gps_register(struct device *dev, const struct mt6761_gps_port *port)
 {
 	struct mt6761_gps *gps;
@@ -265,6 +303,7 @@ int mt6761_gps_register(struct device *dev, const struct mt6761_gps_port *port)
 	mutex_init(&gps->writer);
 	init_waitqueue_head(&gps->wait);
 	gps->port = *port;
+	gps->lna_pin = gps_lna_pin(dev->of_node);
 	gps->misc = (struct miscdevice) {
 		.minor = MISC_DYNAMIC_MINOR, .name = "stpgps", .fops = &gps_ops,
 		.parent = dev, .mode = 0600,

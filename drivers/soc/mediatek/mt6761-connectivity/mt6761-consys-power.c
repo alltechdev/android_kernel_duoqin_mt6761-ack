@@ -330,7 +330,7 @@ static int consys_boot(struct mt6761_consys_power *p)
 	if (ret)
 		return ret;
 	writel((readl(p->misc_on + 0x200) & 0xffff0000) | 0x2223, p->misc_on + 0x200);
-	writel(readl(p->misc_on + 0x204) | BIT(0), p->misc_on + 0x204);
+	writel(readl(p->misc_on + 0x204) & ~BIT(0), p->misc_on + 0x204);
 	writel(readl(mcu + 0x150) | BIT(0) | BIT(15) | BIT(21), mcu + 0x150);
 	writel(0x4, p->afe + 0x10);
 	writel(0xef904400, p->afe + 0x40);

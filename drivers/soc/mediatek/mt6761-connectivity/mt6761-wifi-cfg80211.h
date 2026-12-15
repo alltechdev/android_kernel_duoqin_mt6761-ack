@@ -61,6 +61,9 @@ static struct wiphy *f21_phy_register(struct device *dev, const u8 *addr,
 	wiphy->flags |= WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL;
 	wiphy->max_remain_on_channel_duration = 4000;
 	wiphy->max_scan_ssids = 1;
+	wiphy->max_sched_scan_reqs = 1;
+	wiphy->max_sched_scan_ssids = 10;
+	wiphy->max_match_sets = 16;
 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
 	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
 	memcpy(wiphy->perm_addr, addr, ETH_ALEN);

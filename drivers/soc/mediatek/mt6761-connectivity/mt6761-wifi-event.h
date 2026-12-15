@@ -135,6 +135,24 @@ static inline int mt6761_wifi_join_grant(const struct mt6761_wifi_event *event,
 }
 
 /*
+ * F21 N9 can send EVENT_SCHED_SCAN_DONE without echoing the token.
+ * Require fresh cfg80211 entries for such reports, including at token wrap.
+ */
+static inline int mt6761_wifi_pno_result(const struct mt6761_wifi_event *event, u8 token,
+					 u32 new_bss)
+{
+	if (!event || event->id != 0x23)
+		return -ENOMSG;
+	if (!event->payload || event->len < 4)
+		return -EMSGSIZE;
+	if (event->payload[0] && event->payload[0] != token)
+		return -ENOENT;
+	if (!event->payload[0] && !new_bss)
+		return -ENOENT;
+	return event->payload[1] ? -EIO : 0;
+}
+
+/*
  * gen4m include/wsys_cmd_handler_fw.h EVENT_SCAN_DONE and
  * include/mgmt/scan.h ENUM_FW_SCAN_STATE, same revision as above.
  * Match the request token, independent of the TX command sequence.

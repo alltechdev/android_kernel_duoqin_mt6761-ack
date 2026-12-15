@@ -1075,6 +1075,89 @@ int mt6761_wifi_scan(struct mt6761_wifi_pdma *p, u8 *seq, u8 scan_id,
 	return ret;
 }
 
+/*
+ * gen4m mgmt/scan_fsm.c scnFsmSchedScanSetCmd and CMD_SCHED_SCAN_REQ.
+ * The F21 ABI reserves space for every hidden SSID and match, even when
+ * only one network is requested. BSS 0, no additional probe request IEs.
+ */
+int mt6761_wifi_pno_request(struct mt6761_wifi_pdma *p, u8 *seq, const struct mt6761_pno *scan)
+{
+	const u16 bytes = N9_HEADER + 1228;
+	u8 *cmd, *req;
+	int ret = -EINVAL;
+
+	if (!p || !seq || !scan || !scan->interval ||
+	    scan->n_hidden > ARRAY_SIZE(scan->hidden) ||
+	    !scan->n_match || scan->n_match > ARRAY_SIZE(scan->match) ||
+	    !scan->n_channels || scan->n_channels > ARRAY_SIZE(scan->channels))
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	cmd = kmalloc(bytes, GFP_KERNEL);
+	if (!cmd)
+		return -ENOMEM;
+	n9_header(cmd, bytes, 0x62, true, *seq + 1);
+	req = cmd + N9_HEADER;
+	memset(req, 0, bytes - N9_HEADER);
+	req[0] = 1;
+	req[1] = scan->token;
+	req[3] = scan->n_hidden;
+	req[4] = scan->n_match;
+	for (unsigned int i = 0; i < scan->n_hidden; i++) {
+		const struct mt6761_pno_ssid *ssid = &scan->hidden[i];
+		u8 *dst = req + 8 + 36 * i;
+
+		if (!ssid->data || !ssid->len || ssid->len > 32)
+			goto out;
+		put_unaligned_le32(ssid->len, dst);
+		memcpy(dst + 4, ssid->data, ssid->len);
+	}
+	for (unsigned int i = 0; i < scan->n_match; i++) {
+		const struct mt6761_pno_ssid *ssid = &scan->match[i];
+		u8 *dst = req + 368 + 40 * i;
+
+		if (!ssid->data || !ssid->len || ssid->len > 32)
+			goto out;
+		put_unaligned_le32(ssid->rssi, dst);
+		memcpy(dst + 4, ssid->data, ssid->len);
+		dst[36] = ssid->len;
+	}
+	req[1009] = scan->n_channels; /* channel type 0 = specified */
+	for (unsigned int i = 0; i < scan->n_channels; i++) {
+		if (!scan->channels[i] || scan->channels[i] > 14)
+			goto out;
+		req[1012 + 2 * i] = 1; /* BAND_2G4 */
+		req[1013 + 2 * i] = scan->channels[i];
+	}
+	put_unaligned_le32(scan->delay, req + 1164);
+	/* One repeating plan. Use the same period for both phases. */
+	put_unaligned_le32(scan->interval, req + 1172);
+	put_unaligned_le32(scan->interval, req + 1176);
+	ret = mt6761_wifi_pdma_command(p, false, cmd, bytes);
+	if (!ret)
+		*seq = cmd[39];
+out:
+	kfree_sensitive(cmd);
+	return ret;
+}
+
+int mt6761_wifi_pno_enable(struct mt6761_wifi_pdma *p, u8 *seq, bool enable)
+{
+	u8 cmd[N9_HEADER + 4] = {};
+	int ret;
+
+	if (!p || !seq)
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	n9_header(cmd, sizeof(cmd), 0x61, true, *seq + 1);
+	cmd[N9_HEADER] = !enable; /* CMD_SET_SCHED_SCAN_ENABLE */
+	ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
+	if (!ret)
+		*seq = cmd[39];
+	return ret;
+}
+
 /* Same transaction order as wlanSendDummyCmd and wlanQueryNicCapabilityV2.
  * Keep synchronous IRQ ownership until the command slot and reply complete.
  */

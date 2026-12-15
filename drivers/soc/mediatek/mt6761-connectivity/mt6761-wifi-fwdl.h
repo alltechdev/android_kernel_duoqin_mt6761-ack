@@ -106,6 +106,27 @@ int mt6761_wifi_station_assoc(struct mt6761_wifi_pdma *p, u8 pid, const u8 *loca
 int mt6761_wifi_station_link(struct mt6761_wifi_pdma *p, u8 *seq,
 			     const struct mt6761_wifi_link *link);
 
+struct mt6761_pno_ssid {
+	const u8 *data;
+	u8 len;
+	int rssi;
+};
+
+struct mt6761_pno {
+	struct mt6761_pno_ssid hidden[10];
+	struct mt6761_pno_ssid match[16];
+	u8 channels[14];
+	u8 n_hidden;
+	u8 n_match;
+	u8 n_channels;
+	u8 token;
+	u32 interval;
+	u32 delay;
+};
+
+int mt6761_wifi_pno_request(struct mt6761_wifi_pdma *p, u8 *seq, const struct mt6761_pno *scan);
+int mt6761_wifi_pno_enable(struct mt6761_wifi_pdma *p, u8 *seq, bool enable);
+
 /*
  * Serialize with PDMA service while the host owns AXI. Pass permitted
  * 2.4 GHz channels. Success means queued only. Match EVENT_SCAN_DONE

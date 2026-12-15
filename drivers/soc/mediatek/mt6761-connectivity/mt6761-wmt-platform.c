@@ -60,6 +60,12 @@ struct f21_conn {
 	struct wiphy *wiphy;
 	struct net_device *netdev;
 	struct cfg80211_scan_request *scan_req;
+	struct wiphy_work pno_stopped;
+	u64 pno_id;
+	u32 pno_reported;
+	u8 pno_token;
+	bool pno_active;
+	bool pno_pending;
 	struct sk_buff_head tx_queue;
 	struct work_struct tx_work;
 	struct work_struct groups_work;
@@ -514,6 +520,15 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 		return;
 	}
 	c->rx_events++;
+	if (c->pno_active && msg.id == 0x23) {
+		result = mt6761_wifi_pno_result(&msg, c->pno_token,
+					       c->reported - c->pno_reported);
+		if (result)
+			return;
+		c->pno_reported = c->reported;
+		cfg80211_sched_scan_results(c->wiphy, c->pno_id);
+		return;
+	}
 	f21_join_event(c, &msg);
 	f21_roc_event(c, &msg);
 	result = mt6761_wifi_scan_result(&msg, c->scan_id, c->scan_channels);
@@ -656,6 +671,11 @@ static int f21_stop(struct f21_conn *c)
 	if (c->servicing && c->wiphy) {
 		dev_info(c->hif->dev, "WLAN cfg80211 accepted %u BSS frames\n", c->reported);
 		dev_info(c->hif->dev, "WLAN decoded %u legacy rate sets\n", c->rate_sets);
+	}
+	if (c->pno_active) {
+		c->pno_active = false;
+		c->pno_pending = true;
+		wiphy_work_queue(c->wiphy, &c->pno_stopped);
 	}
 	if (c->scan_channels)
 		dev_warn(c->hif->dev, "WLAN scan %u stopped before completion\n", c->scan_id);
@@ -851,6 +871,130 @@ static const BIN_ATTR_WO(wlan_nvram, 0);
 static int f21_scan_submit(struct f21_conn *c, const u8 *channels, u8 n_channels,
 			   bool active);
 
+/* A transport failure can stop PNO under c->lock. Report it later with
+ * wiphy locked first, as in the cfg80211 callbacks. Do not let a late
+ * notification stop a replacement scan with the same legacy reqid.
+ */
+static void f21_pno_stopped(struct wiphy *wiphy, struct wiphy_work *work)
+{
+	struct f21_conn *c = container_of(work, struct f21_conn, pno_stopped);
+	bool notify;
+	u64 id;
+
+	mutex_lock(&c->lock);
+	notify = c->pno_pending;
+	c->pno_pending = false;
+	id = c->pno_id;
+	mutex_unlock(&c->lock);
+	if (notify)
+		cfg80211_sched_scan_stopped_locked(wiphy, id);
+}
+
+static int f21_pno_start(struct wiphy *wiphy, struct net_device *dev,
+			 struct cfg80211_sched_scan_request *req)
+{
+	struct f21_phy *phy = wiphy_priv(wiphy);
+	struct f21_conn *c = phy->conn;
+	struct mt6761_pno scan = {};
+	int ret, release;
+
+	if (!req->n_channels || req->n_channels > ARRAY_SIZE(scan.channels) ||
+	    req->n_match_sets <= 0 || req->n_match_sets > ARRAY_SIZE(scan.match) ||
+	    req->n_ssids > ARRAY_SIZE(scan.hidden) || req->n_scan_plans != 1 ||
+	    req->scan_plans[0].iterations || req->ie_len || req->relative_rssi_set ||
+	    (req->flags & ~(NL80211_SCAN_FLAG_FLUSH | NL80211_SCAN_FLAG_COLOCATED_6GHZ)))
+		return -EOPNOTSUPP;
+	scan.interval = req->scan_plans[0].interval;
+	scan.delay = req->delay;
+	for (unsigned int i = 0; i < req->n_channels; i++) {
+		const struct ieee80211_channel *ch = req->channels[i];
+
+		if (ch->band != NL80211_BAND_2GHZ ||
+		    ch->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_RADAR |
+				 IEEE80211_CHAN_NO_20MHZ | IEEE80211_CHAN_PSD))
+			return -EINVAL;
+		if (ch->flags & IEEE80211_CHAN_NO_IR)
+			continue;
+		scan.channels[scan.n_channels++] = ch->hw_value;
+	}
+	for (int i = 0; i < req->n_ssids; i++) {
+		if (!req->ssids[i].ssid_len)
+			continue;
+		scan.hidden[scan.n_hidden].data = req->ssids[i].ssid;
+		scan.hidden[scan.n_hidden++].len = req->ssids[i].ssid_len;
+	}
+	for (int i = 0; i < req->n_match_sets; i++) {
+		const struct cfg80211_match_set *match = &req->match_sets[i];
+
+		if (!is_zero_ether_addr(match->bssid) || !match->ssid.ssid_len)
+			return -EOPNOTSUPP;
+		scan.match[i].data = match->ssid.ssid;
+		scan.match[i].len = match->ssid.ssid_len;
+		scan.match[i].rssi = match->rssi_thold;
+	}
+	scan.n_match = req->n_match_sets;
+
+	mutex_lock(&c->lock);
+	ret = -ENETDOWN;
+	if (c->shutdown || !c->station_up || !c->servicing || dev != c->netdev)
+		goto out;
+	ret = -EBUSY;
+	if (c->pno_active || c->pno_pending || c->scan_channels ||
+	    c->roc_channel || c->join.state != F21_IDLE)
+		goto out;
+	ret = f21_own(c, true);
+	if (ret)
+		goto out;
+	scan.token = ++c->pno_token;
+	ret = mt6761_wifi_pno_request(&c->pdma, &c->sequence, &scan);
+	if (!ret)
+		ret = mt6761_wifi_pno_enable(&c->pdma, &c->sequence, true);
+	release = f21_own(c, false);
+	if (release) {
+		f21_stop(c);
+		ret = release;
+	} else if (!ret) {
+		c->pno_id = req->reqid;
+		c->pno_reported = c->reported;
+		c->pno_active = true;
+		netdev_dbg(dev, "scheduled scan queued on %u channels\n", scan.n_channels);
+	}
+out:
+	mutex_unlock(&c->lock);
+	return ret;
+}
+
+static int f21_pno_stop(struct wiphy *wiphy, struct net_device *dev, u64 id)
+{
+	struct f21_phy *phy = wiphy_priv(wiphy);
+	struct f21_conn *c = phy->conn;
+	int ret, release;
+
+	mutex_lock(&c->lock);
+	ret = -ENOENT;
+	if (dev != c->netdev || id != c->pno_id)
+		goto out;
+	if (c->pno_pending) {
+		c->pno_pending = false;
+		ret = 0;
+		goto out;
+	}
+	if (!c->pno_active)
+		goto out;
+	ret = f21_own(c, true);
+	if (ret)
+		goto out;
+	ret = mt6761_wifi_pno_enable(&c->pdma, &c->sequence, false);
+	release = f21_own(c, false);
+	if (!ret)
+		c->pno_active = false;
+	if (release)
+		f21_stop(c);
+out:
+	mutex_unlock(&c->lock);
+	return ret;
+}
+
 static int f21_station_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req)
 {
 	struct f21_phy *phy = wiphy_priv(wiphy);
@@ -949,7 +1093,8 @@ static int f21_remain(struct wiphy *wiphy, struct wireless_dev *wdev,
 	mutex_lock(&c->lock);
 	if (c->shutdown || !c->servicing || !c->station_up) {
 		ret = -ENETDOWN;
-	} else if (c->scan_channels || c->roc_channel || c->join.state != F21_IDLE) {
+	} else if (c->pno_active || c->scan_channels || c->roc_channel ||
+		   c->join.state != F21_IDLE) {
 		ret = -EBUSY;
 	} else {
 		c->roc_cookie++;
@@ -1080,7 +1225,8 @@ static int f21_connect(struct wiphy *wiphy, struct net_device *dev,
 	if (c->shutdown || !c->station_up || !c->servicing || c->netdev != dev)
 		goto out;
 	ret = -EBUSY;
-	if (j->state != F21_IDLE || c->scan_channels || c->roc_channel || c->join_fault)
+	if (j->state != F21_IDLE || c->pno_active || c->scan_channels ||
+	    c->roc_channel || c->join_fault)
 		goto out;
 	ret = -EINVAL;
 	if (bss->channel->band != NL80211_BAND_2GHZ ||
@@ -1347,6 +1493,8 @@ static const struct cfg80211_ops f21_cfg_ops = {
 	.cancel_remain_on_channel = f21_cancel_remain,
 	.connect = f21_connect,
 	.disconnect = f21_disconnect,
+	.sched_scan_start = f21_pno_start,
+	.sched_scan_stop = f21_pno_stop,
 	.scan = f21_station_scan,
 	.abort_scan = f21_station_abort,
 };
@@ -1474,12 +1622,12 @@ static int f21_station_close(struct net_device *dev)
 		f21_roc_release(c);
 	f21_scan_finish(c, true);
 	/* A full function shutdown discards the BSS and any in-flight scan. */
-	if (c->servicing && !c->station_power && !c->scan_channels &&
+	if (c->servicing && !c->station_power && !c->scan_channels && !c->pno_active &&
 	    f21_station_bss(c, false)) {
 		netdev_err(dev, "BSS teardown failed, stopping WLAN\n");
 		c->station_power = true;
 	}
-	if (c->servicing && (c->station_power || c->scan_channels) && f21_stop(c))
+	if (c->servicing && (c->station_power || c->scan_channels || c->pno_active) && f21_stop(c))
 		netdev_err(dev, "WLAN shutdown failed\n");
 	c->station_power = false;
 	netif_carrier_off(dev);
@@ -1756,7 +1904,7 @@ static int f21_scan_submit(struct f21_conn *c, const u8 *channels, u8 n_channels
 	lockdep_assert_held(&c->lock);
 	if (c->shutdown || !c->servicing || !c->wiphy)
 		return -EHOSTDOWN;
-	if (c->scan_channels || c->roc_channel || c->join.state != F21_IDLE)
+	if (c->pno_active || c->scan_channels || c->roc_channel || c->join.state != F21_IDLE)
 		return -EBUSY;
 	for (unsigned int i = 0; i < n_channels; i++) {
 		int freq = ieee80211_channel_to_frequency(channels[i], NL80211_BAND_2GHZ);
@@ -1883,6 +2031,7 @@ static int f21_conn_probe(struct platform_device *pdev)
 	INIT_WORK(&c->groups_work, f21_station_groups);
 	INIT_WORK(&c->tx_work, f21_station_tx);
 	INIT_WORK(&c->service, f21_service);
+	wiphy_work_init(&c->pno_stopped, f21_pno_stopped);
 	INIT_DELAYED_WORK(&c->join_timeout, f21_join_timeout);
 	INIT_DELAYED_WORK(&c->roc_timeout, f21_roc_timeout);
 	INIT_DELAYED_WORK(&c->scan_timeout, f21_scan_timeout);

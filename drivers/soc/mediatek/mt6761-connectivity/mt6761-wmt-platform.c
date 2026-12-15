@@ -7,6 +7,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/soc/mediatek/mt6761-bt-power.h>
 #include <linux/workqueue.h>
 
 #include "mt6761-bt.h"
@@ -1449,6 +1450,40 @@ static int f21_gps_send(void *owner, const u8 *data, unsigned int len)
  * sequence number. Arm before sending so an ACK racing the return cannot
  * be lost. Allow one STP retransmission interval (180 ms) plus scheduling.
  */
+/* One integrated BT function. Serialize initial state with attach/detach. */
+static DEFINE_MUTEX(bt_power_lock);
+static RAW_NOTIFIER_HEAD(bt_power_chain);
+static bool bt_online;
+
+int mt6761_bt_power_register(struct notifier_block *nb)
+{
+	int ret;
+
+	guard(mutex)(&bt_power_lock);
+	ret = raw_notifier_chain_register(&bt_power_chain, nb);
+	if (!ret)
+		nb->notifier_call(nb, bt_online, NULL);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt6761_bt_power_register);
+
+void mt6761_bt_power_unregister(struct notifier_block *nb)
+{
+	guard(mutex)(&bt_power_lock);
+	raw_notifier_chain_unregister(&bt_power_chain, nb);
+}
+EXPORT_SYMBOL_GPL(mt6761_bt_power_unregister);
+
+static void f21_bt_notify(bool online)
+{
+	guard(mutex)(&bt_power_lock);
+	if (bt_online == online)
+		return;
+
+	bt_online = online;
+	raw_notifier_call_chain(&bt_power_chain, online, NULL);
+}
+
 static int f21_bt_power(struct f21_conn *c, bool on)
 {
 	int ret;
@@ -1513,6 +1548,7 @@ static int f21_bt_open(void *owner, const struct mt6761_bt_client *client)
 	mutex_lock(&c->bt_rx);
 	c->bt = *client;
 	mutex_unlock(&c->bt_rx);
+	f21_bt_notify(true);
 out:
 	mutex_unlock(&c->lock);
 	return ret;
@@ -1521,6 +1557,8 @@ out:
 static void f21_bt_detach(struct f21_conn *c)
 {
 	lockdep_assert_held(&c->lock);
+	/* Drain SCO interrupts and outstanding SRAM access before function-off. */
+	f21_bt_notify(false);
 	mutex_lock(&c->bt_rx);
 	c->bt = (struct mt6761_bt_client){};
 	mutex_unlock(&c->bt_rx);

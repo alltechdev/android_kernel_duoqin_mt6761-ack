@@ -5,10 +5,15 @@
 // Copyright (c) 2019 MediaTek Inc.
 // Author: KaiChieh Chuang <kaichieh.chuang@mediatek.com>
 
+#include <linux/io.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/sched/clock.h>
+#include <linux/soc/mediatek/mt6761-bt-power.h>
+
+#include <linux/unaligned.h>
 
 #include <sound/soc.h>
 
@@ -74,7 +79,7 @@ enum BT_SCO_BAND {
 
 struct mtk_btcvsd_snd_hw_info {
 	unsigned int num_valid_addr;
-	unsigned long bt_sram_addr[20];
+	void __iomem *bt_sram_addr[20];
 	unsigned int packet_length;
 	unsigned int packet_num;
 };
@@ -96,8 +101,8 @@ struct mtk_btcvsd_snd_stream {
 
 	unsigned int xrun:1;
 	unsigned int timeout:1;
-	unsigned int mute:1;
-	unsigned int trigger_start:1;
+	bool mute;
+	bool trigger_start;
 	unsigned int wait_flag:1;
 	unsigned int rw_cnt;
 
@@ -121,11 +126,19 @@ struct mtk_btcvsd_snd {
 	unsigned int cvsd_mcu_write_offset;
 	unsigned int cvsd_packet_indicator;
 
-	u32 *bt_reg_pkt_r;
-	u32 *bt_reg_pkt_w;
-	u32 *bt_reg_ctl;
+	void __iomem *bt_reg_pkt_r;
+	void __iomem *bt_reg_pkt_w;
+	void __iomem *bt_reg_ctl;
 
 	unsigned int irq_disabled:1;
+	bool mt6761;
+	bool online;
+	struct notifier_block power_nb;
+	bool bypass;
+	bool removing;
+	bool mask_pending;
+	bool irq_fault;
+	struct mutex state_lock; /* PCM lifecycle, bypass and non-IRQ SRAM access */
 
 	spinlock_t tx_lock;	/* spinlock for bt tx stream control */
 	spinlock_t rx_lock;	/* spinlock for bt rx stream control */
@@ -190,43 +203,58 @@ static const u8 table_msbc_silence[SCO_PACKET_180] = {
 	0x6d, 0xb6, 0xdd, 0xdb, 0x6d, 0xb7, 0x76, 0xdb, 0x6c, 0x00
 };
 
-static void mtk_btcvsd_snd_irq_enable(struct mtk_btcvsd_snd *bt)
+/* Called under state_lock, never from the handler or the atomic trigger. */
+static int btcvsd_mask_irq(struct mtk_btcvsd_snd *bt)
 {
-	regmap_update_bits(bt->infra, bt->infra_misc_offset,
-			   bt->conn_bt_cvsd_mask, 0);
-}
+	u32 mask = bt->conn_bt_cvsd_mask;
+	int ret;
 
-static void mtk_btcvsd_snd_irq_disable(struct mtk_btcvsd_snd *bt)
-{
-	regmap_update_bits(bt->infra, bt->infra_misc_offset,
-			   bt->conn_bt_cvsd_mask, bt->conn_bt_cvsd_mask);
-}
-
-static void mtk_btcvsd_snd_set_state(struct mtk_btcvsd_snd *bt,
-				     struct mtk_btcvsd_snd_stream *bt_stream,
-				     int state)
-{
-	dev_dbg(bt->dev, "%s(), stream %d, state %d, tx->state %d, rx->state %d, irq_disabled %d\n",
-		__func__,
-		bt_stream->stream, state,
-		bt->tx->state, bt->rx->state, bt->irq_disabled);
-
-	bt_stream->state = state;
-
-	if (bt->tx->state == BT_SCO_STATE_IDLE &&
-	    bt->rx->state == BT_SCO_STATE_IDLE) {
-		if (!bt->irq_disabled) {
-			disable_irq(bt->irq_id);
-			mtk_btcvsd_snd_irq_disable(bt);
-			bt->irq_disabled = 1;
-		}
-	} else {
-		if (bt->irq_disabled) {
-			enable_irq(bt->irq_id);
-			mtk_btcvsd_snd_irq_enable(bt);
-			bt->irq_disabled = 0;
+	ret = regmap_update_bits(bt->infra, bt->infra_misc_offset, mask, mask);
+	bt->mask_pending = !!ret;
+	if (!bt->irq_disabled) {
+		/* Always drain. A sleep sentinel may have blocked the line first. */
+		disable_irq(bt->irq_id);
+		bt->irq_disabled = 1;
+		if (READ_ONCE(bt->irq_fault)) {
+			WRITE_ONCE(bt->irq_fault, false);
+			enable_irq(bt->irq_id); /* Drop only the handler's extra depth. */
 		}
 	}
+	return ret;
+}
+
+static int btcvsd_update_irq(struct mtk_btcvsd_snd *bt)
+{
+	bool idle = READ_ONCE(bt->tx->state) == BT_SCO_STATE_IDLE &&
+		    READ_ONCE(bt->rx->state) == BT_SCO_STATE_IDLE;
+	int ret;
+
+	lockdep_assert_held(&bt->state_lock);
+	if (idle || bt->bypass || bt->removing || (bt->mt6761 && !bt->online)) {
+		if (bt->irq_disabled && !bt->mask_pending)
+			return 0;
+		return btcvsd_mask_irq(bt);
+	}
+
+	if (READ_ONCE(bt->irq_fault)) {
+		ret = btcvsd_mask_irq(bt);
+		if (ret)
+			return ret;
+	}
+	if (!bt->irq_disabled)
+		return 0;
+
+	ret = regmap_update_bits(bt->infra, bt->infra_misc_offset,
+				 bt->conn_bt_cvsd_mask, 0);
+	if (ret) {
+		/* An I/O error does not establish the resulting hardware mask. */
+		btcvsd_mask_irq(bt);
+		return ret;
+	}
+	bt->mask_pending = false;
+	enable_irq(bt->irq_id);
+	bt->irq_disabled = 0;
+	return 0;
 }
 
 static int mtk_btcvsd_snd_tx_init(struct mtk_btcvsd_snd *bt)
@@ -285,33 +313,53 @@ static int btcvsd_bytes_to_frame(struct snd_pcm_substream *substream,
 	return count;
 }
 
+static void __iomem *btcvsd_slot(struct mtk_btcvsd_snd *bt, void __iomem *reg,
+				 unsigned int length, unsigned int count)
+{
+	u32 addr = readl(reg);
+	u32 offset = addr & 0xffff;
+
+	/* Padded packets occupy a whole number of words in the 64 KiB bank. */
+	if (addr == 0xdeadfeed || !IS_ALIGNED(offset, length % 4 ? 2 : 4) ||
+	    offset + ALIGN(length, 4) * count > 0x10000)
+		return NULL;
+	return bt->bt_sram_bank2_base + offset;
+}
+
+/* The ARM buffer is packed. SRAM has a two-byte pad for 10, 30 and 90. */
 static void mtk_btcvsd_snd_data_transfer(enum bt_sco_direct dir,
-					 u8 *src, u8 *dst,
-					 unsigned int blk_size,
-					 unsigned int blk_num)
+					 u8 *data, void __iomem *slot,
+					 unsigned int length, unsigned int count)
 {
 	unsigned int i, j;
 
-	if (blk_size == 60 || blk_size == 120 || blk_size == 20) {
-		u32 *src_32 = (u32 *)src;
-		u32 *dst_32 = (u32 *)dst;
-
-		for (i = 0; i < (blk_size * blk_num / 4); i++)
-			*dst_32++ = *src_32++;
-	} else {
-		u16 *src_16 = (u16 *)src;
-		u16 *dst_16 = (u16 *)dst;
-
-		for (j = 0; j < blk_num; j++) {
-			for (i = 0; i < (blk_size / 2); i++)
-				*dst_16++ = *src_16++;
-
-			if (dir == BT_SCO_DIRECT_BT2ARM)
-				src_16++;
-			else
-				dst_16++;
+	for (i = 0; i < count; i++) {
+		if (length % 4) {
+			for (j = 0; j < length; j += 2) {
+				if (dir == BT_SCO_DIRECT_BT2ARM)
+					put_unaligned(readw_relaxed(slot + j), (u16 *)(data + j));
+				else
+					writew_relaxed(get_unaligned((u16 *)(data + j)), slot + j);
+			}
+		} else {
+			for (j = 0; j < length; j += 4) {
+				if (dir == BT_SCO_DIRECT_BT2ARM)
+					put_unaligned(readl_relaxed(slot + j), (u32 *)(data + j));
+				else
+					writel_relaxed(get_unaligned((u32 *)(data + j)), slot + j);
+			}
 		}
+		data += length;
+		slot += ALIGN(length, 4);
 	}
+}
+
+static void btcvsd_silence(u8 *packet, enum BT_SCO_BAND band)
+{
+	if (band == BT_SCO_NB)
+		memset(packet, 0xaa, SCO_PACKET_180);
+	else
+		memcpy(packet, table_msbc_silence, SCO_PACKET_180);
 }
 
 /* write encoded mute data to bt sram */
@@ -320,14 +368,9 @@ static int btcvsd_tx_clean_buffer(struct mtk_btcvsd_snd *bt)
 	unsigned int i;
 	unsigned int num_valid_addr;
 	unsigned long flags;
-	enum BT_SCO_BAND band = bt->band;
+	enum BT_SCO_BAND band = READ_ONCE(bt->band);
 
-	/* prepare encoded mute data */
-	if (band == BT_SCO_NB)
-		memset(bt->tx->temp_packet_buf, 170, SCO_PACKET_180);
-	else
-		memcpy(bt->tx->temp_packet_buf,
-		       table_msbc_silence, SCO_PACKET_180);
+	btcvsd_silence(bt->tx->temp_packet_buf, band);
 
 	/* write mute data to bt tx sram buffer */
 	spin_lock_irqsave(&bt->tx_lock, flags);
@@ -337,12 +380,7 @@ static int btcvsd_tx_clean_buffer(struct mtk_btcvsd_snd *bt)
 		 __func__, band, num_valid_addr);
 
 	for (i = 0; i < num_valid_addr; i++) {
-		void *dst;
-
-		dev_info(bt->dev, "%s(), clean addr 0x%lx\n", __func__,
-			 bt->tx->buffer_info.bt_sram_addr[i]);
-
-		dst = (void *)bt->tx->buffer_info.bt_sram_addr[i];
+		void __iomem *dst = bt->tx->buffer_info.bt_sram_addr[i];
 
 		mtk_btcvsd_snd_data_transfer(BT_SCO_DIRECT_ARM2BT,
 					     bt->tx->temp_packet_buf, dst,
@@ -363,27 +401,16 @@ static int mtk_btcvsd_read_from_bt(struct mtk_btcvsd_snd *bt,
 {
 	unsigned int i;
 	int pv;
-	u8 *src;
+	void __iomem *src;
 	unsigned int packet_buf_ofs;
 	unsigned long flags;
-	unsigned long connsys_addr_rx, ap_addr_rx;
 
-	connsys_addr_rx = *bt->bt_reg_pkt_r;
-	ap_addr_rx = (unsigned long)bt->bt_sram_bank2_base +
-		     (connsys_addr_rx & 0xFFFF);
-
-	if (connsys_addr_rx == 0xdeadfeed) {
-		/* bt return 0xdeadfeed if read register during bt sleep */
-		dev_warn(bt->dev, "%s(), connsys_addr_rx == 0xdeadfeed",
-			 __func__);
+	src = btcvsd_slot(bt, bt->bt_reg_pkt_r, packet_length, packet_num);
+	if (!src)
 		return -EIO;
-	}
-
-	src = (u8 *)ap_addr_rx;
-
-	mtk_btcvsd_snd_data_transfer(BT_SCO_DIRECT_BT2ARM, src,
-				     bt->rx->temp_packet_buf, packet_length,
-				     packet_num);
+	mtk_btcvsd_snd_data_transfer(BT_SCO_DIRECT_BT2ARM,
+				     bt->rx->temp_packet_buf, src,
+				     packet_length, packet_num);
 
 	spin_lock_irqsave(&bt->rx_lock, flags);
 	for (i = 0; i < blk_size; i++) {
@@ -411,24 +438,23 @@ static int mtk_btcvsd_write_to_bt(struct mtk_btcvsd_snd *bt,
 				  enum bt_sco_packet_len packet_type,
 				  unsigned int packet_length,
 				  unsigned int packet_num,
-				  unsigned int blk_size)
+				  unsigned int blk_size, unsigned int control)
 {
 	unsigned int i;
 	unsigned long flags;
-	u8 *dst;
-	unsigned long connsys_addr_tx, ap_addr_tx;
+	void __iomem *dst;
 	bool new_ap_addr_tx = true;
+	enum BT_SCO_BAND band = READ_ONCE(bt->band);
+	bool mute = READ_ONCE(bt->tx->mute);
+	u32 codec = (control >> 25) & 3;
 
-	connsys_addr_tx = *bt->bt_reg_pkt_w;
-	ap_addr_tx = (unsigned long)bt->bt_sram_bank2_base +
-		     (connsys_addr_tx & 0xFFFF);
+	/* MediaTek 4.19 reports 0 unspecified, 1 CVSD, 2 mSBC. */
+	if (bt->mt6761 && codec && codec != band + 1)
+		return -ENODATA;
 
-	if (connsys_addr_tx == 0xdeadfeed) {
-		/* bt return 0xdeadfeed if read register during bt sleep */
-		dev_warn(bt->dev, "%s(), connsys_addr_tx == 0xdeadfeed\n",
-			 __func__);
+	dst = btcvsd_slot(bt, bt->bt_reg_pkt_w, packet_length, packet_num);
+	if (!dst)
 		return -EIO;
-	}
 
 	spin_lock_irqsave(&bt->tx_lock, flags);
 	for (i = 0; i < blk_size; i++) {
@@ -442,40 +468,58 @@ static int mtk_btcvsd_write_to_bt(struct mtk_btcvsd_snd *bt,
 	}
 	spin_unlock_irqrestore(&bt->tx_lock, flags);
 
-	dst = (u8 *)ap_addr_tx;
-
-	if (!bt->tx->mute) {
+	/* MT6761 grants only this IRQ's slot. Never replay it at hw_free. */
+	if (bt->mt6761 && mute)
+		btcvsd_silence(bt->tx->temp_packet_buf, band);
+	if (bt->mt6761 || !mute)
 		mtk_btcvsd_snd_data_transfer(BT_SCO_DIRECT_ARM2BT,
 					     bt->tx->temp_packet_buf, dst,
 					     packet_length, packet_num);
-	}
+	if (bt->mt6761)
+		return 0;
 
 	/* store bt tx buffer sram info */
 	bt->tx->buffer_info.packet_length = packet_length;
 	bt->tx->buffer_info.packet_num = packet_num;
 	for (i = 0; i < bt->tx->buffer_info.num_valid_addr; i++) {
-		if (bt->tx->buffer_info.bt_sram_addr[i] == ap_addr_tx) {
+		if (bt->tx->buffer_info.bt_sram_addr[i] == dst) {
 			new_ap_addr_tx = false;
 			break;
 		}
 	}
-	if (new_ap_addr_tx) {
+	if (new_ap_addr_tx && i < ARRAY_SIZE(bt->tx->buffer_info.bt_sram_addr)) {
 		unsigned int next_idx;
 
 		spin_lock_irqsave(&bt->tx_lock, flags);
 		bt->tx->buffer_info.num_valid_addr++;
 		next_idx = bt->tx->buffer_info.num_valid_addr - 1;
-		bt->tx->buffer_info.bt_sram_addr[next_idx] = ap_addr_tx;
+		bt->tx->buffer_info.bt_sram_addr[next_idx] = dst;
 		spin_unlock_irqrestore(&bt->tx_lock, flags);
-		dev_info(bt->dev, "%s(), new ap_addr_tx = 0x%lx, num_valid_addr %d\n",
-			 __func__, ap_addr_tx,
-			 bt->tx->buffer_info.num_valid_addr);
 	}
 
-	if (bt->tx->mute)
+	if (mute)
 		btcvsd_tx_clean_buffer(bt);
 
 	return 0;
+}
+
+static bool btcvsd_ack(struct mtk_btcvsd_snd *bt, bool wrote_tx)
+{
+	u32 control = readl(bt->bt_reg_ctl);
+	u32 clear = BT_CVSD_CLEAR;
+	u32 set = 0;
+
+	/* Stock MT6761 leaves clearing TX_UNDERFLOW to firmware. */
+	if (bt->mt6761) {
+		if (control == 0xdeadfeed)
+			return false;
+		clear &= ~BT_CVSD_TX_UNDERFLOW;
+		if (!wrote_tx)
+			set = BT_CVSD_TX_UNDERFLOW;
+	}
+	/* Publish the SRAM payload before handing the slot back to firmware. */
+	writel((control & ~clear) | set, bt->bt_reg_ctl);
+	return true;
 }
 
 static irqreturn_t mtk_btcvsd_snd_irq_handler(int irq_id, void *dev)
@@ -483,18 +527,24 @@ static irqreturn_t mtk_btcvsd_snd_irq_handler(int irq_id, void *dev)
 	struct mtk_btcvsd_snd *bt = dev;
 	unsigned int packet_type, packet_num, packet_length;
 	unsigned int buf_cnt_tx, buf_cnt_rx, control;
+	enum bt_sco_state tx_state = READ_ONCE(bt->tx->state);
+	enum bt_sco_state rx_state = READ_ONCE(bt->rx->state);
+	bool wrote_tx = false;
 
-	if (bt->rx->state != BT_SCO_STATE_RUNNING &&
-	    bt->rx->state != BT_SCO_STATE_ENDING &&
-	    bt->tx->state != BT_SCO_STATE_RUNNING &&
-	    bt->tx->state != BT_SCO_STATE_ENDING &&
-	    bt->tx->state != BT_SCO_STATE_LOOPBACK) {
+	control = readl(bt->bt_reg_ctl);
+	if (bt->mt6761 && control == 0xdeadfeed)
+		goto asleep;
+
+	if (rx_state != BT_SCO_STATE_RUNNING &&
+	    rx_state != BT_SCO_STATE_ENDING &&
+	    tx_state != BT_SCO_STATE_RUNNING &&
+	    tx_state != BT_SCO_STATE_ENDING &&
+	    tx_state != BT_SCO_STATE_LOOPBACK) {
 		dev_warn(bt->dev, "%s(), in idle state: rx->state: %d, tx->state: %d\n",
-			 __func__, bt->rx->state, bt->tx->state);
+			 __func__, rx_state, tx_state);
 		goto irq_handler_exit;
 	}
 
-	control = *bt->bt_reg_ctl;
 	packet_type = (control >> 18) & 0x7;
 
 	if (((control >> 31) & 1) == 0) {
@@ -514,44 +564,27 @@ static irqreturn_t mtk_btcvsd_snd_irq_handler(int irq_id, void *dev)
 	buf_cnt_tx = btsco_packet_info[packet_type][2];
 	buf_cnt_rx = btsco_packet_info[packet_type][3];
 
-	if (bt->tx->state == BT_SCO_STATE_LOOPBACK) {
-		u8 *src, *dst;
-		unsigned long connsys_addr_rx, ap_addr_rx;
-		unsigned long connsys_addr_tx, ap_addr_tx;
+	if (tx_state == BT_SCO_STATE_LOOPBACK) {
+		void __iomem *src, *dst;
 
-		connsys_addr_rx = *bt->bt_reg_pkt_r;
-		ap_addr_rx = (unsigned long)bt->bt_sram_bank2_base +
-			     (connsys_addr_rx & 0xFFFF);
-
-		connsys_addr_tx = *bt->bt_reg_pkt_w;
-		ap_addr_tx = (unsigned long)bt->bt_sram_bank2_base +
-			     (connsys_addr_tx & 0xFFFF);
-
-		if (connsys_addr_tx == 0xdeadfeed ||
-		    connsys_addr_rx == 0xdeadfeed) {
-			/* bt return 0xdeadfeed if read reg during bt sleep */
-			dev_warn(bt->dev, "%s(), connsys_addr_tx == 0xdeadfeed\n",
-				 __func__);
+		src = btcvsd_slot(bt, bt->bt_reg_pkt_r, packet_length, packet_num);
+		dst = btcvsd_slot(bt, bt->bt_reg_pkt_w, packet_length, packet_num);
+		if (!src || !dst)
 			goto irq_handler_exit;
-		}
 
-		src = (u8 *)ap_addr_rx;
-		dst = (u8 *)ap_addr_tx;
-
-		mtk_btcvsd_snd_data_transfer(BT_SCO_DIRECT_BT2ARM, src,
-					     bt->tx->temp_packet_buf,
-					     packet_length,
-					     packet_num);
+		mtk_btcvsd_snd_data_transfer(BT_SCO_DIRECT_BT2ARM,
+					     bt->tx->temp_packet_buf, src,
+					     packet_length, packet_num);
 		mtk_btcvsd_snd_data_transfer(BT_SCO_DIRECT_ARM2BT,
 					     bt->tx->temp_packet_buf, dst,
-					     packet_length,
-					     packet_num);
+					     packet_length, packet_num);
+		wrote_tx = true;
 		bt->rx->rw_cnt++;
 		bt->tx->rw_cnt++;
 	}
 
-	if (bt->rx->state == BT_SCO_STATE_RUNNING ||
-	    bt->rx->state == BT_SCO_STATE_ENDING) {
+	if (rx_state == BT_SCO_STATE_RUNNING ||
+	    rx_state == BT_SCO_STATE_ENDING) {
 		if (bt->rx->xrun) {
 			if (bt->rx->packet_w - bt->rx->packet_r <=
 			    SCO_RX_PACKER_BUF_NUM - 2 * buf_cnt_rx) {
@@ -568,13 +601,9 @@ static irqreturn_t mtk_btcvsd_snd_irq_handler(int irq_id, void *dev)
 		if (!bt->rx->xrun &&
 		    (bt->rx->packet_w - bt->rx->packet_r <=
 		     SCO_RX_PACKER_BUF_NUM - buf_cnt_rx)) {
-			mtk_btcvsd_read_from_bt(bt,
-						packet_type,
-						packet_length,
-						packet_num,
-						buf_cnt_rx,
-						control);
-			bt->rx->rw_cnt++;
+			if (!mtk_btcvsd_read_from_bt(bt, packet_type, packet_length,
+						    packet_num, buf_cnt_rx, control))
+				bt->rx->rw_cnt++;
 		} else {
 			bt->rx->xrun = 1;
 			dev_warn(bt->dev, "%s(), rx->xrun 1\n", __func__);
@@ -583,9 +612,9 @@ static irqreturn_t mtk_btcvsd_snd_irq_handler(int irq_id, void *dev)
 
 	/* tx */
 	bt->tx->timeout = 0;
-	if ((bt->tx->state == BT_SCO_STATE_RUNNING ||
-	     bt->tx->state == BT_SCO_STATE_ENDING) &&
-	    bt->tx->trigger_start) {
+	if ((tx_state == BT_SCO_STATE_RUNNING ||
+	     tx_state == BT_SCO_STATE_ENDING) &&
+	    READ_ONCE(bt->tx->trigger_start)) {
 		if (bt->tx->xrun) {
 			/* prepared data is larger then twice
 			 * interrupt tx data size
@@ -600,29 +629,28 @@ static irqreturn_t mtk_btcvsd_snd_irq_handler(int irq_id, void *dev)
 
 		if ((!bt->tx->xrun &&
 		     (bt->tx->packet_w - bt->tx->packet_r >= buf_cnt_tx)) ||
-		    bt->tx->state == BT_SCO_STATE_ENDING) {
-			mtk_btcvsd_write_to_bt(bt,
-					       packet_type,
-					       packet_length,
-					       packet_num,
-					       buf_cnt_tx);
-			bt->tx->rw_cnt++;
+		    tx_state == BT_SCO_STATE_ENDING) {
+			wrote_tx = !mtk_btcvsd_write_to_bt(bt, packet_type, packet_length,
+							 packet_num, buf_cnt_tx, control);
+			if (wrote_tx)
+				bt->tx->rw_cnt++;
 		} else {
 			bt->tx->xrun = 1;
 			dev_warn(bt->dev, "%s(), tx->xrun 1\n", __func__);
 		}
 	}
 
-	*bt->bt_reg_ctl &= ~BT_CVSD_CLEAR;
+	if (!btcvsd_ack(bt, wrote_tx))
+		goto asleep;
 
-	if (bt->rx->state == BT_SCO_STATE_RUNNING ||
-	    bt->rx->state == BT_SCO_STATE_ENDING) {
+	if (rx_state == BT_SCO_STATE_RUNNING ||
+	    rx_state == BT_SCO_STATE_ENDING) {
 		bt->rx->wait_flag = 1;
 		wake_up_interruptible(&bt->rx_wait);
 		snd_pcm_period_elapsed(bt->rx->substream);
 	}
-	if (bt->tx->state == BT_SCO_STATE_RUNNING ||
-	    bt->tx->state == BT_SCO_STATE_ENDING) {
+	if (tx_state == BT_SCO_STATE_RUNNING ||
+	    tx_state == BT_SCO_STATE_ENDING) {
 		bt->tx->wait_flag = 1;
 		wake_up_interruptible(&bt->tx_wait);
 		snd_pcm_period_elapsed(bt->tx->substream);
@@ -630,7 +658,16 @@ static irqreturn_t mtk_btcvsd_snd_irq_handler(int irq_id, void *dev)
 
 	return IRQ_HANDLED;
 irq_handler_exit:
-	*bt->bt_reg_ctl &= ~BT_CVSD_CLEAR;
+	if (btcvsd_ack(bt, false))
+		return IRQ_HANDLED;
+asleep:
+	/* No acknowledgment is possible. Block this level IRQ until recovery. */
+	disable_irq_nosync(bt->irq_id);
+	WRITE_ONCE(bt->irq_fault, true);
+	if (tx_state == BT_SCO_STATE_RUNNING)
+		snd_pcm_stop_xrun(bt->tx->substream);
+	if (rx_state == BT_SCO_STATE_RUNNING)
+		snd_pcm_stop_xrun(bt->rx->substream);
 	return IRQ_HANDLED;
 }
 
@@ -879,6 +916,12 @@ static int mtk_pcm_btcvsd_open(struct snd_soc_component *component,
 
 	snd_soc_set_runtime_hwparams(substream, &mtk_btcvsd_hardware);
 
+	guard(mutex)(&bt->state_lock);
+	if (bt->removing)
+		return -ENODEV;
+	if (READ_ONCE(bt->tx->state) == BT_SCO_STATE_LOOPBACK)
+		return -EBUSY;
+
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		ret = mtk_btcvsd_snd_tx_init(bt);
 		bt->tx->substream = substream;
@@ -898,7 +941,13 @@ static int mtk_pcm_btcvsd_close(struct snd_soc_component *component,
 
 	dev_dbg(bt->dev, "%s(), stream %d\n", __func__, substream->stream);
 
-	mtk_btcvsd_snd_set_state(bt, bt_stream, BT_SCO_STATE_IDLE);
+	guard(mutex)(&bt->state_lock);
+	WRITE_ONCE(bt_stream->state, BT_SCO_STATE_IDLE);
+	if (btcvsd_update_irq(bt))
+		dev_warn(bt->dev, "Failed to mask SCO interrupt\n");
+	/* The other half may still be active and sharing this interrupt. */
+	if (!bt->irq_disabled)
+		synchronize_irq(bt->irq_id);
 	bt_stream->substream = NULL;
 	return 0;
 }
@@ -926,8 +975,14 @@ static int mtk_pcm_btcvsd_hw_free(struct snd_soc_component *component,
 {
 	struct mtk_btcvsd_snd *bt = snd_soc_component_get_drvdata(component);
 
-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+	guard(mutex)(&bt->state_lock);
+	if (!bt->mt6761 && substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
+	    !bt->removing && !bt->bypass && !bt->irq_disabled) {
+		/* Exclude the handler while reusing its packet scratch buffer. */
+		disable_irq(bt->irq_id);
 		btcvsd_tx_clean_buffer(bt);
+		enable_irq(bt->irq_id);
+	}
 
 	return 0;
 }
@@ -937,11 +992,20 @@ static int mtk_pcm_btcvsd_prepare(struct snd_soc_component *component,
 {
 	struct mtk_btcvsd_snd *bt = snd_soc_component_get_drvdata(component);
 	struct mtk_btcvsd_snd_stream *bt_stream = get_bt_stream(bt, substream);
+	enum bt_sco_state previous;
+	int ret;
 
 	dev_dbg(bt->dev, "%s(), stream %d\n", __func__, substream->stream);
 
-	mtk_btcvsd_snd_set_state(bt, bt_stream, BT_SCO_STATE_RUNNING);
-	return 0;
+	guard(mutex)(&bt->state_lock);
+	if (bt->removing)
+		return -ENODEV;
+	previous = READ_ONCE(bt_stream->state);
+	WRITE_ONCE(bt_stream->state, BT_SCO_STATE_RUNNING);
+	ret = btcvsd_update_irq(bt);
+	if (ret)
+		WRITE_ONCE(bt_stream->state, previous);
+	return ret;
 }
 
 static int mtk_pcm_btcvsd_trigger(struct snd_soc_component *component,
@@ -958,16 +1022,19 @@ static int mtk_pcm_btcvsd_trigger(struct snd_soc_component *component,
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
+		if (READ_ONCE(bt->irq_fault) || READ_ONCE(bt_stream->state) == BT_SCO_STATE_IDLE)
+			return -EIO;
 		hw_packet_ptr = stream == SNDRV_PCM_STREAM_PLAYBACK ?
 				bt_stream->packet_r : bt_stream->packet_w;
 		bt_stream->prev_packet_idx = hw_packet_ptr;
 		bt_stream->prev_frame = 0;
-		bt_stream->trigger_start = 1;
+		WRITE_ONCE(bt_stream->trigger_start, true);
 		return 0;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
-		bt_stream->trigger_start = 0;
-		mtk_btcvsd_snd_set_state(bt, bt_stream, BT_SCO_STATE_ENDING);
+		WRITE_ONCE(bt_stream->trigger_start, false);
+		/* Atomic trigger. ENDING still owns the IRQ until close. */
+		WRITE_ONCE(bt_stream->state, BT_SCO_STATE_ENDING);
 		return 0;
 	default:
 		return -EINVAL;
@@ -1063,7 +1130,7 @@ static int btcvsd_band_set(struct snd_kcontrol *kcontrol,
 	if (ucontrol->value.enumerated.item[0] >= e->items)
 		return -EINVAL;
 
-	bt->band = ucontrol->value.integer.value[0];
+	WRITE_ONCE(bt->band, ucontrol->value.integer.value[0]);
 	dev_dbg(bt->dev, "%s(), band %d\n", __func__, bt->band);
 	return 0;
 }
@@ -1073,7 +1140,7 @@ static int btcvsd_loopback_get(struct snd_kcontrol *kcontrol,
 {
 	struct snd_soc_component *cmpnt = snd_soc_kcontrol_component(kcontrol);
 	struct mtk_btcvsd_snd *bt = snd_soc_component_get_drvdata(cmpnt);
-	bool lpbk_en = bt->tx->state == BT_SCO_STATE_LOOPBACK;
+	bool lpbk_en = READ_ONCE(bt->tx->state) == BT_SCO_STATE_LOOPBACK;
 
 	ucontrol->value.integer.value[0] = lpbk_en;
 	return 0;
@@ -1084,15 +1151,26 @@ static int btcvsd_loopback_set(struct snd_kcontrol *kcontrol,
 {
 	struct snd_soc_component *cmpnt = snd_soc_kcontrol_component(kcontrol);
 	struct mtk_btcvsd_snd *bt = snd_soc_component_get_drvdata(cmpnt);
+	bool enable = !!ucontrol->value.integer.value[0];
+	int ret;
 
-	if (ucontrol->value.integer.value[0]) {
-		mtk_btcvsd_snd_set_state(bt, bt->tx, BT_SCO_STATE_LOOPBACK);
-		mtk_btcvsd_snd_set_state(bt, bt->rx, BT_SCO_STATE_LOOPBACK);
-	} else {
-		mtk_btcvsd_snd_set_state(bt, bt->tx, BT_SCO_STATE_RUNNING);
-		mtk_btcvsd_snd_set_state(bt, bt->rx, BT_SCO_STATE_RUNNING);
+	guard(mutex)(&bt->state_lock);
+	if (bt->removing)
+		return -ENODEV;
+	if (enable == (READ_ONCE(bt->tx->state) == BT_SCO_STATE_LOOPBACK))
+		return 0;
+	if (bt->tx->substream || bt->rx->substream)
+		return -EBUSY;
+
+	/* A standalone loopback has no PCM substream to notify on exit. */
+	WRITE_ONCE(bt->tx->state, enable ? BT_SCO_STATE_LOOPBACK : BT_SCO_STATE_IDLE);
+	WRITE_ONCE(bt->rx->state, enable ? BT_SCO_STATE_LOOPBACK : BT_SCO_STATE_IDLE);
+	ret = btcvsd_update_irq(bt);
+	if (ret && enable) {
+		WRITE_ONCE(bt->tx->state, BT_SCO_STATE_IDLE);
+		WRITE_ONCE(bt->rx->state, BT_SCO_STATE_IDLE);
 	}
-	return 0;
+	return ret ?: 1;
 }
 
 static int btcvsd_tx_mute_get(struct snd_kcontrol *kcontrol,
@@ -1106,7 +1184,7 @@ static int btcvsd_tx_mute_get(struct snd_kcontrol *kcontrol,
 		return 0;
 	}
 
-	ucontrol->value.integer.value[0] = bt->tx->mute;
+	ucontrol->value.integer.value[0] = READ_ONCE(bt->tx->mute);
 	return 0;
 }
 
@@ -1119,7 +1197,7 @@ static int btcvsd_tx_mute_set(struct snd_kcontrol *kcontrol,
 	if (!bt->tx)
 		return 0;
 
-	bt->tx->mute = ucontrol->value.integer.value[0];
+	WRITE_ONCE(bt->tx->mute, !!ucontrol->value.integer.value[0]);
 	return 0;
 }
 
@@ -1250,8 +1328,57 @@ static const struct snd_kcontrol_new mtk_btcvsd_snd_controls[] = {
 			  btcvsd_tx_timestamp_get, NULL),
 };
 
+/* Match the F21 audio HAL control from MediaTek 4.19 btcvsd_bypass_set(). */
+static int mt6761_bypass_get(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *c = snd_soc_kcontrol_component(kcontrol);
+	struct mtk_btcvsd_snd *bt = snd_soc_component_get_drvdata(c);
+
+	guard(mutex)(&bt->state_lock);
+	value->value.integer.value[0] = bt->bypass;
+	return 0;
+}
+
+static int mt6761_bypass_put(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_component *c = snd_soc_kcontrol_component(kcontrol);
+	struct mtk_btcvsd_snd *bt = snd_soc_component_get_drvdata(c);
+	bool bypass = !!value->value.integer.value[0];
+	int ret;
+
+	guard(mutex)(&bt->state_lock);
+	if (bt->removing)
+		return -ENODEV;
+	if (bt->bypass == bypass)
+		return bt->mask_pending ? btcvsd_update_irq(bt) : 0;
+
+	/* A HAL bypass and a WMT power loss independently block access. */
+	bt->bypass = bypass;
+	ret = btcvsd_update_irq(bt);
+	if (!bypass && ret)
+		bt->bypass = true;
+	return ret ?: 1;
+}
+
+static const struct snd_kcontrol_new mt6761_btcvsd_controls[] = {
+	SOC_SINGLE_BOOL_EXT("BTCVSD Bypass Switch", 0,
+			    mt6761_bypass_get, mt6761_bypass_put),
+};
+
 static int mtk_btcvsd_snd_component_probe(struct snd_soc_component *component)
 {
+	struct mtk_btcvsd_snd *bt = snd_soc_component_get_drvdata(component);
+	int ret;
+
+	if (bt->mt6761) {
+		ret = snd_soc_add_component_controls(component, mt6761_btcvsd_controls,
+						     ARRAY_SIZE(mt6761_btcvsd_controls));
+		if (ret)
+			return ret;
+	}
+
 	return snd_soc_add_component_controls(component,
 		mtk_btcvsd_snd_controls,
 		ARRAY_SIZE(mtk_btcvsd_snd_controls));
@@ -1289,6 +1416,33 @@ static struct snd_soc_dai_driver mt6761_btcvsd_dai = {
 	},
 };
 
+static int mt6761_btcvsd_power(struct notifier_block *nb, unsigned long online,
+				 void *data)
+{
+	struct mtk_btcvsd_snd *bt = container_of(nb, struct mtk_btcvsd_snd, power_nb);
+
+	guard(mutex)(&bt->state_lock);
+	if (bt->removing)
+		return NOTIFY_OK;
+	bt->online = online;
+	/* Reassert the source mask across power cycles. */
+	if (!online)
+		bt->mask_pending = true;
+	if (btcvsd_update_irq(bt) && btcvsd_update_irq(bt)) {
+		dev_warn(bt->dev, "Failed to update SCO interrupt mask\n");
+		if (online) {
+			/* Do not leave a resumed stream waiting on a disabled IRQ. */
+			if (bt->tx->substream)
+				snd_pcm_stop_xrun(bt->tx->substream);
+			if (bt->rx->substream)
+				snd_pcm_stop_xrun(bt->rx->substream);
+			WRITE_ONCE(bt->tx->state, BT_SCO_STATE_IDLE);
+			WRITE_ONCE(bt->rx->state, BT_SCO_STATE_IDLE);
+		}
+	}
+	return NOTIFY_OK;
+}
+
 static int mtk_btcvsd_snd_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -1314,6 +1468,8 @@ static int mtk_btcvsd_snd_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	platform_set_drvdata(pdev, btcvsd);
 	btcvsd->dev = dev;
+	btcvsd->mt6761 = dai == &mt6761_btcvsd_dai;
+	mutex_init(&btcvsd->state_lock);
 
 	/* init tx/rx */
 	btcvsd->rx = devm_kzalloc(btcvsd->dev, sizeof(*btcvsd->rx), GFP_KERNEL);
@@ -1401,9 +1557,23 @@ static int mtk_btcvsd_snd_probe(struct platform_device *pdev)
 	if (ret)
 		goto unmap_bank2_err;
 
+	if (btcvsd->mt6761) {
+		if (!IS_REACHABLE(CONFIG_MTK_MT6761_BTIF)) {
+			ret = -ENODEV;
+			goto unmap_bank2_err;
+		}
+		btcvsd->power_nb.notifier_call = mt6761_btcvsd_power;
+		ret = mt6761_bt_power_register(&btcvsd->power_nb);
+		if (ret)
+			goto unmap_bank2_err;
+	}
+
 	ret = devm_snd_soc_register_component(dev, component, dai, !!dai);
-	if (ret)
+	if (ret) {
+		if (IS_REACHABLE(CONFIG_MTK_MT6761_BTIF) && btcvsd->mt6761)
+			mt6761_bt_power_unregister(&btcvsd->power_nb);
 		goto unmap_bank2_err;
+	}
 
 	return 0;
 
@@ -1417,6 +1587,15 @@ unmap_pkv_err:
 static void mtk_btcvsd_snd_remove(struct platform_device *pdev)
 {
 	struct mtk_btcvsd_snd *btcvsd = dev_get_drvdata(&pdev->dev);
+
+	/* Stay subscribed until drained. Never take bt_power_lock under state_lock. */
+	scoped_guard(mutex, &btcvsd->state_lock) {
+		btcvsd->removing = true;
+		if (btcvsd_update_irq(btcvsd))
+			dev_warn(btcvsd->dev, "Failed to mask SCO interrupt\n");
+	}
+	if (IS_REACHABLE(CONFIG_MTK_MT6761_BTIF) && btcvsd->mt6761)
+		mt6761_bt_power_unregister(&btcvsd->power_nb);
 
 	iounmap(btcvsd->bt_pkv_base);
 	iounmap(btcvsd->bt_sram_bank2_base);

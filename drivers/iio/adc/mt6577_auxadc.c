@@ -19,6 +19,8 @@
 /* Register definitions */
 #define MT6577_AUXADC_CON0                    0x00
 #define MT6577_AUXADC_CON1                    0x04
+#define MT6577_AUXADC_CON1_SET                0x08
+#define MT6577_AUXADC_CON1_CLR                0x0c
 #define MT6577_AUXADC_CON2                    0x10
 #define MT6577_AUXADC_STA                     BIT(0)
 
@@ -37,6 +39,7 @@
 struct mtk_auxadc_compatible {
 	bool sample_data_cali;
 	bool check_global_idle;
+	bool has_con1_set_clr;
 };
 
 struct mt6577_auxadc_device {
@@ -58,6 +61,7 @@ static const struct mtk_auxadc_compatible mt8173_compat = {
 
 static const struct mtk_auxadc_compatible mt6765_compat = {
 	.sample_data_cali = true,
+	.has_con1_set_clr = true,
 	.check_global_idle = false,
 };
 
@@ -108,6 +112,22 @@ static inline void mt6577_auxadc_mod_reg(void __iomem *reg,
 	writel(val, reg);
 }
 
+static void mt6577_auxadc_request(struct mt6577_auxadc_device *adc,
+				  unsigned int channel, bool enable)
+{
+	u32 mask = BIT(channel);
+
+	/* The thermal controller also updates CON1 outside the IIO lock. */
+	if (adc->dev_comp->has_con1_set_clr) {
+		u32 reg = enable ? MT6577_AUXADC_CON1_SET : MT6577_AUXADC_CON1_CLR;
+
+		writel(mask, adc->reg_base + reg);
+	} else {
+		mt6577_auxadc_mod_reg(adc->reg_base + MT6577_AUXADC_CON1,
+				      enable ? mask : 0, enable ? 0 : mask);
+	}
+}
+
 static int mt6577_auxadc_read(struct iio_dev *indio_dev,
 			      struct iio_chan_spec const *chan)
 {
@@ -121,8 +141,7 @@ static int mt6577_auxadc_read(struct iio_dev *indio_dev,
 
 	mutex_lock(&adc_dev->lock);
 
-	mt6577_auxadc_mod_reg(adc_dev->reg_base + MT6577_AUXADC_CON1,
-			      0, 1 << chan->channel);
+	mt6577_auxadc_request(adc_dev, chan->channel, false);
 
 	/* read channel and make sure old ready bit == 0 */
 	ret = readl_poll_timeout(reg_channel, val,
@@ -137,8 +156,7 @@ static int mt6577_auxadc_read(struct iio_dev *indio_dev,
 	}
 
 	/* set bit to trigger sample */
-	mt6577_auxadc_mod_reg(adc_dev->reg_base + MT6577_AUXADC_CON1,
-			      1 << chan->channel, 0);
+	mt6577_auxadc_request(adc_dev, chan->channel, true);
 
 	/* we must delay here for hardware sample channel data */
 	udelay(MT6577_AUXADC_SAMPLE_READY_US);

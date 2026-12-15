@@ -14,4 +14,5 @@ obj-$(CONFIG_ARCH_MEDIATEK) += mt6761-md1.o mt6761-md1-hif.o mt6761-md1-controll
 obj-$(CONFIG_ARCH_MEDIATEK) += mt6761-md1-features.o mt6761-md1-rpc.o mt6761-idc.o
 obj-$(CONFIG_MTK_MT6761_BTIF) += mt6761-connectivity/
 obj-$(CONFIG_ARCH_MEDIATEK) += f21-amp-overlay.o
+obj-$(CONFIG_SPI_SPIDEV_F21_IR) += f21-ir-overlay.o
 obj-$(CONFIG_ARCH_MEDIATEK) += mt6761-scp-handoff.o

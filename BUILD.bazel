@@ -302,6 +302,7 @@ common_kernel(
     makefile = ":Makefile",
     # The built-in WLAN transport requires cfg80211 and rfkill in Image.
     module_implicit_outs = get_gki_modules_list("arm64", map_each = f21_module) + get_kunit_modules_list("arm64") + [
+        "drivers/bluetooth/btmt6761.ko",
         "drivers/clk/mediatek/clk-mt8196-disp0.ko",
         "drivers/clk/mediatek/clk-mt8196-disp1.ko",
         "drivers/clk/mediatek/clk-mt8196-mfg.ko",
@@ -313,6 +314,7 @@ common_kernel(
         "drivers/cpufreq/mediatek-cpufreq-hw.ko",
     ],
     modules_superset = get_gki_modules_superset("arm64") + get_kunit_modules_superset("arm64") + [
+        "drivers/bluetooth/btmt6761.ko",
         "drivers/clk/mediatek/clk-mt8196-disp0.ko",
         "drivers/clk/mediatek/clk-mt8196-disp1.ko",
         "drivers/clk/mediatek/clk-mt8196-mfg.ko",

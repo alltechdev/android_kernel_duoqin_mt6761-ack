@@ -71,6 +71,11 @@ static void stp_fault(void *ctx, int error)
 {
 	struct mt6761_stp_transport *link = ctx;
 
+	/* Reserve -EAGAIN from transport_send for an unassigned sequence.
+	 * A latched BTIF fault can arrive after a prefix reached the wire.
+	 */
+	if (error == -EAGAIN)
+		error = -EIO;
 	if (!atomic_cmpxchg(&link->error, 0, error))
 		schedule_work(&link->receive);
 }

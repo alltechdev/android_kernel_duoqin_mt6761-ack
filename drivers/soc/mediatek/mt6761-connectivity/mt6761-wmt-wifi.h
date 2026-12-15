@@ -21,6 +21,7 @@ struct mt6761_wmt_wifi {
 	bool started;
 	bool calibrated;
 	bool active;
+	bool bt_active;
 };
 
 /*
@@ -35,6 +36,7 @@ bool mt6761_wmt_wifi_packet(struct mt6761_wmt_wifi *wifi, u8 channel,
 void mt6761_wmt_wifi_fault(struct mt6761_wmt_wifi *wifi, int error);
 int mt6761_wmt_wifi_idc(struct mt6761_wmt_wifi *w, const u8 *cmd, unsigned int len);
 int mt6761_wmt_wifi_calibrate(struct mt6761_wmt_wifi *wifi);
+int mt6761_wmt_bt_set(struct mt6761_wmt_wifi *wifi, bool on);
 int mt6761_wmt_wifi_set(struct mt6761_wmt_wifi *wifi, bool on,
 			 int (*transition)(void *context, bool on), void *context);
 void mt6761_wmt_wifi_release(struct mt6761_wmt_wifi *wifi);

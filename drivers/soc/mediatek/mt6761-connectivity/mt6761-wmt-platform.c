@@ -9,6 +9,7 @@
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 
+#include "mt6761-bt.h"
 #include "mt6761-wmt-wifi.h"
 #include "../mt6761-idc.h"
 #include "mt6761-wifi-fwdl.h"
@@ -100,6 +101,8 @@ struct f21_conn {
 	u8 scan_id;
 	u8 scan_channels;
 	bool servicing;
+	struct mutex bt_rx;
+	struct mt6761_bt_client bt;
 	enum mt6761_wifi_ps requested_ps;
 	bool shutdown;
 };
@@ -139,6 +142,15 @@ static void f21_packet(void *data, u8 channel, const u8 *buf, unsigned int len)
 {
 	struct f21_conn *c = data;
 
+	if (channel == MT6761_STP_BT) {
+		mutex_lock(&c->bt_rx);
+		if (c->bt.context) {
+			c->bt.receive(c->bt.context, buf, len);
+			mutex_unlock(&c->bt_rx);
+			return;
+		}
+		mutex_unlock(&c->bt_rx);
+	}
 	if (channel == MT6761_STP_COEX) {
 		int ret = mt6761_idc_receive(MT6761_IDC_WMT, c, buf, len);
 
@@ -155,6 +167,10 @@ static void f21_writable(void *data)
 	struct f21_conn *c = data;
 
 	complete(&c->writable);
+	mutex_lock(&c->bt_rx);
+	if (c->bt.context)
+		c->bt.writable(c->bt.context);
+	mutex_unlock(&c->bt_rx);
 }
 
 static void f21_fault(void *data, int error)
@@ -163,6 +179,10 @@ static void f21_fault(void *data, int error)
 
 	mt6761_idc_ready(MT6761_IDC_WMT, c, false);
 	mt6761_wmt_wifi_fault(&c->wifi, error);
+	mutex_lock(&c->bt_rx);
+	if (c->bt.context)
+		c->bt.fault(c->bt.context);
+	mutex_unlock(&c->bt_rx);
 	dev_err_ratelimited(c->link.power.res.dev, "STP transport fault %d\n", error);
 }
 
@@ -659,6 +679,22 @@ static int f21_idc_send(void *data, u8 *buf, unsigned int len)
 	return ret;
 }
 
+static int f21_common_release(struct f21_conn *c)
+{
+	int ret;
+
+	lockdep_assert_held(&c->lock);
+	/* A live function retains STP until its own off transition. */
+	if (c->wifi.active || (c->wifi.bt_active && !c->shutdown))
+		return 0;
+	if (c->pdma.armed || c->hif->cookie || c->hif->power)
+		return -EBUSY;
+	ret = mt6761_wmt_link_stop(&c->link);
+	if (!ret && c->wifi.link)
+		mt6761_wmt_wifi_release(&c->wifi);
+	return ret;
+}
+
 static int f21_stop(struct f21_conn *c)
 {
 	int ret;
@@ -703,12 +739,7 @@ static int f21_stop(struct f21_conn *c)
 		if (ret)
 			return ret;
 	}
-	if (c->pdma.armed || c->hif->cookie || c->hif->power)
-		return -EBUSY;
-	ret = mt6761_wmt_link_stop(&c->link);
-	if (!ret && c->wifi.link)
-		mt6761_wmt_wifi_release(&c->wifi);
-	return ret;
+	return f21_common_release(c);
 }
 
 static void f21_service(struct work_struct *work)
@@ -782,20 +813,21 @@ static int f21_download(struct f21_conn *c)
 	return ret;
 }
 
-static int f21_start(struct f21_conn *c)
+static int f21_common_acquire(struct f21_conn *c)
 {
 	struct device *dev = c->link.power.res.dev;
 	const struct mt6761_stp_client client = {
 		.context = c, .packet = f21_packet, .fault = f21_fault, .writable = f21_writable,
 	};
-	const char *stage = "RF calibration";
-	int ret, cleanup;
+	int ret;
 
 	lockdep_assert_held(&c->lock);
-	if (c->link.port || c->link.transport || c->wifi.active ||
+	/* A second function must not reset STP or repeat RF calibration. */
+	if (c->wifi.active || c->wifi.bt_active)
+		return c->wifi.calibrated ? 0 : -EHOSTDOWN;
+	if (c->link.port || c->link.transport ||
 	    c->hif->power || c->hif->cookie || c->pdma.armed)
 		return -EBUSY;
-	atomic_set(&c->pending, 0);
 	reinit_completion(&c->writable);
 	mt6761_wmt_wifi_init(&c->wifi, &c->link);
 	ret = mt6761_wmt_link_start(&c->link, c->port, &client, true);
@@ -806,10 +838,133 @@ static int f21_start(struct f21_conn *c)
 	}
 	dev_info(dev, "WMT patch accepted, full STP negotiated\n");
 	ret = mt6761_wmt_wifi_calibrate(&c->wifi);
-	if (!ret) {
-		stage = "AXI enable";
-		ret = mt6761_wmt_wifi_set(&c->wifi, true, f21_axi, c);
+	if (ret)
+		dev_err(dev, "RF calibration failed: %d, unwind %d\n",
+			ret, f21_common_release(c));
+	return ret;
+}
+
+/* Only an exhausted STP window returns -EAGAIN before assigning a
+ * sequence number. Arm before sending so an ACK racing the return cannot
+ * be lost. Allow one STP retransmission interval (180 ms) plus scheduling.
+ */
+static int f21_bt_power(struct f21_conn *c, bool on)
+{
+	int ret;
+
+	lockdep_assert_held(&c->lock);
+	reinit_completion(&c->writable);
+	ret = mt6761_wmt_bt_set(&c->wifi, on);
+	if (ret == -EAGAIN &&
+	    wait_for_completion_timeout(&c->writable, msecs_to_jiffies(220)))
+		ret = mt6761_wmt_bt_set(&c->wifi, on);
+	return ret;
+}
+
+/* A close always detaches the HCI client. Keep its power vote until
+ * firmware confirms function-off. WMT latches ambiguous failures and
+ * rejects further commands on that session, including this cleanup.
+ */
+static int f21_bt_release(struct f21_conn *c)
+{
+	int ret;
+
+	lockdep_assert_held(&c->lock);
+	ret = f21_bt_power(c, false);
+	if (ret)
+		return ret;
+	return f21_common_release(c);
+}
+
+/* STP RX must run while the power owner waits for a WMT reply. Never
+ * hold bt_rx across a power transition or acquire lock from an RX callback.
+ */
+static int f21_bt_open(void *owner, const struct mt6761_bt_client *client)
+{
+	struct f21_conn *c = owner;
+	int ret;
+
+	mutex_lock(&c->lock);
+	if (c->shutdown) {
+		ret = -ESHUTDOWN;
+		goto out;
 	}
+	if (c->bt.context) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (c->wifi.bt_active) {
+		ret = f21_bt_release(c);
+		if (ret)
+			goto out;
+	}
+	ret = f21_common_acquire(c);
+	if (ret)
+		goto out;
+	ret = f21_bt_power(c, true);
+	if (ret) {
+		int release = f21_common_release(c);
+
+		if (release)
+			dev_err(c->link.power.res.dev, "BT startup unwind failed: %d\n", release);
+		goto out;
+	}
+	mutex_lock(&c->bt_rx);
+	c->bt = *client;
+	mutex_unlock(&c->bt_rx);
+out:
+	mutex_unlock(&c->lock);
+	return ret;
+}
+
+static void f21_bt_detach(struct f21_conn *c)
+{
+	lockdep_assert_held(&c->lock);
+	mutex_lock(&c->bt_rx);
+	c->bt = (struct mt6761_bt_client){};
+	mutex_unlock(&c->bt_rx);
+}
+
+static int f21_bt_close(void *owner)
+{
+	struct f21_conn *c = owner;
+	int ret = 0;
+
+	mutex_lock(&c->lock);
+	if (c->bt.context)
+		f21_bt_detach(c);
+	if (c->wifi.bt_active && !c->shutdown)
+		ret = f21_bt_release(c);
+	mutex_unlock(&c->lock);
+	return ret;
+}
+
+static int f21_bt_send(void *owner, const u8 *data, unsigned int len)
+{
+	struct f21_conn *c = owner;
+	int ret = -ESHUTDOWN;
+
+	mutex_lock(&c->lock);
+	if (c->bt.context && !c->shutdown && c->wifi.bt_active)
+		ret = mt6761_stp_transport_send(c->link.transport, MT6761_STP_BT, data, len);
+	mutex_unlock(&c->lock);
+	return ret;
+}
+
+static int f21_start(struct f21_conn *c)
+{
+	struct device *dev = c->link.power.res.dev;
+	const char *stage = "AXI enable";
+	int ret, cleanup;
+
+	lockdep_assert_held(&c->lock);
+	if (c->wifi.active || c->hif->power || c->hif->cookie || c->pdma.armed)
+		return -EBUSY;
+	atomic_set(&c->pending, 0);
+	ret = f21_common_acquire(c);
+	if (ret)
+		return ret;
+	ret = mt6761_wmt_wifi_set(&c->wifi, true, f21_axi, c);
 	/*
 	 * Commit the WMT function vote before arming DMA. On download
 	 * failure the normal off transition can then veto power removal
@@ -2015,9 +2170,20 @@ static int f21_supplier(struct device *dev, struct f21_conn *c, bool wifi)
 	return ret;
 }
 
+static void f21_bt_unregister(void *child)
+{
+	platform_device_unregister(child);
+}
+
 static int f21_conn_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct mt6761_bt_port port = {
+		.open = f21_bt_open,
+		.close = f21_bt_close,
+		.send = f21_bt_send,
+	};
+	struct platform_device *child;
 	struct f21_conn *c;
 	int ret;
 
@@ -2025,6 +2191,7 @@ static int f21_conn_probe(struct platform_device *pdev)
 	if (!c)
 		return -ENOMEM;
 	mutex_init(&c->power_lock);
+	mutex_init(&c->bt_rx);
 	mutex_init(&c->lock);
 	init_completion(&c->writable);
 	skb_queue_head_init(&c->tx_queue);
@@ -2052,6 +2219,14 @@ static int f21_conn_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "IDC registration failed\n");
 	platform_set_drvdata(pdev, c);
+	port.owner = c;
+	child = platform_device_register_data(dev, "btmt6761", PLATFORM_DEVID_NONE,
+					      &port, sizeof(port));
+	if (IS_ERR(child))
+		return dev_err_probe(dev, PTR_ERR(child), "Bluetooth port registration failed\n");
+	ret = devm_add_action_or_reset(dev, f21_bt_unregister, child);
+	if (ret)
+		return ret;
 	dev_info(dev, "CONSYS resources ready, waiting for firmware and WLAN demand\n");
 	return 0;
 }
@@ -2064,6 +2239,12 @@ static void f21_conn_shutdown(struct platform_device *pdev)
 	mutex_lock(&c->power_lock);
 	mutex_lock(&c->lock);
 	c->shutdown = true;
+	f21_bt_detach(c);
+	if (c->wifi.bt_active) {
+		ret = mt6761_wmt_bt_set(&c->wifi, false);
+		if (ret)
+			dev_err(&pdev->dev, "Bluetooth shutdown failed: %d\n", ret);
+	}
 	ret = f21_stop(c);
 	if (ret)
 		dev_err(&pdev->dev, "CONSYS shutdown failed: %d\n", ret);

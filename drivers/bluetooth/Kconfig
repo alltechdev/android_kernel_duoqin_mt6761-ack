@@ -511,4 +511,12 @@ config BT_INTEL_PCIE
 
 	  Say Y here to compiler support for Intel Bluetooth PCIe device into
 	  the kernel or say M to compile it as module (btintel_pcie)
+
+config BT_MT6761
+	tristate "MediaTek MT6761 integrated Bluetooth"
+	depends on MTK_MT6761_BTIF && BT_HCIUART
+	select BT_HCIUART_H4
+	help
+	  Connect the HCI core to the Bluetooth channel on the MT6761
+	  shared STP transport. The module is called btmt6761.
 endmenu

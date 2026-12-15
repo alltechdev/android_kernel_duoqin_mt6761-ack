@@ -112,7 +112,8 @@ static int wifi_command(struct mt6761_wmt_wifi *w, const u8 *cmd, unsigned int l
 	if (ret >= 0 && (unsigned int)ret == len)
 		ret = wait_for_completion_timeout(&w->reply, msecs_to_jiffies(2000)) ?
 			0 : -ETIMEDOUT;
-	else if (ret >= 0)
+	else if (ret >= 0 || ret == -EREMOTEIO)
+		/* Only a complete negative firmware reply may return -EREMOTEIO. */
 		ret = -EIO;
 
 	mutex_lock(&w->rx);
@@ -272,6 +273,38 @@ int mt6761_wmt_wifi_idc(struct mt6761_wmt_wifi *w, const u8 *cmd, unsigned int l
 	return ret;
 }
 
+/*
+ * wmt_func_bt_on/off and wmt_core_func_ctrl_cmd. The shared CONNSYS
+ * power sequence already holds VCN33_BT. Serialize with calibration and
+ * IDC because WMT function replies contain neither a token nor a client ID.
+ */
+int mt6761_wmt_bt_set(struct mt6761_wmt_wifi *w, bool on)
+{
+	const u8 cmd[] = { 1, 6, 2, 0, 0, on };
+	int ret;
+
+	mutex_lock(&w->lifecycle);
+	if (!w->calibrated || !wifi_link_ready(w)) {
+		ret = -EHOSTDOWN;
+		goto out;
+	}
+	mutex_lock(&w->rx);
+	ret = w->fault;
+	mutex_unlock(&w->rx);
+	if (ret || w->bt_active == on)
+		goto out;
+	ret = wifi_expect(w, cmd, sizeof(cmd), -1);
+	if (ret == -EREMOTEIO && w->size != 5)
+		ret = -EPROTO;
+	if (!ret)
+		w->bt_active = on;
+	else if (ret != -EREMOTEIO && ret != -EAGAIN)
+		mt6761_wmt_wifi_fault(w, ret);
+out:
+	mutex_unlock(&w->lifecycle);
+	return ret;
+}
+
 /* On this SoC wmt_func_wifi_on/off invoke the registered AXI probe and
  * remove callbacks. No WMT function-control packet is sent for Wi-Fi.
  */
@@ -313,4 +346,5 @@ void mt6761_wmt_wifi_release(struct mt6761_wmt_wifi *w)
 	w->backup = NULL;
 	memzero_explicit(w->event, sizeof(w->event));
 	w->calibrated = false;
+	w->bt_active = false;
 }

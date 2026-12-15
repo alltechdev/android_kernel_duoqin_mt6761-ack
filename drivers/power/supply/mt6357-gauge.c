@@ -212,10 +212,39 @@ static int mt6357_temperature(struct mt6357_gauge *gauge, int *temp)
 	return mt6357_ntc_temp(mv, vbif_mv, ua, temp);
 }
 
+/* Only seed the counter once. Keep the original handoff visible in sysfs. */
+static int mt6357_initial_percent(struct mt6357_gauge *gauge, int temp)
+{
+	int seed = gauge->boot_capacity;
+	int lowest = 100;
+	int mv, ua, ret, i;
+
+	/* Keep a reported zero unless both retained fields are blank. */
+	if (seed != -ENODATA && (seed != 0 || gauge->boot_soc != 0))
+		return seed;
+
+	/* A single transient during boot must not raise the estimate. */
+	for (i = 0; i < 3; i++) {
+		ret = iio_read_channel_processed(gauge->isense, &mv);
+		if (ret < 0)
+			return ret;
+		ret = mt6357_read_current(gauge->map, &ua);
+		if (ret)
+			return ret;
+		ret = mt6357_start_percent(temp, gauge->resistance_uohm / 1000, mv, ua);
+		if (ret < 0)
+			return ret;
+		lowest = min(lowest, ret);
+	}
+	dev_info(regmap_get_device(gauge->map), "initial charge from profile: %d%%\n",
+		 lowest);
+	return lowest;
+}
+
 static int mt6357_gauge_capacity(struct mt6357_gauge *gauge, int *percent)
 {
 	union power_supply_propval status;
-	int temp, counter, ret;
+	int temp, counter, ret, seed;
 	bool full;
 
 	ret = mt6357_temperature(gauge, &temp);
@@ -225,7 +254,10 @@ static int mt6357_gauge_capacity(struct mt6357_gauge *gauge, int *percent)
 	if (ret)
 		return ret;
 	full = !mt6357_status(&status) && status.intval == POWER_SUPPLY_STATUS_FULL;
-	ret = mt6357_capacity(&gauge->charge, gauge->boot_capacity, counter, temp,
+	seed = gauge->boot_capacity;
+	if (!full && !gauge->charge.full_uah)
+		seed = mt6357_initial_percent(gauge, temp);
+	ret = mt6357_capacity(&gauge->charge, seed, counter, temp,
 			       gauge->resistance_uohm / 1000, full);
 	if (ret < 0)
 		return ret;

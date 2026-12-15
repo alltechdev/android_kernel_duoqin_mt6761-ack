@@ -45,6 +45,46 @@ static int mt6357_charge_limit(int temp_c, int mohm)
 }
 
 /*
+ * MediaTek's 4.19 fgr_dod_init() falls back to the profile when the
+ * saved charge is unset. Our ISENSE reading is under load, unlike an
+ * open-circuit measurement. Subtract charging rise using the F21 row
+ * resistance and 10 mOhm meter. Do not correct a low reading upward
+ * under discharge. For nonmonotonic rows use the deepest matching point.
+ */
+static int mt6357_start_percent(int temp, int mohm, int mv, int ua)
+{
+	struct mt6357_curve curve = mt6357_curve_at(temp / 10);
+	int usable = mt6357_charge_limit(temp / 10, mohm);
+	int i, target, prev_v = 0, prev_q = 0, used = -1;
+
+	if (mv <= 0 || mv >= 5400 || usable <= 0)
+		return -ENODATA;
+	target = mv * 10;
+	if (target <= MT6357_CUTOFF)
+		return 0;
+
+	for (i = 0; i < MT6357_POINTS; i++) {
+		struct mt6357_point row = mt6357_row(&curve, i);
+		int v = row.v;
+
+		if (ua > 0)
+			v += (long long)ua * (row.r + 100) / 1000000;
+		if (v == target)
+			used = row.q;
+		else if (i && ((prev_v > target && v < target) ||
+			       (prev_v < target && v > target)))
+			used = mt6357_interpolate(prev_q, row.q, target - prev_v, v - prev_v);
+		prev_v = v;
+		prev_q = row.q;
+	}
+	if (used < 0)
+		return -ENODATA;
+	if (used * 100 >= usable)
+		return 0;
+	return ((usable - used * 100) * 100 + usable / 2) / usable;
+}
+
+/*
  * The RTC contains the last displayed percentage. Use it only once, and
  * integrate signed CAR differences thereafter. A charge-done indication
  * from the MT6371 supplies an independent full-charge reference.

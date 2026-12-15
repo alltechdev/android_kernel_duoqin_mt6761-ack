@@ -192,8 +192,8 @@ static void f21_fault(void *data, int error)
 {
 	struct f21_conn *c = data;
 
-	mt6761_idc_ready(MT6761_IDC_WMT, c, false);
 	mt6761_wmt_wifi_fault(&c->wifi, error);
+	mt6761_idc_ready(MT6761_IDC_WMT, c, false);
 	mutex_lock(&c->gps_rx);
 	if (c->gps)
 		mt6761_gps_fault(c->gps, error);
@@ -690,7 +690,8 @@ static int f21_idc_send(void *data, u8 *buf, unsigned int len)
 	int ret;
 
 	lockdep_assert_held(&c->lock);
-	if (c->shutdown || !c->servicing)
+	/* A failed function-off can retain a vote after client detach. */
+	if (c->shutdown || (!c->servicing && !c->bt.context && !c->gps))
 		return -ESHUTDOWN;
 	ret = mt6761_wmt_wifi_idc(&c->wifi, buf, len);
 	if (ret == -ETIMEDOUT || ret == -EPROTO || ret == -EIO)
@@ -709,6 +710,7 @@ static int f21_common_release(struct f21_conn *c)
 		return 0;
 	if (c->pdma.armed || c->hif->cookie || c->hif->power)
 		return -EBUSY;
+	mt6761_idc_ready(MT6761_IDC_WMT, c, false);
 	ret = mt6761_wmt_link_stop(&c->link);
 	if (!ret && c->wifi.link)
 		mt6761_wmt_wifi_release(&c->wifi);
@@ -720,7 +722,6 @@ static int f21_stop(struct f21_conn *c)
 	int ret;
 
 	lockdep_assert_held(&c->lock);
-	mt6761_idc_ready(MT6761_IDC_WMT, c, false);
 	if (c->servicing)
 		dev_info(c->hif->dev, "WLAN received %u events, %u undecoded, %u data and %u BSS frames\n",
 			 c->rx_events, c->rx_invalid, c->rx_data, c->rx_bss);
@@ -858,6 +859,18 @@ static int f21_common_acquire(struct f21_conn *c)
 	}
 	dev_info(dev, "WMT patch accepted, full STP negotiated\n");
 	ret = mt6761_wmt_wifi_calibrate(&c->wifi);
+	/*
+	 * The 4.19 IDC bridge follows STP availability, including sessions
+	 * opened only for Bluetooth or GPS. Serialize publication against
+	 * f21_fault(). Queued commands wait for this owner's function vote.
+	 */
+	if (!ret) {
+		mutex_lock(&c->wifi.rx);
+		ret = c->wifi.fault;
+		if (!ret)
+			mt6761_idc_ready(MT6761_IDC_WMT, c, true);
+		mutex_unlock(&c->wifi.rx);
+	}
 	if (ret)
 		dev_err(dev, "RF calibration failed: %d, unwind %d\n",
 			ret, f21_common_release(c));
@@ -1128,7 +1141,6 @@ static int f21_start(struct f21_conn *c)
 		cleanup = f21_stop(c);
 		dev_err(dev, "%s failed: %d, unwind %d\n", stage, ret, cleanup);
 	} else {
-		mt6761_idc_ready(MT6761_IDC_WMT, c, true);
 		dev_info(dev, "RF calibrated, N9 ready, backup status %d\n",
 			 c->wifi.backup_error);
 	}
@@ -2395,6 +2407,7 @@ static void f21_conn_shutdown(struct platform_device *pdev)
 	mutex_lock(&c->power_lock);
 	mutex_lock(&c->lock);
 	c->shutdown = true;
+	mt6761_idc_ready(MT6761_IDC_WMT, c, false);
 	f21_gps_detach(c);
 	f21_bt_detach(c);
 	if (c->wifi.gps_active) {

@@ -263,7 +263,11 @@ int mt6761_wmt_wifi_idc(struct mt6761_wmt_wifi *w, const u8 *cmd, unsigned int l
 	    get_unaligned_le16(cmd + 2) != len - 4)
 		return -EINVAL;
 	mutex_lock(&w->lifecycle);
-	ret = w->active && wifi_link_ready(w) ? wifi_expect(w, cmd, len, -1) : -EHOSTDOWN;
+	if (w->calibrated && (w->active || w->bt_active || w->gps_active) &&
+	    wifi_link_ready(w))
+		ret = wifi_expect(w, cmd, len, -1);
+	else
+		ret = -EHOSTDOWN;
 	/* The acknowledgement has no transaction ID. After a timeout a
 	 * late response cannot safely be attributed to a later command.
 	 */

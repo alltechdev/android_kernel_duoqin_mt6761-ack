@@ -14,6 +14,7 @@
 #include <linux/device.h>
 #include <linux/firmware.h>
 #include <linux/hex.h>
+#include <linux/ieee80211.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
@@ -547,6 +548,46 @@ int mt6761_wifi_station_bss(struct mt6761_wifi_pdma *p, u8 *seq,
 }
 
 /*
+ * gen4m common/wlan_oid.c wlanoidSetAddKey and wlanoidSetRemoveKey,
+ * include/wsys_cmd_handler_fw.h CMD_802_11_KEY. Use the existing AIS
+ * station and broadcast entries. A NULL key requests removal.
+ */
+int mt6761_wifi_station_ccmp(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *ap,
+			      bool pairwise, u8 index, const u8 *key, size_t len)
+{
+	u8 cmd[N9_HEADER + 64] = {};
+	u8 *body = cmd + N9_HEADER;
+	int ret;
+
+	if (!p || !seq || !ap || !mt6761_wifi_unicast(ap) ||
+	    index > 3 || (pairwise && index) || len != (key ? 16 : 0))
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+
+	n9_header(cmd, sizeof(cmd), 0x07, true, *seq + 1);
+	body[0] = !!key;
+	body[1] = key && pairwise;
+	body[2] = pairwise;
+	if (!key && !pairwise)
+		memset(body + 4, 0xff, 6);
+	else
+		memcpy(body + 4, ap, 6);
+	body[12] = index;
+	body[14] = pairwise ? 3 : 2;
+	if (key) {
+		body[11] = 4; /* CIPHER_SUITE_CCMP */
+		body[13] = len;
+		memcpy(body + 16, key, len);
+	}
+	ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
+	if (!ret)
+		*seq = cmd[39];
+	memzero_explicit(cmd, sizeof(cmd));
+	return ret;
+}
+
+/*
  * gen4m mgmt/cnm_mem.c cnmStaSendUpdateCmd and cnmStaSendRemoveCmd.
  * Single AIS station 0 on BSS 0. WTBL 3 follows BIP 0/1 and broadcast 2.
  * Firmware needs an activation response only for the transition into
@@ -752,15 +793,69 @@ int mt6761_wifi_pm_profile(struct mt6761_wifi_pdma *p, u8 *seq, enum mt6761_wifi
 	return ret;
 }
 
-/* Android supplies these two IEs even for an open infrastructure BSS.
- * Leave SSID and rate construction to the driver and reject security IEs
- * until the corresponding key management path is available.
+/* IEEE 802.11 RSN element, following gen4m mgmt/rsn.c rsnParseRsnIE()
+ * and rsnPerformPolicySelection(). The AP may offer multiple suites.
+ * The supplicant must select exactly one in each list.
  */
-int mt6761_wifi_assoc_extra(const u8 *ies, size_t len)
+static int rsn_psk_ccmp(const u8 *ie, size_t len, u32 akm, bool request)
 {
-	bool classes = false, ext = false;
+	static const u8 ccmp[] = { 0, 0x0f, 0xac, 4 };
+	const u8 psk[] = { 0, 0x0f, 0xac, (u8)akm };
+	u16 cap;
 
-	if (len > MT6761_ASSOC_EXTRA_MAX || (len && !ies))
+	if (akm != WLAN_AKM_SUITE_PSK && akm != WLAN_AKM_SUITE_PSK_SHA256)
+		return -EOPNOTSUPP;
+	if (len < 6)
+		return -EINVAL;
+	if (get_unaligned_le16(ie) != 1 || memcmp(ie + 2, ccmp, 4))
+		return -EOPNOTSUPP;
+	ie += 6;
+	len -= 6;
+	for (unsigned int list = 0; list < 2; list++) {
+		bool found = false;
+		u16 count;
+
+		if (len < 2)
+			return -EINVAL;
+		count = get_unaligned_le16(ie);
+		ie += 2;
+		len -= 2;
+		if (!count || count > len / 4)
+			return -EINVAL;
+		if (request && count != 1)
+			return -EOPNOTSUPP;
+		for (unsigned int i = 0; i < count; i++, ie += 4, len -= 4)
+			if (!memcmp(ie, list ? psk : ccmp, 4))
+				found = true;
+		if (!found)
+			return -EOPNOTSUPP;
+	}
+	if (!len)
+		return 0;
+	if (len < 2)
+		return -EINVAL;
+	cap = get_unaligned_le16(ie);
+	/* Exclude pre-RSNA group-only operation and mandatory management
+	 * frame protection. Do not negotiate PMF until IGTK support exists.
+	 */
+	if (cap & (BIT(1) | BIT(6)) || (request && (cap & BIT(7))))
+		return -EOPNOTSUPP;
+	if (len == 2)
+		return 0;
+	if (len < 4)
+		return -EINVAL;
+	if (get_unaligned_le16(ie + 2))
+		return -EOPNOTSUPP;
+	if (len == 4 || (!request && len == 8 && (cap & BIT(7))))
+		return 0;
+	return -EINVAL;
+}
+
+static int station_ies(const u8 *ies, size_t len, u32 akm, bool request)
+{
+	bool classes = false, ext = false, rsn = false;
+
+	if ((request && len > MT6761_ASSOC_EXTRA_MAX) || (len && !ies))
 		return -EINVAL;
 	while (len) {
 		size_t n;
@@ -768,29 +863,44 @@ int mt6761_wifi_assoc_extra(const u8 *ies, size_t len)
 		if (len < 2 || ies[1] > len - 2)
 			return -EINVAL;
 		n = 2 + ies[1];
-		switch (ies[0]) {
-		case 59: /* Supported Operating Classes */
-			if (classes || ies[1] < 2)
-				return -EINVAL;
-			classes = true;
-			break;
-		case 127: /* Extended Capabilities */
-			if (ext || !ies[1])
-				return -EINVAL;
-			ext = true;
-			break;
-		default:
-			return -EOPNOTSUPP;
+		if (ies[0] == 48) {
+			int ret;
+
+			if (!akm || rsn)
+				return -EOPNOTSUPP;
+			ret = rsn_psk_ccmp(ies + 2, ies[1], akm, request);
+			if (ret)
+				return ret;
+			rsn = true;
+		} else if (request) {
+			switch (ies[0]) {
+			case 59: /* Supported Operating Classes */
+				if (classes || ies[1] < 2)
+					return -EINVAL;
+				classes = true;
+				break;
+			case 127: /* Extended Capabilities */
+				if (ext || !ies[1])
+					return -EINVAL;
+				ext = true;
+				break;
+			default:
+				return -EOPNOTSUPP;
+			}
 		}
 		ies += n;
 		len -= n;
 	}
-	return 0;
+	return akm && !rsn ? -EOPNOTSUPP : 0;
+}
+
+int mt6761_wifi_assoc_extra(const u8 *ies, size_t len, u32 akm)
+{
+	return station_ies(ies, len, akm, true);
 }
 
 /* gen4m mgmt/assoc.c assocBuildCapabilityInfo and assocBuildReAssocReqFrameCommonIEs.
- * Open infrastructure association after successful Open System authentication.
- * RSN associations require negotiated security IEs and a key installation path.
+ * The supplicant supplies the selected RSN element for protected associations.
  */
 int mt6761_wifi_station_assoc(struct mt6761_wifi_pdma *p, u8 pid, const u8 *local,
 			      const struct mt6761_wifi_link *link)
@@ -808,12 +918,16 @@ int mt6761_wifi_station_assoc(struct mt6761_wifi_pdma *p, u8 pid, const u8 *loca
 	    !link->ssid || !link->ssid_len || link->ssid_len > 32 ||
 	    !link->channel || link->channel > 13)
 		return -EINVAL;
-	if (link->wpa2_psk_ccmp)
-		return -EOPNOTSUPP;
-	ret = mt6761_wifi_assoc_extra(link->extra, link->extra_len);
+	ret = station_ies(link->extra, link->extra_len, link->akm, true);
 	if (ret)
 		return ret;
 	ap = link->ap;
+	if (link->akm) {
+		ret = station_ies(ap->ies, ap->ies_len, link->akm, false);
+		if (ret)
+			return ret;
+		cap |= BIT(4);
+	}
 	if (!ap->listen_interval || ap->aid || !mt6761_wifi_unicast(local) ||
 	    !mt6761_wifi_unicast(ap->bssid) || !memcmp(local, ap->bssid, 6))
 		return -EINVAL;
@@ -889,7 +1003,7 @@ int mt6761_wifi_station_link(struct mt6761_wifi_pdma *p, u8 *seq,
 		put_unaligned_le16(rates.basic, bss + 46);
 		put_unaligned_le16(rates.fixed, bss + 50);
 		bss[52] = !!(rates.phy & 2);
-		if (link->wpa2_psk_ccmp) {
+		if (link->akm) {
 			bss[53] = 7; /* AUTH_MODE_WPA2_PSK */
 			bss[54] = 6; /* ENUM_ENCRYPTION3_ENABLED */
 		}

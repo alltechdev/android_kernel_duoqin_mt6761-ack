@@ -8,9 +8,11 @@ boots to the launcher. USB, eMMC, display, touch and battery reporting
 have been exercised on the F21 Pro.
 
 The modem starts automatically. IMS registers, outgoing calls connect
-and LTE data passes traffic. The phone joined an open 2.4 GHz Wi-Fi network
-and exchanged local pings with the access point. Some replies were lost.
-WPA2, Bluetooth, two-way audio and suspend remain under test.
+and LTE data passes traffic. Open and WPA2 Personal networks on 2.4 GHz
+support DHCP and local pings. WPA2 requires CCMP and a network that
+allows connections without protected management frames.
+
+Bluetooth, two-way audio and suspend remain under test.
 
 ## Build
 

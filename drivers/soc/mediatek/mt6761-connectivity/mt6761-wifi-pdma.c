@@ -237,6 +237,8 @@ int mt6761_wifi_pdma_stop(struct mt6761_wifi_pdma *p)
 		if (ret)
 			return ret;
 	}
+	/* No command buffer may be scrubbed while the device can still read it. */
+	memzero_explicit(p->cmd.cpu, CMD_BYTES * TX_ENTRIES);
 	p->armed = false;
 	return 0;
 }
@@ -320,6 +322,8 @@ int mt6761_wifi_pdma_command(struct mt6761_wifi_pdma *p, bool download,
 	ret = submit(p, id, p->cmd.dma + offset, len);
 	if (!ret)
 		p->cmd_busy[slot] = true;
+	else
+		memzero_explicit(p->cmd.cpu + offset, len);
 	return ret;
 }
 
@@ -372,9 +376,9 @@ int mt6761_wifi_pdma_ethernet(struct mt6761_wifi_pdma *p, u16 token,
 	if (!peer || !frame || len < 14 || len > 1532 ||
 	    peer->queue > 31 || peer->tid > 7 || peer->own_mac > 63)
 		return -EINVAL;
-	/* LLC, VLAN and security frames require separate descriptor handling. */
+	/* The station checks the EAPOL control port before submission. */
 	if (frame[12] < 6 || (frame[12] == 0x81 && !frame[13]) ||
-	    (frame[12] == 0x88 && (frame[13] == 0x8e || frame[13] == 0xa8)))
+	    (frame[12] == 0x88 && frame[13] == 0xa8))
 		return -EOPNOTSUPP;
 	ret = mt6761_wifi_pdma_buffer(p, token, &buf);
 	if (ret)
@@ -413,10 +417,14 @@ static void complete_tx(struct mt6761_wifi_pdma *p, unsigned int id)
 			break;
 		/* Finish device writes before handing a buffer back. */
 		dma_rmb();
-		if (id == MT6761_TX_DATA)
+		if (id == MT6761_TX_DATA) {
 			p->data_busy[slot] &= ~TOKEN_DMA;
-		else
+		} else {
+			/* N9 commands may contain station keys or board calibration. */
+			if (id == MT6761_TX_CMD)
+				memzero_explicit(p->cmd.cpu + slot * CMD_BYTES, CMD_BYTES);
 			p->cmd_busy[slot] = false;
+		}
 		r->consumer = (idx + 1) % TX_ENTRIES;
 		p->ops->done(p->ctx, id, slot);
 	}

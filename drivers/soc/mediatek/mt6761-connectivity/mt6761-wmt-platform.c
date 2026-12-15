@@ -29,6 +29,10 @@ struct f21_join {
 	enum f21_join_state state;
 	struct mt6761_wifi_ap ap;
 	struct mt6761_wifi_link link;
+	struct mt6761_wifi_port port;
+	u8 *response;
+	size_t response_len;
+	bool no_encrypt;
 	u64 connected_at;
 	u64 rx_bytes;
 	u32 rx_packets;
@@ -235,6 +239,7 @@ static void f21_join_finish(struct f21_conn *c, u16 status, u16 reason, bool loc
 	else
 		cfg80211_connect_result(c->netdev, j->ap.bssid, NULL, 0, NULL, 0,
 					status ?: WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
+	kfree(j->response);
 	kfree(j->ap.ies);
 	memset(j, 0, sizeof(*j));
 }
@@ -252,6 +257,14 @@ static void f21_join_abort(struct f21_conn *c, u16 status, u16 reason, bool loca
 	if (j->state == F21_CONNECTED) {
 		netdev_info(c->netdev, "link ended: %u beacons, %u packets delivered, PM sent %u\n",
 			    j->beacons, j->rx_packets, j->pm_link);
+		if (j->port.group &&
+		    mt6761_wifi_station_ccmp(&c->pdma, &c->sequence, j->ap.bssid,
+					      false, j->port.group_index, NULL, 0))
+			c->join_fault = true;
+		if (j->port.pairwise &&
+		    mt6761_wifi_station_ccmp(&c->pdma, &c->sequence, j->ap.bssid,
+					      true, 0, NULL, 0))
+			c->join_fault = true;
 		if (j->profile != MT6761_WIFI_CAM &&
 		    mt6761_wifi_pm_profile(&c->pdma, &c->sequence, MT6761_WIFI_CAM))
 			c->join_fault = true;
@@ -311,8 +324,12 @@ static void f21_join_event(struct f21_conn *c, const struct mt6761_wifi_event *m
 		j->state = F21_CONNECTED;
 		j->connected_at = ktime_get_boottime_seconds();
 		c->ap = (struct mt6761_wifi_peer){ .wlan_idx = 3, .own_mac = 1 };
-		cfg80211_connect_result(c->netdev, j->ap.bssid, NULL, 0, NULL, 0,
+		cfg80211_connect_result(c->netdev, j->ap.bssid, j->link.extra,
+					j->link.extra_len, j->response, j->response_len,
 					WLAN_STATUS_SUCCESS, GFP_KERNEL);
+		kfree(j->response);
+		j->response = NULL;
+		j->response_len = 0;
 		netif_carrier_on(c->netdev);
 		netif_wake_queue(c->netdev);
 		netdev_info(c->netdev, "station activated\n");
@@ -352,6 +369,15 @@ static void f21_join_reply(struct f21_conn *c, const struct mt6761_wifi_bss *rx)
 		j->pid = f21_next_pid(c);
 		ret = mt6761_wifi_station_assoc(&c->pdma, j->pid, addr, &j->link);
 	} else {
+		/* PDMA owns the association response until this callback returns. */
+		if (j->link.akm && rx->length > 30) {
+			j->response_len = rx->length - 30;
+			j->response = kmemdup(rx->frame + 30, j->response_len, GFP_KERNEL);
+			if (!j->response) {
+				f21_join_abort(c, 0, 0, true);
+				return;
+			}
+		}
 		j->state = F21_WAIT_PEER;
 		ret = mt6761_wifi_station_link(&c->pdma, &c->sequence, &j->link);
 		if (!ret)
@@ -372,8 +398,9 @@ static void f21_rx_ethernet(struct f21_conn *c, const u8 *frame, size_t bytes)
 
 	if (j->state != F21_CONNECTED || !c->station_up || !netif_carrier_ok(dev))
 		return;
-	ret = mt6761_wifi_open_msdu(frame, bytes, dev->dev_addr, j->ap.bssid,
-				    j->link.channel, &msdu);
+	ret = mt6761_wifi_rx_msdu(frame, bytes, dev->dev_addr, j->ap.bssid,
+				    j->link.channel, j->link.akm ? &j->port : NULL,
+				   &msdu);
 	if (ret) {
 		if (ret != -ENOMSG)
 			dev->stats.rx_dropped++;
@@ -1007,22 +1034,45 @@ static int f21_connect(struct wiphy *wiphy, struct net_device *dev,
 	const struct cfg80211_bss_ies *ies;
 	struct mt6761_wifi_rates rates;
 	struct cfg80211_bss *bss;
+	const struct cfg80211_crypto_settings *crypto = &sme->crypto;
+	bool secure = sme->privacy;
 	const u8 *erp;
 	int ret;
 
 	if (sme->pbss || sme->mfp != NL80211_MFP_NO || sme->prev_bssid ||
-	    sme->privacy || sme->crypto.wpa_versions || sme->crypto.n_akm_suites ||
-	    sme->crypto.n_ciphers_pairwise || sme->crypto.cipher_group || sme->key_len ||
+	    sme->key_len || crypto->control_port_over_nl80211 || crypto->psk ||
 	    (sme->auth_type != NL80211_AUTHTYPE_OPEN_SYSTEM &&
 	     sme->auth_type != NL80211_AUTHTYPE_AUTOMATIC))
 		return -EOPNOTSUPP;
-	ret = mt6761_wifi_assoc_extra(sme->ie, sme->ie_len);
+	if (secure) {
+		/*
+		 * Android's driver_nl80211 puts the selected AKM first and
+		 * appends allowed alternatives. We do not offload roaming or
+		 * choose among them. The association IE below must independently
+		 * select exactly one PSK suite with CCMP.
+		 */
+		if (crypto->wpa_versions != NL80211_WPA_VERSION_2 ||
+		    !crypto->n_akm_suites ||
+		    (crypto->akm_suites[0] != WLAN_AKM_SUITE_PSK &&
+		     crypto->akm_suites[0] != WLAN_AKM_SUITE_PSK_SHA256) ||
+		    crypto->n_ciphers_pairwise != 1 ||
+		    crypto->ciphers_pairwise[0] != WLAN_CIPHER_SUITE_CCMP ||
+		    crypto->cipher_group != WLAN_CIPHER_SUITE_CCMP ||
+		    !crypto->control_port || crypto->control_port_ethertype != htons(ETH_P_PAE))
+			return -EOPNOTSUPP;
+	} else if (crypto->wpa_versions || crypto->n_akm_suites ||
+		   crypto->n_ciphers_pairwise || crypto->cipher_group) {
+		return -EOPNOTSUPP;
+	}
+	ret = mt6761_wifi_assoc_extra(sme->ie, sme->ie_len,
+				     secure ? crypto->akm_suites[0] : 0);
 	if (ret)
 		return ret;
 	if (!sme->ssid || !sme->ssid_len || sme->ssid_len > sizeof(j->ssid))
 		return -EINVAL;
 	bss = cfg80211_get_bss(wiphy, sme->channel, sme->bssid, sme->ssid, sme->ssid_len,
-			       IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_OFF);
+			       IEEE80211_BSS_TYPE_ESS, secure ? IEEE80211_PRIVACY_ON :
+						       IEEE80211_PRIVACY_OFF);
 	if (!bss)
 		return -ENOENT;
 	mutex_lock(&c->lock);
@@ -1052,7 +1102,7 @@ static int f21_connect(struct wiphy *wiphy, struct net_device *dev,
 	ret = mt6761_wifi_rates_parse(j->ap.ies, j->ap.ies_len, &rates);
 	if (ret)
 		goto clear;
-	if (cfg80211_find_ie(WLAN_EID_RSN, j->ap.ies, j->ap.ies_len)) {
+	if (!!cfg80211_find_ie(WLAN_EID_RSN, j->ap.ies, j->ap.ies_len) != secure) {
 		ret = -EOPNOTSUPP;
 		goto clear;
 	}
@@ -1060,6 +1110,8 @@ static int f21_connect(struct wiphy *wiphy, struct net_device *dev,
 	j->ap.rcpi = clamp_t(int, bss->signal / 50 + 220, 0, 220);
 	j->ap.listen_interval = 10;
 	memcpy(j->ssid, sme->ssid, sme->ssid_len);
+	j->link.akm = secure ? crypto->akm_suites[0] : 0;
+	j->no_encrypt = crypto->control_port_no_encrypt;
 	j->link.ap = &j->ap;
 	j->link.ssid = j->ssid;
 	j->link.ssid_len = sme->ssid_len;
@@ -1088,6 +1140,7 @@ static int f21_connect(struct wiphy *wiphy, struct net_device *dev,
 	mod_delayed_work(system_wq, &c->join_timeout, HZ);
 	goto out;
 clear:
+	kfree(j->response);
 	kfree(j->ap.ies);
 	memset(j, 0, sizeof(*j));
 out:
@@ -1172,7 +1225,122 @@ out:
 	return ret;
 }
 
+/* Single infrastructure station. N9 encrypts all ordinary uplink traffic
+ * for the AP, including Ethernet multicast. Group keys are receive only.
+ */
+static int f21_station_key(struct wiphy *wiphy, struct wireless_dev *wdev, int link_id,
+			   u8 index, bool pairwise, const u8 *mac, struct key_params *params)
+{
+	struct f21_phy *phy = wiphy_priv(wiphy);
+	struct f21_conn *c = phy->conn;
+	struct f21_join *j = &c->join;
+	struct mt6761_wifi_port *port = &j->port;
+	u8 *pn = port->pn[!pairwise];
+	bool installed;
+	int ret;
+
+	if (link_id != -1 || wdev != &phy->station || index > 3 ||
+	    (pairwise ? index || !mac : !!mac))
+		return -EINVAL;
+	if (params && (params->cipher != WLAN_CIPHER_SUITE_CCMP ||
+		       params->mode != NL80211_KEY_RX_TX || params->key_len != 16 ||
+		       !params->key || params->vlan_id ||
+		       (params->seq_len && (params->seq_len != 6 || !params->seq))))
+		return -EOPNOTSUPP;
+
+	mutex_lock(&c->lock);
+	ret = -ENOENT;
+	if (!c->servicing || j->state != F21_CONNECTED || !j->link.akm ||
+	    (pairwise && !ether_addr_equal(mac, j->ap.bssid)))
+		goto out;
+	installed = pairwise ? port->pairwise : port->group && port->group_index == index;
+	if (!params && !installed)
+		goto out;
+	/* Never rewind a live key's packet number on duplicate installation. */
+	if (params && installed) {
+		ret = -EALREADY;
+		goto out;
+	}
+	ret = f21_own(c, true);
+	if (ret)
+		goto out;
+	ret = mt6761_wifi_station_ccmp(&c->pdma, &c->sequence, j->ap.bssid,
+				       pairwise, index, params ? params->key : NULL,
+				       params ? params->key_len : 0);
+	if (f21_own(c, false)) {
+		f21_stop(c);
+		ret = -EIO;
+		goto out;
+	}
+	if (ret) {
+		f21_leave(c, WLAN_REASON_UNSPECIFIED);
+		goto out;
+	}
+	if (params && params->seq_len)
+		memcpy(pn, params->seq, 6);
+	else
+		memset(pn, 0, 6);
+	if (pairwise) {
+		port->pairwise = !!params;
+		if (!params)
+			port->authorized = false;
+	} else {
+		port->group = !!params;
+		port->group_index = index;
+	}
+	netdev_dbg(c->netdev, "station %s key %s\n", pairwise ? "pairwise" : "group",
+		   params ? "queued" : "removed");
+out:
+	mutex_unlock(&c->lock);
+	return ret;
+}
+
+static int f21_add_key(struct wiphy *wiphy, struct wireless_dev *wdev, int link_id,
+		       u8 index, bool pairwise, const u8 *mac, struct key_params *params)
+{
+	if (!params)
+		return -EINVAL;
+	return f21_station_key(wiphy, wdev, link_id, index, pairwise, mac, params);
+}
+
+static int f21_del_key(struct wiphy *wiphy, struct wireless_dev *wdev, int link_id,
+		       u8 index, bool pairwise, const u8 *mac)
+{
+	return f21_station_key(wiphy, wdev, link_id, index, pairwise, mac, NULL);
+}
+
+static int f21_default_key(struct wiphy *wiphy, struct net_device *dev, int link_id,
+			   u8 index, bool unicast, bool multicast)
+{
+	/* No WEP or shared transmit key. The PTK selects the transmit WTBL. */
+	return -EOPNOTSUPP;
+}
+
+static int f21_change_station(struct wiphy *wiphy, struct wireless_dev *wdev,
+			      const u8 *mac, struct station_parameters *params)
+{
+	struct f21_phy *phy = wiphy_priv(wiphy);
+	struct f21_conn *c = phy->conn;
+	struct f21_join *j = &c->join;
+	u32 mask = BIT(NL80211_STA_FLAG_AUTHORIZED);
+	int ret = -ENOENT;
+
+	if (wdev != &phy->station || !mac || params->sta_flags_mask != mask)
+		return -EOPNOTSUPP;
+	mutex_lock(&c->lock);
+	if (j->state == F21_CONNECTED && ether_addr_equal(mac, j->ap.bssid)) {
+		j->port.authorized = !!(params->sta_flags_set & mask);
+		ret = 0;
+	}
+	mutex_unlock(&c->lock);
+	return ret;
+}
+
 static const struct cfg80211_ops f21_cfg_ops = {
+	.add_key = f21_add_key,
+	.del_key = f21_del_key,
+	.set_default_key = f21_default_key,
+	.change_station = f21_change_station,
 	.set_power_mgmt = f21_set_power_mgmt,
 	.get_station = f21_get_station,
 	.remain_on_channel = f21_remain,
@@ -1322,6 +1490,38 @@ static int f21_station_close(struct net_device *dev)
 	return 0;
 }
 
+static bool f21_tx_allowed(struct f21_conn *c, struct sk_buff *skb)
+{
+	const struct f21_join *j = &c->join;
+	bool unprotected = false;
+	bool control;
+
+	if (j->state != F21_CONNECTED || skb->len < ETH_HLEN)
+		return false;
+	control = get_unaligned_be16(skb->data + 12) == ETH_P_PAE;
+	if (!j->link.akm)
+		return !control;
+	if (control) {
+		const u8 *eapol = skb->data + ETH_HLEN;
+
+		if (!ether_addr_equal(skb->data, j->ap.bssid) ||
+		    skb->len < ETH_HLEN + 4 ||
+		    get_unaligned_be16(eapol + 2) > skb->len - ETH_HLEN - 4)
+			return false;
+		/* gen4m leaves pairwise EAPOL-Key frames clear even if the
+		 * deferred sender runs after the pairwise key was installed.
+		 */
+		if (eapol[1] == 3 && get_unaligned_be16(eapol + 2) < 3)
+			return false;
+		unprotected = j->no_encrypt || eapol[1] != 3 ||
+			      (get_unaligned_be16(eapol + 5) & BIT(3));
+	} else if (!j->port.authorized || !j->port.pairwise) {
+		return false;
+	}
+	c->ap.protected_frame = j->port.pairwise && !unprotected;
+	return true;
+}
+
 /* AXI ownership can sleep. Only submit after a station link raises carrier. */
 static void f21_station_tx(struct work_struct *work)
 {
@@ -1339,7 +1539,7 @@ static void f21_station_tx(struct work_struct *work)
 			break;
 		}
 		if (c->station_up && c->servicing && netif_carrier_ok(dev) &&
-		    !skb_linearize(skb)) {
+		    !skb_linearize(skb) && f21_tx_allowed(c, skb)) {
 			unsigned int token;
 
 			for (token = 0; token < ARRAY_SIZE(c->pdma.data_busy); token++)

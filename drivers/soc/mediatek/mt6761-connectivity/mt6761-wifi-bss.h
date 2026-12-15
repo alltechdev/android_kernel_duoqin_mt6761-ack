@@ -108,7 +108,7 @@ static inline int mt6761_wifi_unicast(const u8 *addr)
 }
 
 /*
- * gen4m nic/nic_rxd_v1.c and include/nic/nic_rx.h. Initial open station
+ * gen4m nic/nic_rxd_v1.c and include/nic/nic_rx.h. Infrastructure station
  * data path. Hardware-translated MSDUs retain the transmitter and original
  * frame control in group 4. Reject aggregates until reorder support is ready.
  */
@@ -136,9 +136,44 @@ static inline u16 mt6761_wifi_rx_rate(u16 vector)
 	return 0;
 }
 
-static inline int mt6761_wifi_open_msdu(const u8 *buf, size_t bytes,
-					const u8 *local, const u8 *ap, u8 channel,
-					struct mt6761_wifi_msdu *out)
+/* Group 1 supplies the 48-bit CCMP packet number in little-endian order.
+ * Keep independent receive counters for the pairwise and group traffic.
+ * The non-QoS F21 station never negotiates block acknowledgment.
+ */
+struct mt6761_wifi_port {
+	u8 pn[2][6];
+	u8 group_index;
+	u8 pairwise;
+	u8 group;
+	u8 authorized;
+};
+
+static inline int mt6761_wifi_ccmp_rx(struct mt6761_wifi_port *port, const u8 *buf,
+				       const u8 *eth, u16 type, u16 fc)
+{
+	unsigned int group = eth[0] & 1;
+	const u8 *pn = buf + 32;
+	u8 *last = port->pn[group];
+
+	if (!(fc & 0x4000) || buf[9] >> 4 != 4 || !(type & 0x200))
+		return -EBADMSG;
+	if (group ? !port->group || (buf[4] >> 6) != port->group_index :
+		    !port->pairwise || (buf[4] >> 6))
+		return -EACCES;
+	for (int i = 5; i >= 0; i--) {
+		if (pn[i] == last[i])
+			continue;
+		if (pn[i] < last[i])
+			break;
+		memcpy(last, pn, 6);
+		return 0;
+	}
+	return -EBADMSG;
+}
+
+static inline int mt6761_wifi_rx_msdu(const u8 *buf, size_t bytes, const u8 *local,
+				      const u8 *ap, u8 channel, struct mt6761_wifi_port *port,
+				      struct mt6761_wifi_msdu *out)
 {
 	u16 count, type, status, fc;
 	size_t off = 16 + 16; /* F21 RXD V1 and group 4 */
@@ -157,16 +192,17 @@ static inline int mt6761_wifi_open_msdu(const u8 *buf, size_t bytes,
 		return -EMSGSIZE;
 	if (!(type & 0x1000) || !(buf[6] & 0x80) || (buf[7] & 3))
 		return -EOPNOTSUPP;
-	if (!channel || channel > 13 || buf[5] != channel || (buf[9] & 0xf0))
+	if (!channel || channel > 13 || buf[5] != channel || (!port && (buf[9] & 0xf0)))
 		return -EBADMSG;
 	status = get_unaligned_le16(buf + 10);
 	/* FCS, cipher, length, LLC, fragment, null and non-data indications. */
 	if (!(status & 0x8000)) /* AMPDU format bit is inverted */
 		return -EOPNOTSUPP;
-	if (status & 0x3ffe)
+	if (status & (port ? 0x3ffa : 0x3ffe))
 		return -EBADMSG;
 	fc = get_unaligned_le16(buf + 16);
-	if ((fc & 0xc77f) != 0x0208 || (buf[24] & 15) || memcmp(buf + 18, ap, 6))
+	if ((fc & 0x877f) != 0x0208 || (!port && (fc & 0x4000)) ||
+	    (buf[24] & 15) || memcmp(buf + 18, ap, 6))
 		return -EBADMSG;
 	if (type & 0x200)
 		off += 16;
@@ -184,6 +220,25 @@ static inline int mt6761_wifi_open_msdu(const u8 *buf, size_t bytes,
 		return -ENOENT;
 	if (!mt6761_wifi_unicast(eth + 6) || !memcmp(eth + 6, local, 6))
 		return -EBADMSG;
+	if (port) {
+		int control = eth[12] == 0x88 && eth[13] == 0x8e;
+		int ret;
+
+		/* gen4m nic/nic_rxd_v1.c permits a cipher mismatch for
+		 * unencrypted EAPOL from the AP during authentication.
+		 */
+		if ((status & 4) && (!control || (fc & 0x4000) || (buf[9] & 0xf0)))
+			return -EBADMSG;
+		if (control && (memcmp(eth + 6, ap, 6) || memcmp(eth, local, 6)))
+			return -EACCES;
+		if (!control && !port->authorized)
+			return -EACCES;
+		if (!control || (fc & 0x4000) || (buf[9] & 0xf0)) {
+			ret = mt6761_wifi_ccmp_rx(port, buf, eth, type, fc);
+			if (ret)
+				return ret;
+		}
+	}
 	out->ethernet = eth;
 	out->length = count - off;
 	out->legacy_rate = type & 0x800 ? mt6761_wifi_rx_rate(get_unaligned_le16(buf + vector)) : 0;

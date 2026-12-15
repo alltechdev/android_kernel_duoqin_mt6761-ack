@@ -34,6 +34,8 @@ int mt6761_wifi_roc(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel, u
 int mt6761_wifi_join_channel(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel);
 
 /* Queue the first AIS BSS while holding AXI ownership and the transport lock. */
+int mt6761_wifi_station_ccmp(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *ap,
+			      bool pairwise, u8 index, const u8 *key, size_t len);
 int mt6761_wifi_station_bss(struct mt6761_wifi_pdma *p, u8 *seq,
 			    const u8 *addr, bool active);
 
@@ -90,12 +92,12 @@ struct mt6761_wifi_link {
 	bool short_preamble;
 	bool short_slot;
 	bool erp_protection;
-	bool wpa2_psk_ccmp;
+	u32 akm; /* Selected RSN suite selector, zero on an open link. */
 	u16 extra_len;
 	u8 extra[MT6761_ASSOC_EXTRA_MAX];
 };
 
-int mt6761_wifi_assoc_extra(const u8 *ies, size_t len);
+int mt6761_wifi_assoc_extra(const u8 *ies, size_t len, u32 akm);
 
 int mt6761_wifi_station_assoc(struct mt6761_wifi_pdma *p, u8 pid, const u8 *local,
 			      const struct mt6761_wifi_link *link);

@@ -141,7 +141,7 @@
 	};
 
 	mipi_rx_ana_csi0a@11c10000 {
-		compatible = "mediatek,mt6761-mipi0a", "syscon";
+		compatible = "mediatek,mt6761-mipi0a", "mediatek,mt6765-mipi0a", "syscon";
 		reg = <0x00 0x11c10000 0x00 0x1000>;
 		#clock-cells = <0x01>;
 	};

@@ -9,6 +9,7 @@
 #include <linux/err.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/mod_devicetable.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
@@ -46,6 +47,8 @@ struct mt6577_auxadc_device {
 	void __iomem *reg_base;
 	struct clk *adc_clk;
 	struct mutex lock;
+	int gain_error;
+	int offset_error;
 	const struct mtk_auxadc_compatible *dev_comp;
 };
 
@@ -96,9 +99,48 @@ static const struct iio_chan_spec mt6577_auxadc_iio_channels[] = {
 #define VOLTAGE_FULL_RANGE  1500	/* VA voltage */
 #define AUXADC_PRECISE      4096	/* 12 bits */
 
-static int mt_auxadc_get_cali_data(int rawdata, bool enable_cali)
+/* The MediaTek MT6761 4.19 driver uses corrected
+ * ADC codes for the modem and converts those same codes to millivolts.
+ */
+static int mt6577_auxadc_correct(struct mt6577_auxadc_device *adc, int raw)
 {
-	return rawdata;
+	return AUXADC_PRECISE * (raw - adc->offset_error) /
+	       (AUXADC_PRECISE + adc->gain_error);
+}
+
+static int mt6577_auxadc_calibrate(struct device *dev, struct mt6577_auxadc_device *adc)
+{
+	struct nvmem_device *nvmem;
+	u32 offset, enable, gain, bias, word;
+	__le32 data;
+	int ret;
+
+	if (!adc->dev_comp->sample_data_cali ||
+	    !device_property_present(dev, "mediatek,cali-efuse-reg-offset"))
+		return 0;
+
+	if (device_property_read_u32(dev, "mediatek,cali-efuse-reg-offset", &offset) ||
+	    device_property_read_u32(dev, "mediatek,cali-en-bit", &enable) ||
+	    device_property_read_u32(dev, "mediatek,cali-ge-bit", &gain) ||
+	    device_property_read_u32(dev, "mediatek,cali-oe-bit", &bias))
+		return -EINVAL;
+	if (enable >= 32 || gain > 22 || bias > 22 || !IS_ALIGNED(offset, 4))
+		return -EINVAL;
+
+	nvmem = devm_nvmem_device_get(dev, "mtk_efuse");
+	if (IS_ERR(nvmem))
+		return PTR_ERR(nvmem);
+	ret = nvmem_device_read(nvmem, offset, sizeof(data), &data);
+	if (ret != sizeof(data))
+		return ret < 0 ? ret : -EIO;
+
+	word = le32_to_cpu(data);
+	if (word & BIT(enable)) {
+		adc->gain_error = (int)((word >> gain) & 0x3ff) - 512;
+		adc->offset_error = (int)((word >> bias) & 0x3ff) - 512;
+	}
+
+	return 0;
 }
 
 static inline void mt6577_auxadc_mod_reg(void __iomem *reg,
@@ -218,10 +260,10 @@ static int mt6577_auxadc_read_raw(struct iio_dev *indio_dev,
 				chan->channel);
 			return *val;
 		}
+		if (adc_dev->dev_comp->sample_data_cali)
+			*val = mt6577_auxadc_correct(adc_dev, *val);
 		if (info == IIO_CHAN_INFO_RAW)
 			return IIO_VAL_INT;
-		if (adc_dev->dev_comp->sample_data_cali)
-			*val = mt_auxadc_get_cali_data(*val, true);
 
 		/* Convert adc raw data to voltage: 0 - 1500 mV */
 		*val = *val * VOLTAGE_FULL_RANGE / AUXADC_PRECISE;
@@ -309,6 +351,9 @@ static int mt6577_auxadc_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, -EINVAL, "null clock rate\n");
 
 	adc_dev->dev_comp = device_get_match_data(&pdev->dev);
+	ret = mt6577_auxadc_calibrate(&pdev->dev, adc_dev);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "AUXADC calibration failed\n");
 
 	mutex_init(&adc_dev->lock);
 

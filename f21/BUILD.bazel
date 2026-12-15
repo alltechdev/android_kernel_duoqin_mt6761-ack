@@ -54,6 +54,7 @@ devicetree_library(
         "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-connectivity.dtsi",
         "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-amp.dtsi",
         "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-card.dtsi",
+        "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-ntc.dtsi",
         "//common:arch/arm64/boot/dts/mediatek/mt6761-f21-pro-early.dts",
     ],
     deps = [":f21_includes"],

@@ -123,7 +123,35 @@
 		reg = <0 0x10000000 0 0x1000>;
 		#clock-cells = <1>;
 	};
+	ap_ntc: thermal-sensor-ap {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&auxadc 0>;
+		io-channel-names = "sensor-channel";
+#include "mt6761-f21-ntc.dtsi"
+	};
+
+	pa_ntc: thermal-sensor-pa {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&auxadc 1>;
+		io-channel-names = "sensor-channel";
+#include "mt6761-f21-ntc.dtsi"
+	};
+
 	thermal-zones {
+		ap-thermal {
+			thermal-sensors = <&ap_ntc>;
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+		};
+
+		pa-thermal {
+			thermal-sensors = <&pa_ntc>;
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+		};
+
 		soc-thermal {
 			polling-delay = <200>;
 			polling-delay-passive = <200>;

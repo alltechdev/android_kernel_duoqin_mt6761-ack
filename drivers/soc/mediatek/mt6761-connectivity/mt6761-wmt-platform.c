@@ -529,17 +529,49 @@ static const struct mt6761_wifi_pdma_ops f21_pdma_ops = {
 	.recovery = f21_recovery,
 };
 
+static bool f21_defer_handoff(struct f21_conn *c, bool driver)
+{
+	if (driver || !c->servicing || c->shutdown)
+		return false;
+	if (atomic_read(&c->pending))
+		return true;
+
+	/*
+	 * The channel grant starts a bounded exchange of management frames.
+	 * Keep the host awake until peer activation or join timeout. Both
+	 * paths leave the wait states before returning ownership.
+	 */
+	return c->join.granted && c->join.state >= F21_WAIT_AUTH &&
+	       c->join.state <= F21_WAIT_PEER &&
+	       time_before(jiffies, c->join.deadline);
+}
+
 static int f21_own(struct f21_conn *c, bool driver)
 {
 	unsigned long deadline = jiffies + msecs_to_jiffies(1000);
 	int ret;
 
-	do {
+	for (;;) {
+		/*
+		 * A level IRQ can arrive as soon as PDMA unmasks it. Firmware
+		 * may refuse ownership until that IRQ has been acknowledged.
+		 * The queued worker needs this lock to drain it and retries
+		 * the handoff afterwards. Never defer teardown or startup.
+		 */
+		if (f21_defer_handoff(c, driver))
+			return 0;
 		ret = mt6761_wifi_hif_own(c->hif, driver);
 		if (ret != -EAGAIN)
 			return ret;
+		if (time_after_eq(jiffies, deadline))
+			break;
 		usleep_range(1000, 1500);
-	} while (time_before(jiffies, deadline));
+	}
+	/* The last LPCTL access can itself trigger a new interrupt. */
+	if (f21_defer_handoff(c, driver))
+		return 0;
+	dev_err_ratelimited(c->hif->dev, "WLAN %s ownership timed out, pending %d\n",
+			    driver ? "driver" : "firmware", atomic_read(&c->pending));
 	return -ETIMEDOUT;
 }
 

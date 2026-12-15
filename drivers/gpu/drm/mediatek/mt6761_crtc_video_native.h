@@ -3,6 +3,7 @@
  * before hw_lock. Teardown can retry close without reading the DSI host.
  */
 #include "mt6761_crtc_video.h"
+#include "mt6761_rdma.h"
 
 int mtk_crtc_video_f21(struct drm_crtc *crtc, struct device *dsi, bool enable)
 {
@@ -54,6 +55,8 @@ int mtk_crtc_video_f21(struct drm_crtc *crtc, struct device *dsi, bool enable)
 	ret = mt6761_video_open(&mtk->f21_video, path[6]->dev, path[4]->dev, dsi, pwm);
 out:
 	mutex_unlock(&mtk->hw_lock);
+	if (enable && !ret)
+		mtk_rdma_wait_frame_f21(path[3]->dev);
 	return ret;
 #else
 	return -EOPNOTSUPP;

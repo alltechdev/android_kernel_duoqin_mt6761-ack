@@ -63,6 +63,7 @@ int mtk_rdma_reset_cmdq_f21(struct device *dev, struct cmdq_pkt *packet);
 void mtk_rdma_register_irq_cb_f21(struct device *dev,
 				void (*callback)(u32 status, void *data), void *data);
 void mtk_rdma_unregister_irq_cb_f21(struct device *dev);
+void mtk_rdma_wait_frame_f21(struct device *dev);
 int mtk_rdma_irq_counts_f21(struct device *dev, u32 counts[7]);
 
 #endif

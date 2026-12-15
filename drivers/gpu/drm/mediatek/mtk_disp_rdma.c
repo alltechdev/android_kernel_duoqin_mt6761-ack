@@ -18,6 +18,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/soc/mediatek/mtk-cmdq.h>
+#include <linux/wait.h>
 
 #include "mtk_crtc.h"
 #include "mt6761_rdma.h"
@@ -94,6 +95,8 @@ struct mtk_disp_rdma {
 	unsigned int users;
 	int irq;
 	bool configured, running, faulted, irq_enabled, vblank_enabled, cmdq_valid;
+	wait_queue_head_t frame_wait;
+	atomic_t first_frame;
 	atomic_t underflows, abnormal, irq_events[7];
 	void (*irq_callback)(u32 status, void *data);
 	void *irq_callback_data;
@@ -463,6 +466,7 @@ static int mtk_disp_rdma_probe(struct platform_device *pdev)
 	mutex_init(&priv->lock);
 	spin_lock_init(&priv->callback_lock);
 	if (priv->data->mt6761) {
+		init_waitqueue_head(&priv->frame_wait);
 		ret = mt6761_rdma_validate_dt(pdev);
 		if (ret)
 			return ret;

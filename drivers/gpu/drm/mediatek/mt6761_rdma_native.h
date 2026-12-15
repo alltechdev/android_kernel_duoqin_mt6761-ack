@@ -569,6 +569,25 @@ int mtk_rdma_irq_counts_f21(struct device *dev, u32 counts[7])
 	return 0;
 }
 
+/*
+ * Arm only after DSI start. A partial frame or simultaneous flags
+ * cannot establish a fresh start followed by a clean frame end.
+ * States are idle (0), waiting for start (1), waiting for end (2)
+ * and complete (3). A failed frame requires a fresh start.
+ */
+void mtk_rdma_wait_frame_f21(struct device *dev)
+{
+	struct mtk_disp_rdma *r = dev_get_drvdata(dev);
+	long ready;
+
+	atomic_set(&r->first_frame, 1);
+	ready = wait_event_timeout(r->frame_wait, atomic_read(&r->first_frame) == 3,
+				   msecs_to_jiffies(60));
+	atomic_set(&r->first_frame, 0);
+	if (!ready)
+		dev_warn(dev, "F21 frame timeout\n");
+}
+
 static irqreturn_t mt6761_rdma_irq(struct mtk_disp_rdma *r)
 {
 	void (*callback)(void *);
@@ -588,6 +607,16 @@ static irqreturn_t mt6761_rdma_irq(struct mtk_disp_rdma *r)
 	for (bit = 0; bit < ARRAY_SIZE(r->irq_events); bit++)
 		if (status & BIT(bit))
 			atomic_inc(&r->irq_events[bit]);
+	if (unlikely(atomic_read(&r->first_frame))) {
+		if (status & (RDMA_FIFO_UNDERFLOW_INT | RDMA_EOF_ABNORMAL_INT)) {
+			atomic_cmpxchg(&r->first_frame, 2, 1);
+		} else if (status & RDMA_FRAME_START_INT) {
+			atomic_cmpxchg(&r->first_frame, 1, 2);
+		} else if ((status & RDMA_FRAME_END_INT) &&
+			   atomic_cmpxchg(&r->first_frame, 2, 3) == 2) {
+			wake_up(&r->frame_wait);
+		}
+	}
 	if (status & RDMA_FIFO_UNDERFLOW_INT) {
 		atomic_inc(&r->underflows);
 		dev_err_ratelimited(r->dev, "RDMA FIFO underflow, status=%#x\n", status);

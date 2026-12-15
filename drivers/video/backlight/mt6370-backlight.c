@@ -562,7 +562,8 @@ static int mt6371_f21_initialize(struct mt6370_priv *priv,
 	ret = mt6371_pmu_lock(priv->dev);
 	if (ret)
 		return ret;
-	ret = mt6371_bled_initialize(priv->regmap, &c, priv->revision);
+	/* Keep the initial current off until the panel bridge enables it. */
+	ret = mt6371_bled_initialize_state(priv->regmap, &c, priv->revision, true);
 	if (ret) {
 		cleanup = regmap_update_bits(priv->regmap, MT6370_REG_BL_EN,
 					    MT6370_BL_EN_MASK, 0);
@@ -578,6 +579,7 @@ static int mt6371_f21_initialize(struct mt6370_priv *priv,
 	priv->use_pwm = c.pwm_enable;
 	props->max_brightness = 2048;
 	props->brightness = code + 1;
+	props->power = BACKLIGHT_POWER_OFF;
 	props->scale = c.linear_map ? BACKLIGHT_SCALE_LINEAR : BACKLIGHT_SCALE_NON_LINEAR;
 	return 0;
 }

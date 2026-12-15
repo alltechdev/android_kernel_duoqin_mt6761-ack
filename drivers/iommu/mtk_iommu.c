@@ -1337,7 +1337,7 @@ static int mtk_iommu_mm_dts_parse(struct device *dev, struct component_match **m
 		}
 
 		/* Get smi-(sub)-common dev from the last larb. */
-		smi_subcomm_node = of_parse_phandle(larbnode, "mediatek,smi", 0);
+		smi_subcomm_node = of_parse_phandle(plarbdev->dev.of_node, "mediatek,smi", 0);
 		if (!smi_subcomm_node) {
 			ret = -EINVAL;
 			goto err_larbdev_put;
@@ -1378,6 +1378,7 @@ static int mtk_iommu_mm_dts_parse(struct device *dev, struct component_match **m
 
 	pcommdev = of_find_device_by_node(frst_avail_smicomm_node);
 	of_node_put(frst_avail_smicomm_node);
+	frst_avail_smicomm_node = NULL;
 	if (!pcommdev) {
 		ret = -ENODEV;
 		goto err_larbdev_put;
@@ -1395,6 +1396,7 @@ static int mtk_iommu_mm_dts_parse(struct device *dev, struct component_match **m
 	return 0;
 
 err_larbdev_put:
+	of_node_put(frst_avail_smicomm_node);
 	for (i = MTK_LARB_NR_MAX - 1; i >= 0; i--) {
 		if (!data->larb_imu[i].dev)
 			continue;

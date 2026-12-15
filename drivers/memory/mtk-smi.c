@@ -729,10 +729,15 @@ int mt6761_smi_claim_display(void)
 	struct platform_device *pdev;
 	struct device_node *np;
 	struct mtk_smi_larb *larb;
-	u32 mask, val;
+	u32 mask, val, id;
 	int ret;
 
-	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6761-smi-larb");
+	/* Only LARB0 owns the boot framebuffer, irrespective of DT order. */
+	for_each_compatible_node(np, NULL, "mediatek,mt6761-smi-larb") {
+		if (of_device_is_available(np) &&
+		    !of_property_read_u32(np, "mediatek,larb-id", &id) && !id)
+			break;
+	}
 	if (!np)
 		return -ENODEV;
 	pdev = of_find_device_by_node(np);

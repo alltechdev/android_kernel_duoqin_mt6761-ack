@@ -18,6 +18,15 @@ config MTK_SOC_THERMAL
 	  This driver configures thermal controllers to collect
 	  temperature via AUXADC interface.
 
+config MT6761_AUXADC_THERMAL
+	tristate "MediaTek MT6761 thermal controller"
+	depends on HAS_IOMEM && IIO && HWMON && NVMEM && RESET_CONTROLLER
+	depends on MEDIATEK_MT6577_AUXADC
+	help
+	  Use the three calibrated temperature sensors on the MT6761.
+	  TC0 shares the AUXADC with IIO and uses a separate hardware
+	  threshold for overtemperature protection.
+
 config MTK_LVTS_THERMAL
         tristate "LVTS Thermal Driver for MediaTek SoCs"
         depends on HAS_IOMEM

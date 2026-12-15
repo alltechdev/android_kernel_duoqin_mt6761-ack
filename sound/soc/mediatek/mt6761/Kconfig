@@ -16,6 +16,7 @@ config SND_SOC_MT6761_F21
 	depends on SND_SOC_MT6761 && PINCTRL_MT6761 && I2C
 	depends on MFD_MT6397 && MTK_PMIC_WRAP && REGULATOR_MT6357
 	select SND_SOC_MT6357
+	select SND_SOC_MTK_BTCVSD
 	select SND_SOC_F21_AW87XXX
 	help
 	  This machine driver connects the MT6761 audio front end to the

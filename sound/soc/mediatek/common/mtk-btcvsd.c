@@ -1270,6 +1270,25 @@ static const struct snd_soc_component_driver mtk_btcvsd_snd_platform = {
 	.copy		= mtk_pcm_btcvsd_copy,
 };
 
+/* MT6761 common_int, mtk-soc-dai-stub.c. The transport only accepts S16_LE. */
+static struct snd_soc_dai_driver mt6761_btcvsd_dai = {
+	.name = "mt6761-btcvsd",
+	.playback = {
+		.stream_name = "BTCVSD_Playback",
+		.channels_min = 1,
+		.channels_max = 2,
+		.rates = SNDRV_PCM_RATE_8000_48000,
+		.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	},
+	.capture = {
+		.stream_name = "BTCVSD_Capture",
+		.channels_min = 1,
+		.channels_max = 2,
+		.rates = SNDRV_PCM_RATE_8000_48000,
+		.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	},
+};
+
 static int mtk_btcvsd_snd_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -1277,6 +1296,17 @@ static int mtk_btcvsd_snd_probe(struct platform_device *pdev)
 	u32 offset[5] = {0, 0, 0, 0, 0};
 	struct mtk_btcvsd_snd *btcvsd;
 	struct device *dev = &pdev->dev;
+	struct snd_soc_component_driver *component;
+	struct snd_soc_dai_driver *dai = NULL;
+
+	component = devm_kmemdup(dev, &mtk_btcvsd_snd_platform,
+				 sizeof(*component), GFP_KERNEL);
+	if (!component)
+		return -ENOMEM;
+	if (of_device_is_compatible(dev->of_node, "mediatek,mt6761-btcvsd")) {
+		component->use_dai_pcm_id = true;
+		dai = &mt6761_btcvsd_dai;
+	}
 
 	/* init btcvsd private data */
 	btcvsd = devm_kzalloc(dev, sizeof(*btcvsd), GFP_KERNEL);
@@ -1309,7 +1339,7 @@ static int mtk_btcvsd_snd_probe(struct platform_device *pdev)
 		return irq_id < 0 ? irq_id : -ENXIO;
 
 	ret = devm_request_irq(dev, irq_id, mtk_btcvsd_snd_irq_handler,
-			       IRQF_TRIGGER_LOW, "BTCVSD_ISR_Handle",
+			       IRQF_TRIGGER_LOW | IRQF_NO_AUTOEN, "BTCVSD_ISR_Handle",
 			       (void *)btcvsd);
 	if (ret) {
 		dev_err(dev, "could not request_irq for BTCVSD_ISR_Handle\n");
@@ -1317,6 +1347,7 @@ static int mtk_btcvsd_snd_probe(struct platform_device *pdev)
 	}
 
 	btcvsd->irq_id = irq_id;
+	btcvsd->irq_disabled = 1;
 
 	/* iomap */
 	btcvsd->bt_pkv_base = of_iomap(dev->of_node, 0);
@@ -1362,12 +1393,15 @@ static int mtk_btcvsd_snd_probe(struct platform_device *pdev)
 	btcvsd->bt_reg_ctl = btcvsd->bt_pkv_base +
 			     btcvsd->cvsd_packet_indicator;
 
-	/* init state */
-	mtk_btcvsd_snd_set_state(btcvsd, btcvsd->tx, BT_SCO_STATE_IDLE);
-	mtk_btcvsd_snd_set_state(btcvsd, btcvsd->rx, BT_SCO_STATE_IDLE);
+	/* IRQF_NO_AUTOEN masks the Linux line. Mask the source as well. */
+	btcvsd->tx->state = BT_SCO_STATE_IDLE;
+	btcvsd->rx->state = BT_SCO_STATE_IDLE;
+	ret = regmap_update_bits(btcvsd->infra, btcvsd->infra_misc_offset,
+				 btcvsd->conn_bt_cvsd_mask, btcvsd->conn_bt_cvsd_mask);
+	if (ret)
+		goto unmap_bank2_err;
 
-	ret = devm_snd_soc_register_component(dev, &mtk_btcvsd_snd_platform,
-					      NULL, 0);
+	ret = devm_snd_soc_register_component(dev, component, dai, !!dai);
 	if (ret)
 		goto unmap_bank2_err;
 

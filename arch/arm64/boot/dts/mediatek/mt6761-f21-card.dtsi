@@ -2,7 +2,17 @@
 #include <dt-bindings/pinctrl/mt6761-pinfunc.h>
 
 / {
+	/* F21 stock mtk-btcvsd-snd@18050000, shared BT packet registers and SRAM. */
+	btcvsd: audio-controller@18050000 {
+		compatible = "mediatek,mt6761-btcvsd", "mediatek,mtk-btcvsd-snd";
+		reg = <0 0x18050000 0 0x1000>, <0 0x18080000 0 0x10000>;
+		interrupts = <GIC_SPI 210 IRQ_TYPE_LEVEL_LOW>;
+		mediatek,infracfg = <&infracfg>;
+		mediatek,offset = <0xf00 0x800 0x140 0x144 0x148>;
+	};
+
 	sound {
+		mediatek,btcvsd = <&btcvsd>;
 		compatible = "qin,f21-pro-mt6357-sound";
 		mediatek,platform = <&audgpio>;
 		mediatek,audio-codec = <&audio_codec>;

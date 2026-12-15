@@ -22,6 +22,7 @@ enum f21_link {
 	F21_VUL,
 	F21_DL2,
 	F21_ADDA,
+	F21_BTCVSD,
 	F21_LINKS,
 };
 
@@ -31,6 +32,7 @@ struct f21_card {
 	struct snd_soc_dai_link_component cpus[F21_LINKS];
 	struct snd_soc_dai_link_component platform;
 	struct snd_soc_dai_link_component codec;
+	struct snd_soc_dai_link_component btcvsd;
 	struct snd_soc_aux_dev amp;
 };
 
@@ -83,6 +85,8 @@ static void f21_init_links(struct f21_card *priv)
 		[F21_VUL] = { "MultiMedia2", "MultiMedia1_Capture", "VUL", 1 },
 		[F21_DL2] = { "DEEP_BUFFER_DL_OUTPUT", "Deep_Buffer_PLayback", "DL2", 8 },
 		[F21_ADDA] = { "Primary Codec", "MT6357", "ADDA", 0 },
+		/* Stock common_int machine links append BTCVSD after 28 front ends. */
+		[F21_BTCVSD] = { "BTCVSD", "BTCVSD", "mt6761-btcvsd", 28 },
 	};
 	int i;
 
@@ -101,6 +105,13 @@ static void f21_init_links(struct f21_card *priv)
 		link->num_platforms = 1;
 		link->num_codecs = 1;
 		link->ignore_pmdown_time = 1;
+		if (i == F21_BTCVSD) {
+			/* Encoded SCO packets bypass the analog ADDA path. */
+			priv->cpus[i].of_node = priv->btcvsd.of_node;
+			link->platforms = &priv->btcvsd;
+			link->codecs = &snd_soc_dummy_dlc;
+			continue;
+		}
 		if (i == F21_ADDA) {
 			link->codecs = &priv->codec;
 			link->no_pcm = 1;
@@ -141,6 +152,13 @@ static int f21_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	/* Allow the machine driver to run on the earlier board description. */
+	if (of_property_present(dev->of_node, "mediatek,btcvsd")) {
+		ret = f21_get_node(dev, "mediatek,btcvsd", &priv->btcvsd);
+		if (ret)
+			return ret;
+	}
+
 	f21_init_links(priv);
 	card = &priv->card;
 	card->dev = dev;
@@ -149,7 +167,7 @@ static int f21_probe(struct platform_device *pdev)
 	card->aux_dev = &priv->amp;
 	card->num_aux_devs = 1;
 	card->dai_link = priv->links;
-	card->num_links = ARRAY_SIZE(priv->links);
+	card->num_links = priv->btcvsd.of_node ? F21_LINKS : F21_BTCVSD;
 	card->dapm_widgets = f21_widgets;
 	card->num_dapm_widgets = ARRAY_SIZE(f21_widgets);
 	card->dapm_routes = f21_routes;

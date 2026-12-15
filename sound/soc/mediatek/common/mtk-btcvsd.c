@@ -53,7 +53,7 @@
 enum bt_sco_state {
 	BT_SCO_STATE_IDLE,
 	BT_SCO_STATE_RUNNING,
-	BT_SCO_STATE_ENDING,
+	BT_SCO_STATE_PREPARED,
 	BT_SCO_STATE_LOOPBACK,
 };
 
@@ -102,7 +102,6 @@ struct mtk_btcvsd_snd_stream {
 	unsigned int xrun:1;
 	unsigned int timeout:1;
 	bool mute;
-	bool trigger_start;
 	unsigned int wait_flag:1;
 	unsigned int rw_cnt;
 
@@ -527,8 +526,10 @@ static irqreturn_t mtk_btcvsd_snd_irq_handler(int irq_id, void *dev)
 	struct mtk_btcvsd_snd *bt = dev;
 	unsigned int packet_type, packet_num, packet_length;
 	unsigned int buf_cnt_tx, buf_cnt_rx, control;
-	enum bt_sco_state tx_state = READ_ONCE(bt->tx->state);
-	enum bt_sco_state rx_state = READ_ONCE(bt->rx->state);
+	/* Pair with START and RESUME cmpxchg to observe initialized pointers. */
+	enum bt_sco_state tx_state = smp_load_acquire(&bt->tx->state);
+	/* Capture may start independently of playback. */
+	enum bt_sco_state rx_state = smp_load_acquire(&bt->rx->state);
 	bool wrote_tx = false;
 
 	control = readl(bt->bt_reg_ctl);
@@ -536,9 +537,9 @@ static irqreturn_t mtk_btcvsd_snd_irq_handler(int irq_id, void *dev)
 		goto asleep;
 
 	if (rx_state != BT_SCO_STATE_RUNNING &&
-	    rx_state != BT_SCO_STATE_ENDING &&
+	    rx_state != BT_SCO_STATE_PREPARED &&
 	    tx_state != BT_SCO_STATE_RUNNING &&
-	    tx_state != BT_SCO_STATE_ENDING &&
+	    tx_state != BT_SCO_STATE_PREPARED &&
 	    tx_state != BT_SCO_STATE_LOOPBACK) {
 		dev_warn(bt->dev, "%s(), in idle state: rx->state: %d, tx->state: %d\n",
 			 __func__, rx_state, tx_state);
@@ -583,8 +584,7 @@ static irqreturn_t mtk_btcvsd_snd_irq_handler(int irq_id, void *dev)
 		bt->tx->rw_cnt++;
 	}
 
-	if (rx_state == BT_SCO_STATE_RUNNING ||
-	    rx_state == BT_SCO_STATE_ENDING) {
+	if (rx_state == BT_SCO_STATE_RUNNING) {
 		if (bt->rx->xrun) {
 			if (bt->rx->packet_w - bt->rx->packet_r <=
 			    SCO_RX_PACKER_BUF_NUM - 2 * buf_cnt_rx) {
@@ -611,10 +611,8 @@ static irqreturn_t mtk_btcvsd_snd_irq_handler(int irq_id, void *dev)
 	}
 
 	/* tx */
-	bt->tx->timeout = 0;
-	if ((tx_state == BT_SCO_STATE_RUNNING ||
-	     tx_state == BT_SCO_STATE_ENDING) &&
-	    READ_ONCE(bt->tx->trigger_start)) {
+	if (tx_state == BT_SCO_STATE_RUNNING) {
+		bt->tx->timeout = 0;
 		if (bt->tx->xrun) {
 			/* prepared data is larger then twice
 			 * interrupt tx data size
@@ -627,9 +625,8 @@ static irqreturn_t mtk_btcvsd_snd_irq_handler(int irq_id, void *dev)
 			}
 		}
 
-		if ((!bt->tx->xrun &&
-		     (bt->tx->packet_w - bt->tx->packet_r >= buf_cnt_tx)) ||
-		    tx_state == BT_SCO_STATE_ENDING) {
+		if (!bt->tx->xrun &&
+		    bt->tx->packet_w - bt->tx->packet_r >= buf_cnt_tx) {
 			wrote_tx = !mtk_btcvsd_write_to_bt(bt, packet_type, packet_length,
 							 packet_num, buf_cnt_tx, control);
 			if (wrote_tx)
@@ -643,14 +640,12 @@ static irqreturn_t mtk_btcvsd_snd_irq_handler(int irq_id, void *dev)
 	if (!btcvsd_ack(bt, wrote_tx))
 		goto asleep;
 
-	if (rx_state == BT_SCO_STATE_RUNNING ||
-	    rx_state == BT_SCO_STATE_ENDING) {
+	if (rx_state == BT_SCO_STATE_RUNNING) {
 		bt->rx->wait_flag = 1;
 		wake_up_interruptible(&bt->rx_wait);
 		snd_pcm_period_elapsed(bt->rx->substream);
 	}
-	if (tx_state == BT_SCO_STATE_RUNNING ||
-	    tx_state == BT_SCO_STATE_ENDING) {
+	if (tx_state == BT_SCO_STATE_RUNNING) {
 		bt->tx->wait_flag = 1;
 		wake_up_interruptible(&bt->tx_wait);
 		snd_pcm_period_elapsed(bt->tx->substream);
@@ -1001,7 +996,8 @@ static int mtk_pcm_btcvsd_prepare(struct snd_soc_component *component,
 	if (bt->removing)
 		return -ENODEV;
 	previous = READ_ONCE(bt_stream->state);
-	WRITE_ONCE(bt_stream->state, BT_SCO_STATE_RUNNING);
+	/* A prepared stream owns the IRQ but cannot yet consume a packet. */
+	WRITE_ONCE(bt_stream->state, BT_SCO_STATE_PREPARED);
 	ret = btcvsd_update_irq(bt);
 	if (ret)
 		WRITE_ONCE(bt_stream->state, previous);
@@ -1022,23 +1018,37 @@ static int mtk_pcm_btcvsd_trigger(struct snd_soc_component *component,
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
-		if (READ_ONCE(bt->irq_fault) || READ_ONCE(bt_stream->state) == BT_SCO_STATE_IDLE)
+		if (READ_ONCE(bt->irq_fault))
 			return -EIO;
-		hw_packet_ptr = stream == SNDRV_PCM_STREAM_PLAYBACK ?
-				bt_stream->packet_r : bt_stream->packet_w;
-		bt_stream->prev_packet_idx = hw_packet_ptr;
-		bt_stream->prev_frame = 0;
-		WRITE_ONCE(bt_stream->trigger_start, true);
+		if (cmd == SNDRV_PCM_TRIGGER_START) {
+			hw_packet_ptr = stream == SNDRV_PCM_STREAM_PLAYBACK ?
+					bt_stream->packet_r : bt_stream->packet_w;
+			bt_stream->prev_packet_idx = hw_packet_ptr;
+			bt_stream->prev_frame = 0;
+		}
+		/* Publish pointer state without reviving an offline error or close. */
+		if (cmpxchg(&bt_stream->state, BT_SCO_STATE_PREPARED,
+			    BT_SCO_STATE_RUNNING) != BT_SCO_STATE_PREPARED)
+			return -EIO;
 		return 0;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
-		WRITE_ONCE(bt_stream->trigger_start, false);
-		/* Atomic trigger. ENDING still owns the IRQ until close. */
-		WRITE_ONCE(bt_stream->state, BT_SCO_STATE_ENDING);
+		cmpxchg(&bt_stream->state, BT_SCO_STATE_RUNNING,
+			BT_SCO_STATE_PREPARED);
 		return 0;
 	default:
 		return -EINVAL;
 	}
+}
+
+static int mtk_pcm_btcvsd_sync_stop(struct snd_soc_component *component,
+				    struct snd_pcm_substream *substream)
+{
+	struct mtk_btcvsd_snd *bt = snd_soc_component_get_drvdata(component);
+
+	/* Retire the last RUNNING snapshot outside the atomic trigger. */
+	synchronize_irq(bt->irq_id);
+	return 0;
 }
 
 static snd_pcm_uframes_t mtk_pcm_btcvsd_pointer(
@@ -1393,6 +1403,7 @@ static const struct snd_soc_component_driver mtk_btcvsd_snd_platform = {
 	.hw_free	= mtk_pcm_btcvsd_hw_free,
 	.prepare	= mtk_pcm_btcvsd_prepare,
 	.trigger	= mtk_pcm_btcvsd_trigger,
+	.sync_stop	= mtk_pcm_btcvsd_sync_stop,
 	.pointer	= mtk_pcm_btcvsd_pointer,
 	.copy		= mtk_pcm_btcvsd_copy,
 };

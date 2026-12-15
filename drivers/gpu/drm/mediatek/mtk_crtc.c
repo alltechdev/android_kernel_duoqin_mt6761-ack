@@ -57,6 +57,7 @@ struct mtk_crtc {
 	struct mt6761_roi		rsz_lc;
 	bool				f21_color_held;
 	bool				f21_stop_pending;
+	bool				f21_drained;
 
 	bool				pending_needs_vblank;
 	struct drm_pending_vblank_event	*event;
@@ -1362,19 +1363,12 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 	mtk_crtc->enabled = true;
 }
 
-static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
-				    struct drm_atomic_state *state)
+static int mtk_crtc_drain_planes(struct drm_crtc *crtc)
 {
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
-	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[0];
+	u64 before = 0;
+	long idle = 1;
 	int i;
-
-	DRM_DEBUG_DRIVER("%s %d\n", __func__, crtc->base.id);
-	if (!mtk_crtc->enabled)
-		return;
-
-	if (mtk_crtc->f21_scanout)
-		mt6761_crtc_publish_mode(mtk_crtc, NULL);
 
 	/* Set all pending plane state to disabled */
 	for (i = 0; i < mtk_crtc->layer_nr; i++) {
@@ -1391,16 +1385,66 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	/* Wait for planes to be disabled by cmdq */
 	if (mtk_crtc->cmdq_client.chan)
-		wait_event_timeout(mtk_crtc->cb_blocking_queue,
+		idle = wait_event_timeout(mtk_crtc->cb_blocking_queue,
 				   mtk_crtc->f21_scanout ?
 				   !READ_ONCE(mtk_crtc->f21_inflight) :
 				   mtk_crtc->cmdq_vblank_cnt == 0,
 				   msecs_to_jiffies(500));
 #endif
 	/* Wait for planes to be disabled */
+	if (mtk_crtc->f21_scanout)
+		before = drm_crtc_vblank_count(crtc);
 	drm_crtc_wait_one_vblank(crtc);
+	if (mtk_crtc->f21_scanout && (!idle || before == drm_crtc_vblank_count(crtc)))
+		return -ETIMEDOUT;
+	return 0;
+}
 
+/* The panel sends sleep commands in bridge post-disable, before the
+ * generic CRTC disable callback. Finish the last plane update while DSI
+ * can still supply vblank. Keep DDP and the DSI power references until
+ * the normal teardown callbacks.
+ */
+int mtk_crtc_drain_f21(struct drm_crtc *crtc, struct device *dsi)
+{
+	struct mtk_crtc *mtk;
+	int ret;
+
+	if (!crtc || !dsi)
+		return -EINVAL;
+	mtk = to_mtk_crtc(crtc);
+	if (!mtk->enabled || !mtk->f21_scanout || mtk->ddp_comp_nr != 10 ||
+	    mtk->ddp_comp[9]->dev != dsi)
+		return -ENODEV;
+	if (mtk->f21_drained)
+		return 0;
+	mt6761_crtc_publish_mode(mtk, NULL);
+	ret = mtk_crtc_drain_planes(crtc);
+	if (ret)
+		return ret;
 	drm_crtc_vblank_off(crtc);
+	mtk->f21_drained = true;
+	return 0;
+}
+
+static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
+				    struct drm_atomic_state *state)
+{
+	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[0];
+
+	DRM_DEBUG_DRIVER("%s %d\n", __func__, crtc->base.id);
+	if (!mtk_crtc->enabled)
+		return;
+
+	if (!mtk_crtc->f21_drained) {
+		if (mtk_crtc->f21_scanout)
+			mt6761_crtc_publish_mode(mtk_crtc, NULL);
+		if (mtk_crtc_drain_planes(crtc))
+			dev_warn(comp->dev, "final frame drain timeout\n");
+		drm_crtc_vblank_off(crtc);
+	}
+	mtk_crtc->f21_drained = false;
 	mtk_crtc->f21_stop_pending = !!mtk_crtc_ddp_hw_fini(mtk_crtc);
 	if (mtk_crtc->f21_stop_pending)
 		dev_err(comp->dev, "display drain failed, retaining power and clocks\n");

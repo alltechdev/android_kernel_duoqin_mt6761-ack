@@ -244,6 +244,7 @@ struct mtk_dsi {
 	struct mtk_phy_timing phy_timing;
 	int refcount;
 	bool enabled;
+	bool f21_command_shutdown;
 	bool lanes_ready;
 	/* Transfer/power transitions are process-context operations. */
 	struct mutex transfer_lock;
@@ -870,7 +871,10 @@ static void __mtk_dsi_poweroff(struct mtk_dsi *dsi)
 	 */
 	mtk_dsi_stop(dsi);
 
-	mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
+	if (dsi->f21_command_shutdown)
+		dsi->f21_command_shutdown = false;
+	else
+		mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
 	mtk_dsi_reset_engine(dsi);
 	mtk_dsi_lane0_ulp_mode_enter(dsi);
 	mtk_dsi_clk_ulp_mode_enter(dsi);
@@ -940,6 +944,7 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
 
 	mtk_dsi_start(dsi);
 
+	dsi->f21_command_shutdown = false;
 	dsi->enabled = true;
 }
 
@@ -991,6 +996,20 @@ static void mtk_dsi_bridge_atomic_disable(struct drm_bridge *bridge,
 		if (ret)
 			dev_err(dsi->host.dev, "F21 backlight close failed: %d\n", ret);
 		mtk_output_dsi_disable(dsi);
+		mutex_unlock(&dsi->transfer_lock);
+
+		if (!ret)
+			ret = mtk_crtc_drain_f21(crtc, dsi->host.dev);
+		mutex_lock(&dsi->transfer_lock);
+		if (!ret && dsi->refcount && dsi->powered &&
+		    (readl(dsi->regs + DSI_MODE_CTRL) & MODE)) {
+			mtk_dsi_stop(dsi);
+			ret = mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
+			if (!ret)
+				dsi->f21_command_shutdown = true;
+		}
+		if (ret)
+			dev_err(dsi->host.dev, "F21 shutdown drain failed: %d\n", ret);
 		mutex_unlock(&dsi->transfer_lock);
 		return;
 	}

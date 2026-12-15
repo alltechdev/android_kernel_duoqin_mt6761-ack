@@ -123,9 +123,40 @@
 		reg = <0 0x10000000 0 0x1000>;
 		#clock-cells = <1>;
 	};
+	thermal-zones {
+		soc-thermal {
+			polling-delay = <200>;
+			polling-delay-passive = <200>;
+			thermal-sensors = <&tc0>;
+
+			trips {
+				soc-critical {
+					temperature = <117000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+		};
+	};
+
+	tc0: thermal-sensor@1100b000 {
+		compatible = "mediatek,mt6761-thermal";
+		reg = <0 0x1100b000 0 0x1000>;
+		interrupts = <GIC_SPI 22 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infracfg CLK_IFR_THERM>;
+		resets = <&infracfg 0>;
+		io-channels = <&auxadc 11>;
+		io-channel-names = "thermal";
+		mediatek,apmixedsys = <&apmixedsys>;
+		nvmem-cells = <&devinfo_segment190>;
+		nvmem-cell-names = "calibration";
+		#thermal-sensor-cells = <0>;
+	};
+
 	infracfg: clock-controller@10001000 {
 		compatible = "mediatek,mt6761-infracfg", "syscon";
 		reg = <0 0x10001000 0 0x1000>;
+		#reset-cells = <1>;
 		#clock-cells = <1>;
 	};
 	/* SPI 83 is also reported as secure FIQ 115. Resolve ownership before probe. */

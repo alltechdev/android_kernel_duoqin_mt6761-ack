@@ -3,6 +3,7 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/tty.h>
+#include <linux/unaligned.h>
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
 
@@ -17,6 +18,7 @@ struct mt6761_hci {
 	struct sk_buff *partial;
 	struct sk_buff_head queue;
 	struct work_struct tx;
+	unsigned int sniff_handle; /* handle + 1 while awaiting a response */
 	const struct mt6761_bt_port *port;
 	enum {
 		MT6761_CLOSED,
@@ -27,11 +29,54 @@ struct mt6761_hci {
 	} state;
 };
 
+/*
+ * F21 returns Command Status instead of Command Complete when it rejects
+ * Sniff Subrating during streaming. Preserve its error and command credits.
+ * H4 has already stripped the packet type and allocated a full event skb.
+ */
+static void mt6761_sniff_response(struct mt6761_hci *bt, struct sk_buff *skb)
+{
+	struct hci_event_hdr *hdr = hci_event_hdr(skb);
+	struct hci_ev_cmd_status *cs;
+	struct hci_ev_cmd_complete *cc;
+	unsigned int pending;
+	u8 credits;
+
+	if (skb->len < sizeof(*hdr) || hdr->plen != skb->len - sizeof(*hdr))
+		return;
+	if (hdr->evt == HCI_EV_CMD_COMPLETE && hdr->plen >= sizeof(*cc)) {
+		cc = (void *)(hdr + 1);
+		if (le16_to_cpu(cc->opcode) == HCI_OP_SNIFF_SUBRATE)
+			WRITE_ONCE(bt->sniff_handle, 0);
+		return;
+	}
+	if (hdr->evt != HCI_EV_CMD_STATUS || hdr->plen != sizeof(*cs))
+		return;
+	cs = (void *)(hdr + 1);
+	if (le16_to_cpu(cs->opcode) != HCI_OP_SNIFF_SUBRATE)
+		return;
+	pending = xchg(&bt->sniff_handle, 0);
+	if (!pending || cs->status != HCI_ERROR_COMMAND_DISALLOWED || skb_tailroom(skb) < 2)
+		return;
+
+	credits = cs->ncmd;
+	skb_put(skb, 2);
+	hdr->evt = HCI_EV_CMD_COMPLETE;
+	hdr->plen = sizeof(*cc) + 3;
+	cc = (void *)(hdr + 1);
+	cc->ncmd = credits;
+	cc->opcode = cpu_to_le16(HCI_OP_SNIFF_SUBRATE);
+	skb->data[5] = HCI_ERROR_COMMAND_DISALLOWED;
+	put_unaligned_le16(pending - 1, skb->data + 6);
+}
+
 static int mt6761_event(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	struct hci_event_hdr *hdr = hci_event_hdr(skb);
 	struct hci_ev_cmd_complete *cc;
 	struct hci_rp_read_local_commands *rp;
+
+	mt6761_sniff_response(hci_get_drvdata(hdev), skb);
 
 	/*
 	 * F21 reports both reads in its supported command bitmap but returns
@@ -108,7 +153,17 @@ static void mt6761_tx(struct work_struct *work)
 	int ret;
 
 	while (READ_ONCE(bt->state) == MT6761_RUNNING && (skb = skb_dequeue(&bt->queue))) {
+		bool sniff = skb->len == 4 + sizeof(struct hci_cp_sniff_subrate) &&
+			     skb->data[0] == HCI_COMMAND_PKT &&
+			     get_unaligned_le16(skb->data + 1) == HCI_OP_SNIFF_SUBRATE &&
+			     skb->data[3] == sizeof(struct hci_cp_sniff_subrate);
+
+		/* RX can run before send returns. HCI serializes commands. */
+		if (sniff)
+			WRITE_ONCE(bt->sniff_handle, get_unaligned_le16(skb->data + 4) + 1);
 		ret = bt->port->send(bt->port->owner, skb->data, skb->len);
+		if (sniff && ret != skb->len)
+			WRITE_ONCE(bt->sniff_handle, 0);
 		if (ret == -EAGAIN) {
 			/* No sequence number assigned. The next ACK wakes the queue. */
 			skb_queue_head(&bt->queue, skb);
@@ -215,6 +270,7 @@ static int mt6761_close(struct hci_dev *hdev)
 	spin_unlock_irq(&bt->queue.lock);
 	mt6761_flush(hdev);
 	ret = bt->port->close(bt->port->owner);
+	WRITE_ONCE(bt->sniff_handle, 0);
 	kfree_skb(bt->partial);
 	bt->partial = NULL;
 	return ret;

@@ -537,10 +537,12 @@ static bool f21_defer_handoff(struct f21_conn *c, bool driver)
 		return true;
 
 	/*
-	 * The channel grant starts a bounded exchange of management frames.
-	 * Keep the host awake until peer activation or join timeout. Both
-	 * paths leave the wait states before returning ownership.
+	 * The grant itself arrives through the same IRQ as management
+	 * frames. Retain ownership from the channel request until peer
+	 * activation or timeout. A grant replaces the initial deadline.
 	 */
+	if (c->join.state == F21_WAIT_CHANNEL)
+		return time_before(jiffies, c->join.deadline);
 	return c->join.granted && c->join.state >= F21_WAIT_AUTH &&
 	       c->join.state <= F21_WAIT_PEER &&
 	       time_before(jiffies, c->join.deadline);
@@ -1074,12 +1076,13 @@ static int f21_connect(struct wiphy *wiphy, struct net_device *dev,
 		goto clear;
 	j->token = ++c->roc_cookie;
 	ret = mt6761_wifi_join_channel(&c->pdma, &c->sequence, j->token, j->link.channel);
-	if (f21_own(c, false)) {
-		f21_stop(c);
-		ret = -EIO;
-	}
-	if (ret)
+	if (ret) {
+		if (f21_own(c, false)) {
+			f21_stop(c);
+			ret = -EIO;
+		}
 		goto clear;
+	}
 	j->state = F21_WAIT_CHANNEL;
 	j->deadline = jiffies + HZ;
 	mod_delayed_work(system_wq, &c->join_timeout, HZ);

@@ -61,15 +61,12 @@ static int mt6357_loaded_voltage(int v, int r)
 	return v + (-5000 * (r + 100) / 1000 + 5) / 10;
 }
 
-static int mt6357_usable_uah(int temp_c, int mohm)
+static struct mt6357_curve mt6357_curve_at(int temp_c)
 {
 	const int *t = mt6357_temperatures;
 	struct mt6357_curve curve;
-	struct mt6357_point a, b;
-	int initial, final, lo, hi, i, point;
+	int i;
 
-	if (mohm <= 0 || mohm > (INT_MAX - MT6357_CUTOFF) / 5)
-		return -ENODATA;
 	if (temp_c < t[0])
 		temp_c = t[0];
 	if (temp_c > t[4])
@@ -79,6 +76,17 @@ static int mt6357_usable_uah(int temp_c, int mohm)
 	curve.lower = i;
 	curve.offset = temp_c - t[i];
 	curve.span = t[i + 1] - t[i];
+	return curve;
+}
+
+static int mt6357_usable_uah(int temp_c, int mohm)
+{
+	struct mt6357_curve curve = mt6357_curve_at(temp_c);
+	struct mt6357_point a, b;
+	int initial, final, lo, hi, i, point;
+
+	if (mohm <= 0 || mohm > (INT_MAX - MT6357_CUTOFF) / 5)
+		return -ENODATA;
 
 	/* First pass uses LK's measured resistance and the board boot current. */
 	initial = mt6357_crossing(&curve, MT6357_CUTOFF + mohm * 5);

@@ -163,6 +163,7 @@ struct mtk_smi {
 
 struct mtk_smi_larb { /* larb: local arbiter */
 	struct mtk_smi			smi;
+	bool				lk_claimed;
 	void __iomem			*base;
 	struct device			*smi_common_dev; /* common or sub-common dev */
 	const struct mtk_smi_larb_gen	*larb_gen;
@@ -710,10 +711,68 @@ static int mt6761_smi_larb_snapshot(struct mtk_smi_larb *larb, u32 *mask,
 	if (!larb->mmu || !larb->bank)
 		return -ENODEV;
 	*mask = READ_ONCE(*larb->mmu);
+	if (!larb->larbid && !larb->lk_claimed && mt6761_lk_active())
+		*mask &= ~BIT(0);
 	for (port = 0; port < mt6761_smi_port_count[larb->larbid]; port++)
 		bank[port] = READ_ONCE(larb->bank[port]);
 	return mt6761_smi_validate_mmu(larb->larbid, *mask, bank);
 }
+
+/*
+ * Called after stopping DSI and resetting both overlays, before DRM can
+ * program any Linux buffer. Hold the larb across the idle check and
+ * translation switch. The requested IOMMU mask always remains intact.
+ */
+int mt6761_smi_claim_display(void)
+{
+	unsigned char bank[MT6761_SMI_POLICY_PORTS];
+	struct platform_device *pdev;
+	struct device_node *np;
+	struct mtk_smi_larb *larb;
+	u32 mask, val;
+	int ret;
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6761-smi-larb");
+	if (!np)
+		return -ENODEV;
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		return -ENODEV;
+	larb = platform_get_drvdata(pdev);
+	if (!larb || larb->larbid || !larb->smi.mt6761) {
+		ret = -ENODEV;
+		goto out;
+	}
+	ret = pm_runtime_resume_and_get(&pdev->dev);
+	if (ret < 0)
+		goto out;
+	mutex_lock(&larb->smi.lock);
+	ret = regmap_read_poll_timeout(larb->smi.regmap, 0, val, !val, 10, 20000);
+	if (ret)
+		goto unlock;
+	if (!larb->mmu || !(READ_ONCE(*larb->mmu) & BIT(0))) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	larb->lk_claimed = true;
+	ret = mt6761_smi_larb_snapshot(larb, &mask, bank);
+	if (!ret)
+		ret = mt6761_smi_config_mmu(larb->smi.regmap, 0, mask, bank);
+	if (!ret)
+		ret = regmap_read(larb->smi.regmap, 0x380, &val);
+	if (!ret && !(val & BIT(0)))
+		ret = -EIO;
+	if (ret)
+		larb->lk_claimed = false;
+unlock:
+	mutex_unlock(&larb->smi.lock);
+	pm_runtime_put(&pdev->dev);
+out:
+	put_device(&pdev->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mt6761_smi_claim_display);
 
 static int mt6761_smi_resume(struct mtk_smi *smi, struct mtk_smi_larb *larb)
 {

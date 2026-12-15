@@ -22,6 +22,7 @@
 #include <linux/property.h>
 #include <linux/pm.h>
 #include <linux/regmap.h>
+#include <soc/mediatek/mt6761-smi.h>
 
 #include "mt6371-bled-seq.h"
 
@@ -562,8 +563,11 @@ static int mt6371_f21_initialize(struct mt6370_priv *priv,
 	ret = mt6371_pmu_lock(priv->dev);
 	if (ret)
 		return ret;
-	/* Keep the initial current off until the panel bridge enables it. */
-	ret = mt6371_bled_initialize_state(priv->regmap, &c, priv->revision, true);
+	/* Leave the bootloader backlight untouched while its scanout is live. */
+	if (mt6761_lk_active())
+		ret = 0;
+	else
+		ret = mt6371_bled_initialize_state(priv->regmap, &c, priv->revision, true);
 	if (ret) {
 		cleanup = regmap_update_bits(priv->regmap, MT6370_REG_BL_EN,
 					    MT6370_BL_EN_MASK, 0);
@@ -691,7 +695,7 @@ static int mt6370_bl_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(priv->bl),
 				     "Failed to register backlight\n");
 
-	ret = backlight_update_status(priv->bl);
+	ret = priv->f21 && mt6761_lk_active() ? 0 : backlight_update_status(priv->bl);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to set initial backlight\n");
 	if (priv->f21) {

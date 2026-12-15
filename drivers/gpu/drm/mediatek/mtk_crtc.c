@@ -13,6 +13,8 @@
 #include <linux/soc/mediatek/mtk-mmsys.h>
 #include <linux/soc/mediatek/mtk-mutex.h>
 
+#include <soc/mediatek/mt6761-smi.h>
+
 #include <asm/barrier.h>
 
 #include <drm/drm_atomic.h>
@@ -29,6 +31,7 @@
 #include "mt6761_scanout.h"
 #include "mtk_crtc.h"
 #include "mtk_ddp_comp.h"
+#include "mtk_disp_drv.h"
 #include "mtk_drm_drv.h"
 #include "mtk_gem.h"
 #include "mtk_plane.h"
@@ -563,6 +566,11 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 		goto err_pm_runtime_put;
 	}
 
+	if (mtk_crtc->f21_scanout && mt6761_lk_active()) {
+		ret = mt6761_dsi_end_splash(mtk_crtc->ddp_comp[9]->dev);
+		if (ret)
+			goto err_mutex_unprepare;
+	}
 	ret = mtk_crtc_ddp_clk_enable(mtk_crtc);
 	if (ret < 0) {
 		DRM_ERROR("Failed to enable component clocks: %d\n", ret);
@@ -572,6 +580,15 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 	if (mtk_crtc->f21_scanout) {
 		struct mtk_ddp_comp **path = mtk_crtc->ddp_comp;
 
+		if (mt6761_lk_active()) {
+			ret = mt6761_smi_claim_display();
+			if (ret) {
+				dev_err(path[0]->dev, "LK display drain failed: %d\n", ret);
+				goto err_clocks;
+			}
+			mt6761_mmsys_disconnect_splash(mtk_crtc->mmsys_dev);
+			mtk_ddp_comp_bgclr_in_off(path[0]);
+		}
 		ret = mt6761_prepare_scanout(path[0]->dev, path[1]->dev, path[2]->dev,
 					       path[3]->dev, width, height, bpc);
 		if (ret)

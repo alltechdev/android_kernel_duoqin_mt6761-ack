@@ -11,6 +11,7 @@
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
+#include <soc/mediatek/mt6761-smi.h>
 
 #include <drm/drm_connector.h>
 #include <drm/drm_mipi_dsi.h>
@@ -117,9 +118,29 @@ static int f21_reset_sequence(struct f21_panel *p)
 	return 0;
 }
 
+/*
+ * LK initializes the panel before drawing the logo. A moving scanline
+ * alone cannot establish that the glass is awake after the bias transfer.
+ * DCS 0x0a bit 4 denotes sleep-out. Ignore reserved and booster bits.
+ */
+static bool f21_can_adopt(struct f21_panel *p)
+{
+	const u8 active = MIPI_DSI_DCS_POWER_MODE_DISPLAY |
+			  MIPI_DSI_DCS_POWER_MODE_NORMAL |
+			  MIPI_DSI_DCS_POWER_MODE_SLEEP;
+	const u8 mask = active | MIPI_DSI_DCS_POWER_MODE_PARTIAL |
+			MIPI_DSI_DCS_POWER_MODE_IDLE;
+	u8 mode = 0;
+	int ret;
+
+	ret = mipi_dsi_dcs_get_power_mode(p->dsi, &mode);
+	return !ret && (mode & mask) == active;
+}
+
 static int f21_prepare(struct drm_panel *panel)
 {
 	struct f21_panel *p = container_of(panel, struct f21_panel, panel);
+	bool adopt = !p->resume && mt6761_lk_active();
 	int ret, cleanup;
 
 	/* Retry a failed rollback before acquiring any new enable counts. */
@@ -135,6 +156,10 @@ static int f21_prepare(struct drm_panel *panel)
 	ret = f21_bias_on(p);
 	if (ret)
 		goto rollback;
+	if (adopt && f21_can_adopt(p)) {
+		p->initialized = true;
+		return 0;
+	}
 	ret = f21_reset_sequence(p);
 	if (ret)
 		goto rollback;

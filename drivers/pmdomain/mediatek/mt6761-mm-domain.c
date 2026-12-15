@@ -4,7 +4,9 @@
  * Copyright (c) 2019 MediaTek Inc.
  * Native adaptation Copyright (c) 2026 alltechdev.
  */
+#include <dt-bindings/clock/mt6761-clk.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
@@ -40,12 +42,165 @@ struct mt6761_mm_domain {
 	bool sub_on;
 	bool provider_registered;
 	bool observed_off;
+	bool lk_bypass;
 	enum mt6761_mm_hw_state state;
 	struct mutex lock;
 	struct generic_pm_domain genpd;
 	struct generic_pm_domain *domains[MT6761_DOMAIN_COUNT];
 	struct genpd_onecell_data data;
 };
+
+/*
+ * LK owns physical OVL0 reads until the first native modeset. The MM
+ * provider is a singleton on F21 and cannot be unbound at runtime.
+ */
+static bool lk_live;
+static struct clk_bulk_data lk_clocks[10];
+static int lk_count;
+
+bool mt6761_lk_active(void)
+{
+	return READ_ONCE(lk_live);
+}
+EXPORT_SYMBOL_GPL(mt6761_lk_active);
+
+void mt6761_lk_release(void)
+{
+	if (!mt6761_lk_active())
+		return;
+	WRITE_ONCE(lk_live, false);
+	clk_bulk_disable_unprepare(lk_count, lk_clocks);
+	clk_bulk_put(lk_count, lk_clocks);
+	lk_count = 0;
+}
+EXPORT_SYMBOL_GPL(mt6761_lk_release);
+
+static int mt6761_lk_vote(struct device_node *node, int index)
+{
+	struct of_phandle_args spec = { .np = node, .args_count = 1, .args = { index } };
+	struct clk *clk;
+
+	if (!node || lk_count >= ARRAY_SIZE(lk_clocks))
+		return -EINVAL;
+	clk = of_clk_get_from_provider(&spec);
+	if (IS_ERR(clk))
+		return PTR_ERR(clk);
+	lk_clocks[lk_count++].clk = clk;
+	return 0;
+}
+
+static int mt6761_lk_pin(void)
+{
+	static const int ids[] = {
+		CLK_MM_DISP_OVL0, CLK_MM_DISP_OVL0_2L, CLK_MM_DISP_RDMA0,
+		CLK_MM_DSI0, CLK_MM_DIG_DSI, CLK_MM_F26M_HRTWT,
+	};
+	struct device_node *node;
+	struct clk *clk;
+	int ret = 0, i;
+
+	node = of_find_compatible_node(NULL, NULL, "mediatek,mt6761-mmsys");
+	for (i = 0; i < ARRAY_SIZE(ids) && !ret; i++)
+		ret = mt6761_lk_vote(node, ids[i]);
+	of_node_put(node);
+	if (ret)
+		goto fail;
+	node = of_find_compatible_node(NULL, NULL, "mediatek,mt6761-mipi-tx");
+	clk = node ? of_clk_get(node, 0) : ERR_PTR(-ENODEV);
+	of_node_put(node);
+	if (IS_ERR(clk)) {
+		ret = PTR_ERR(clk);
+		goto fail;
+	}
+	lk_clocks[lk_count++].clk = clk;
+	node = of_find_compatible_node(NULL, NULL, "mediatek,mt6761-disp-pwm");
+	for (i = 0; i < 2; i++) {
+		clk = node ? of_clk_get(node, i) : ERR_PTR(-ENODEV);
+		if (IS_ERR(clk)) {
+			ret = PTR_ERR(clk);
+			break;
+		}
+		lk_clocks[lk_count++].clk = clk;
+	}
+	of_node_put(node);
+	if (!ret)
+		ret = clk_bulk_prepare_enable(lk_count, lk_clocks);
+	if (!ret) {
+		WRITE_ONCE(lk_live, true);
+		return 0;
+	}
+fail:
+	clk_bulk_put(lk_count, lk_clocks);
+	lk_count = 0;
+	return ret;
+}
+
+static void mt6761_lk_cleanup(void *unused)
+{
+	mt6761_lk_release();
+}
+
+/*
+ * Only retain the F21 bootloader pipeline when the reserved buffers,
+ * live layers, DSI configuration and physical fetches all match.
+ * The caller has verified MM power, bus protection and SMI clocks.
+ */
+static bool mt6761_lk_valid(void)
+{
+	struct device_node *fb;
+	u64 region[2];
+	void __iomem *base;
+	u32 y, next, gates;
+	int i;
+	bool ok;
+
+	if (!of_machine_is_compatible("qin,f21-pro"))
+		return false;
+	fb = of_find_node_by_path("/reserved-memory/mblock-11-framebuffer");
+	if (!fb)
+		return false;
+	ok = of_property_read_bool(fb, "no-map") &&
+	     of_device_is_compatible(fb, "mediatek,framebuffer") &&
+	     of_property_count_u64_elems(fb, "reg") == 2 &&
+	     !of_property_read_u64_array(fb, "reg", region, 2) &&
+	     region[0] == 0x7faa0000 && region[1] == 0x420000;
+	of_node_put(fb);
+	if (!ok)
+		return false;
+	base = ioremap(0x14000000, 0x15000);
+	if (!base)
+		return false;
+	gates = readl(base + 0x100);
+	ok = gates == 0xcf85fa7f &&
+	     readl(base + 0xb02c) == 3 && !readl(base + 0xc02c) &&
+	     readl(base + 0xb020) == 0x028001e0 &&
+	     readl(base + 0xd010) == 0x101 &&
+	     readl(base + 0x14000) == 1 && readl(base + 0x14014) == 1 &&
+	     readl(base + 0x14018) == 0xc && readl(base + 0x1401c) == 0x2c0305a0;
+	if (!ok)
+		goto out;
+	/*
+	 * Only OVL0 is fetching. All MDP, WDMA and fake-engine gates
+	 * are off in the exact gate signature above. Their dormant port
+	 * configuration is not a property of the active scanout.
+	 */
+	for (i = 0; ok && i < 4; i++)
+		ok = !(readl(base + 0x3380 + 4 * i) & BIT(0));
+	for (i = 0; ok && i < 2; i++)
+		ok = readl(base + 0xb030 + i * 32) == 0x21ff &&
+		     readl(base + 0xb038 + i * 32) == 0x028001e0 &&
+		     readl(base + 0xb044 + i * 32) == 1920 &&
+		     readl(base + 0xbf40 + i * 32) == region[0] + i * 1920 * 640;
+	if (ok) {
+		y = readl(base + 0xd0fc);
+		usleep_range(1100, 1300);
+		next = readl(base + 0xd0fc);
+		ok = next != y;
+	}
+out:
+	iounmap(base);
+	return ok;
+}
 
 static int mt6761_mm_basic_on(struct mt6761_mm_domain *mm)
 {
@@ -160,6 +315,8 @@ static int mt6761_mm_power_off(struct generic_pm_domain *genpd)
 	struct mt6761_mm_domain *mm = container_of(genpd, struct mt6761_mm_domain, genpd);
 	int ret, state, cleanup;
 
+	if (mt6761_lk_active())
+		return -EBUSY;
 	mutex_lock(&mm->lock);
 	ret = mt6761_mm_basic_on(mm);
 	if (ret)
@@ -334,12 +491,18 @@ static int mt6761_mm_probe(struct platform_device *pdev)
 		ret = mt6761_mm_sub_on(mm);
 		if (ret)
 			return ret;
+		if (mt6761_lk_valid() && !mt6761_lk_pin()) {
+			ret = devm_add_action_or_reset(dev, mt6761_lk_cleanup, NULL);
+			if (ret)
+				return ret;
+			mm->lk_bypass = true;
+		}
 	}
 	mm->observed_off = !state;
 	mm->state = state ? MT6761_MM_ON : MT6761_MM_OFF;
 	/*
-	 * Display clients need M4U, but M4U must observe a powered-down MM
-	 * domain before replacing the bootloader translation table. Waiting
+	 * Unless the bootloader is using physical addresses, M4U needs
+	 * a power-off before replacing the translation table. Waiting
 	 * for every consumer to bind before allowing the first power-off
 	 * would make the handoff circular. Keep the runtime PM vote checks,
 	 * bus protection and both power acknowledgements in force.
@@ -417,7 +580,7 @@ bool mt6761_mm_dma_ready(struct device *larb)
 
 	mm = container_of(pd, struct mt6761_mm_domain, genpd);
 	mutex_lock(&mm->lock);
-	ready = mm->observed_off && mm->state != MT6761_MM_UNKNOWN;
+	ready = (mm->observed_off || mm->lk_bypass) && mm->state != MT6761_MM_UNKNOWN;
 	mutex_unlock(&mm->lock);
 	return ready;
 }
@@ -431,4 +594,10 @@ static struct platform_driver mt6761_mm_driver = {
 		.of_match_table = mt6761_mm_match,
 	},
 };
-builtin_platform_driver(mt6761_mm_driver);
+
+/* Claim boot clocks after device initcalls and before unused clock cleanup. */
+static int __init mt6761_mm_register(void)
+{
+	return platform_driver_register(&mt6761_mm_driver);
+}
+device_initcall_sync(mt6761_mm_register);

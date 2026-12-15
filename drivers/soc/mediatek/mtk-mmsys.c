@@ -188,6 +188,19 @@ static void mtk_mmsys_update_bits(struct mtk_mmsys *mmsys, u32 offset, u32 mask,
 	writel_relaxed(tmp, mmsys->regs + offset);
 }
 
+/* LK drives OVL0 -> OVL0_2L -> RDMA0, opposite the native cascade. */
+void mt6761_mmsys_disconnect_splash(struct device *dev)
+{
+	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
+
+	if (mmsys->data != &mt6761_mmsys_driver_data)
+		return;
+
+	mtk_mmsys_update_bits(mmsys, MT6761_OVL0_MOUT_EN, BIT(1), 0, NULL);
+	mtk_mmsys_update_bits(mmsys, MT6761_OVL0_2L_MOUT_EN, BIT(0), 0, NULL);
+}
+EXPORT_SYMBOL_GPL(mt6761_mmsys_disconnect_splash);
+
 void mtk_mmsys_ddp_connect(struct device *dev,
 			   enum mtk_ddp_comp_id cur,
 			   enum mtk_ddp_comp_id next)

@@ -2,6 +2,7 @@
 #ifndef __SOC_MEDIATEK_MT6761_SMI_H
 #define __SOC_MEDIATEK_MT6761_SMI_H
 
+#include <linux/errno.h>
 #include <linux/kconfig.h>
 #include <linux/types.h>
 
@@ -10,10 +11,30 @@ struct device;
 /* Never replace the translation table under inherited display DMA. */
 #if IS_ENABLED(CONFIG_MTK_SCPSYS_MT6761)
 bool mt6761_mm_dma_ready(struct device *larb);
+bool mt6761_lk_active(void);
+void mt6761_lk_release(void);
 #else
+static inline bool mt6761_lk_active(void)
+{
+	return false;
+}
+
+static inline void mt6761_lk_release(void)
+{
+}
+
 static inline bool mt6761_mm_dma_ready(struct device *larb)
 {
 	return false;
+}
+#endif
+
+#if IS_REACHABLE(CONFIG_MTK_SMI)
+int mt6761_smi_claim_display(void);
+#else
+static inline int mt6761_smi_claim_display(void)
+{
+	return -ENODEV;
 }
 #endif
 

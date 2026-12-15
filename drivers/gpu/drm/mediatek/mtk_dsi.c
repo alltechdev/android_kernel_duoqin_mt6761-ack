@@ -3,6 +3,7 @@
  * Copyright (c) 2015 MediaTek Inc.
  */
 
+#include <linux/backlight.h>
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/component.h>
@@ -17,6 +18,8 @@
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/units.h>
+
+#include <soc/mediatek/mt6761-smi.h>
 
 #include <video/mipi_display.h>
 #include <video/videomode.h>
@@ -1028,6 +1031,7 @@ static void mtk_dsi_bridge_atomic_enable(struct drm_bridge *bridge,
 		mutex_lock(&dsi->transfer_lock);
 		if (dsi->refcount > 0) {
 			mtk_output_dsi_enable(dsi);
+			mt6761_lk_release();
 			ret = mtk_crtc_video_f21(crtc, dsi->host.dev, true);
 			if (!ret) {
 				dsi->f21_led.route = crtc;
@@ -1115,6 +1119,39 @@ static const struct drm_bridge_funcs mtk_dsi_bridge_funcs = {
 	.mode_valid = mtk_dsi_bridge_mode_valid,
 	.mode_set = mtk_dsi_bridge_mode_set,
 };
+
+int mt6761_dsi_end_splash(struct device *dev)
+{
+	struct mtk_dsi *dsi = dev_get_drvdata(dev);
+	struct backlight_device *bl;
+	u32 status;
+	int ret;
+
+	if (!dsi || dsi->driver_data != &mt6761_dsi_driver_data)
+		return -EINVAL;
+	bl = backlight_device_get_by_name("mt6371_backlight");
+	if (!bl)
+		return -ENODEV;
+	ret = backlight_disable(bl);
+	put_device(&bl->dev);
+	if (ret)
+		return ret;
+	mutex_lock(&dsi->transfer_lock);
+	if (dsi->refcount || dsi->irq_enabled) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (readl(dsi->regs + DSI_MODE_CTRL) & MODE) {
+		mtk_dsi_mask(dsi, DSI_INTSTA, VM_DONE_INT_FLAG, 0);
+		mtk_dsi_stop(dsi);
+		mtk_dsi_set_cmd_mode(dsi);
+	}
+	ret = readl_poll_timeout(dsi->regs + DSI_INTSTA, status,
+				 !(status & DSI_BUSY), 10, 50000);
+out:
+	mutex_unlock(&dsi->transfer_lock);
+	return ret;
+}
 
 void mtk_dsi_ddp_start(struct device *dev)
 {

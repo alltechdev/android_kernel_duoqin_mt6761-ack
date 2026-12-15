@@ -37,6 +37,7 @@
 #define CONN_DOMAIN	BIT(7)
 #define CONN_CHECK_OFF	BIT(8)
 #define CONN_RELEASED	BIT(9)
+#define CONN_GPS_LNA	BIT(14)
 #define CONN_VOLTAGE(i)	BIT(10 + (i))
 
 #ifdef __KERNEL__
@@ -48,6 +49,26 @@ static void consys_detach(void *data)
 static void consys_destroy_child(void *data)
 {
 	of_platform_device_destroy(data, NULL);
+}
+
+/* These LK states belong to the CONSYS parent. An incomplete GPS
+ * mapping must not prevent Wi-Fi or Bluetooth from starting.
+ */
+static void consys_gps_pins(struct mt6761_consys_power *p)
+{
+	struct device *dev = p->res.dev;
+	struct pinctrl *pins = devm_pinctrl_get(dev);
+	struct pinctrl_state *init, *high;
+
+	if (IS_ERR(pins))
+		return;
+	init = pinctrl_lookup_state(pins, "gps_lna_state_init");
+	high = pinctrl_lookup_state(pins, "gps_lna_state_oh");
+	if (IS_ERR(init) || IS_ERR(high))
+		return;
+	p->gps_pins = pins;
+	p->gps_init = init;
+	p->gps_high = high;
 }
 
 static int consys_attach(struct mt6761_consys_power *p)
@@ -111,6 +132,7 @@ int mt6761_consys_power_init(struct platform_device *pdev, struct mt6761_consys_
 	ret = consys_attach(p);
 	if (ret)
 		return ret;
+	consys_gps_pins(p);
 	return devm_pm_runtime_enable(dev);
 }
 #endif
@@ -353,11 +375,41 @@ static int consys_domain_off(struct mt6761_consys_power *p)
 	return 0;
 }
 
+/* F21 4.19 wmt_ctrl_gps_lna_set() selects PIN_STA_DEINIT on stop.
+ * wmt_plat_soc_gps_lna_ctrl() selects init (low, slew-rate 0).
+ * The separate output-low state uses slew-rate 1 on this board.
+ * Hold the supply until the pin has returned to its idle state.
+ */
+int mt6761_consys_gps_lna(struct mt6761_consys_power *p, bool on)
+{
+	int ret;
+
+	if (!on && !(p->held & CONN_GPS_LNA))
+		return 0;
+	if (!p->gps_pins)
+		return -ENODEV;
+	if (on) {
+		if (!p->ready || !p->calibrated || !(p->held & BIT(MT6761_VCN28)))
+			return -EHOSTDOWN;
+		/* A failed pin change can leave a partially applied state. */
+		p->held |= CONN_GPS_LNA;
+		return pinctrl_select_state(p->gps_pins, p->gps_high);
+	}
+	ret = pinctrl_select_state(p->gps_pins, p->gps_init);
+	if (!ret)
+		p->held &= ~CONN_GPS_LNA;
+	return ret;
+}
+
 int mt6761_consys_power_off(struct mt6761_consys_power *p)
 {
 	int ret;
 
+	ret = mt6761_consys_gps_lna(p, false);
+	if (ret)
+		return ret;
 	p->ready = false;
+	p->calibrated = false;
 	if (p->held & CONN_RELEASED) {
 		ret = consys_reset(&p->res, true);
 		if (ret)
@@ -476,7 +528,37 @@ fail:
 
 int mt6761_consys_calibrated(struct mt6761_consys_power *p)
 {
+	int ret;
+
 	if (!p->ready)
 		return -EHOSTDOWN;
-	return consys_rail_off(p, MT6761_VCN28);
+	if (p->calibrated)
+		return 0;
+	ret = consys_rail_off(p, MT6761_VCN28);
+	if (!ret)
+		p->calibrated = true;
+	return ret;
+}
+
+/* F21 WMT_SOC.cfg selects co-clock and the external GPS LNA. The
+ * calibration vote must be gone before GPS can control this supply.
+ * The shared power owner serializes this with link start and stop.
+ */
+int mt6761_consys_gps_supply(struct mt6761_consys_power *p, bool on)
+{
+	int ret, cleanup;
+
+	if (!p->ready || !p->calibrated)
+		return -EHOSTDOWN;
+	if (!on && (p->held & CONN_GPS_LNA))
+		return -EBUSY;
+	if (!on)
+		return consys_rail_off(p, MT6761_VCN28);
+	if (p->held & BIT(MT6761_VCN28))
+		return 0;
+	ret = consys_rail_on(p, MT6761_VCN28, 2800000);
+	if (!ret)
+		return 0;
+	cleanup = consys_rail_off(p, MT6761_VCN28);
+	return cleanup ?: ret;
 }

@@ -10,6 +10,7 @@
 #include <linux/workqueue.h>
 
 #include "mt6761-bt.h"
+#include "mt6761-gps.h"
 #include "mt6761-wmt-wifi.h"
 #include "../mt6761-idc.h"
 #include "mt6761-wifi-fwdl.h"
@@ -56,6 +57,8 @@ struct f21_conn {
 	struct mt6761_wmt_wifi wifi;
 	struct mt6761_wifi_hif *hif;
 	struct mt6761_wifi_pdma pdma;
+	struct mutex gps_rx;
+	struct mt6761_gps *gps;
 	struct mutex power_lock;
 	struct mutex lock;
 	struct wiphy *wiphy;
@@ -103,6 +106,7 @@ struct f21_conn {
 	bool servicing;
 	struct mutex bt_rx;
 	struct mt6761_bt_client bt;
+	bool gps_cleanup;
 	enum mt6761_wifi_ps requested_ps;
 	bool shutdown;
 };
@@ -142,6 +146,13 @@ static void f21_packet(void *data, u8 channel, const u8 *buf, unsigned int len)
 {
 	struct f21_conn *c = data;
 
+	if (channel == MT6761_STP_GPS) {
+		mutex_lock(&c->gps_rx);
+		if (c->gps)
+			mt6761_gps_receive(c->gps, buf, len);
+		mutex_unlock(&c->gps_rx);
+		return;
+	}
 	if (channel == MT6761_STP_BT) {
 		mutex_lock(&c->bt_rx);
 		if (c->bt.context) {
@@ -167,6 +178,10 @@ static void f21_writable(void *data)
 	struct f21_conn *c = data;
 
 	complete(&c->writable);
+	mutex_lock(&c->gps_rx);
+	if (c->gps)
+		mt6761_gps_writable(c->gps);
+	mutex_unlock(&c->gps_rx);
 	mutex_lock(&c->bt_rx);
 	if (c->bt.context)
 		c->bt.writable(c->bt.context);
@@ -179,6 +194,10 @@ static void f21_fault(void *data, int error)
 
 	mt6761_idc_ready(MT6761_IDC_WMT, c, false);
 	mt6761_wmt_wifi_fault(&c->wifi, error);
+	mutex_lock(&c->gps_rx);
+	if (c->gps)
+		mt6761_gps_fault(c->gps, error);
+	mutex_unlock(&c->gps_rx);
 	mutex_lock(&c->bt_rx);
 	if (c->bt.context)
 		c->bt.fault(c->bt.context);
@@ -685,7 +704,8 @@ static int f21_common_release(struct f21_conn *c)
 
 	lockdep_assert_held(&c->lock);
 	/* A live function retains STP until its own off transition. */
-	if (c->wifi.active || (c->wifi.bt_active && !c->shutdown))
+	if (c->wifi.active ||
+	    ((c->wifi.bt_active || c->wifi.gps_active || c->gps_cleanup) && !c->shutdown))
 		return 0;
 	if (c->pdma.armed || c->hif->cookie || c->hif->power)
 		return -EBUSY;
@@ -823,7 +843,7 @@ static int f21_common_acquire(struct f21_conn *c)
 
 	lockdep_assert_held(&c->lock);
 	/* A second function must not reset STP or repeat RF calibration. */
-	if (c->wifi.active || c->wifi.bt_active)
+	if (c->wifi.active || c->wifi.bt_active || c->wifi.gps_active)
 		return c->wifi.calibrated ? 0 : -EHOSTDOWN;
 	if (c->link.port || c->link.transport ||
 	    c->hif->power || c->hif->cookie || c->pdma.armed)
@@ -841,6 +861,136 @@ static int f21_common_acquire(struct f21_conn *c)
 	if (ret)
 		dev_err(dev, "RF calibration failed: %d, unwind %d\n",
 			ret, f21_common_release(c));
+	return ret;
+}
+
+/* The F21 co-clock configuration uses the external GPS amplifier.
+ * Follow 4.19 wmt_func_gps_on/off: VCN28, host LNA, function on;
+ * LNA idle, function off, VCN28 release. Only release the common
+ * transport after the last confirmed function-off.
+ */
+static int f21_gps_release(struct f21_conn *c)
+{
+	struct mt6761_consys_power *p = &c->link.power;
+	int ret;
+
+	lockdep_assert_held(&c->lock);
+	/* A failed stop may leave only the pin or voltage vote held.
+	 * Keep that obligation distinct from firmware function state.
+	 */
+	c->gps_cleanup = true;
+	ret = mt6761_consys_gps_lna(p, false);
+	if (ret)
+		return ret;
+	if (c->wifi.gps_active) {
+		ret = mt6761_wmt_gps_set(&c->wifi, false);
+		if (ret)
+			return ret;
+	}
+	ret = mt6761_consys_gps_supply(p, false);
+	if (ret)
+		return ret;
+	c->gps_cleanup = false;
+	return f21_common_release(c);
+}
+
+static int f21_gps_acquire(struct f21_conn *c)
+{
+	struct mt6761_consys_power *p = &c->link.power;
+	int ret, cleanup;
+
+	lockdep_assert_held(&c->lock);
+	if (c->shutdown)
+		return -ESHUTDOWN;
+	if (c->gps_cleanup) {
+		ret = f21_gps_release(c);
+		if (ret)
+			return ret;
+	}
+	if (c->wifi.gps_active)
+		return -EBUSY;
+	ret = f21_common_acquire(c);
+	if (ret)
+		return ret;
+	ret = mt6761_consys_gps_supply(p, true);
+	if (!ret)
+		ret = mt6761_consys_gps_lna(p, true);
+	if (!ret)
+		ret = mt6761_wmt_gps_set(&c->wifi, true);
+	if (!ret)
+		return 0;
+	cleanup = f21_gps_release(c);
+	if (cleanup)
+		dev_err(p->res.dev, "GPS startup unwind failed: %d\n", cleanup);
+	return ret;
+}
+
+/* Never hold gps_rx while awaiting WMT replies on the same worker. */
+static void f21_gps_detach(struct f21_conn *c)
+{
+	lockdep_assert_held(&c->lock);
+	mutex_lock(&c->gps_rx);
+	if (c->gps && c->shutdown)
+		mt6761_gps_fault(c->gps, -ESHUTDOWN);
+	c->gps = NULL;
+	mutex_unlock(&c->gps_rx);
+}
+
+static int f21_gps_open(void *owner, struct mt6761_gps *gps, u16 *hw, u16 *rom)
+{
+	struct f21_conn *c = owner;
+	int ret;
+
+	mutex_lock(&c->lock);
+	if (c->gps || c->shutdown) {
+		ret = c->shutdown ? -ESHUTDOWN : -EBUSY;
+		goto out;
+	}
+	if (c->gps_cleanup) {
+		ret = f21_gps_release(c);
+		if (ret)
+			goto out;
+	}
+	mutex_lock(&c->gps_rx);
+	c->gps = gps;
+	mutex_unlock(&c->gps_rx);
+	ret = f21_gps_acquire(c);
+	if (ret) {
+		f21_gps_detach(c);
+		goto out;
+	}
+	*hw = c->link.power.bundle.hw;
+	*rom = c->link.power.bundle.rom;
+out:
+	mutex_unlock(&c->lock);
+	return ret;
+}
+
+static int f21_gps_close(void *owner)
+{
+	struct f21_conn *c = owner;
+	int ret = 0;
+
+	mutex_lock(&c->lock);
+	if (c->gps) {
+		f21_gps_detach(c);
+		ret = f21_gps_release(c);
+		if (ret)
+			dev_err(c->link.power.res.dev, "GPS release failed: %d\n", ret);
+	}
+	mutex_unlock(&c->lock);
+	return ret;
+}
+
+static int f21_gps_send(void *owner, const u8 *data, unsigned int len)
+{
+	struct f21_conn *c = owner;
+	int ret = -ESHUTDOWN;
+
+	mutex_lock(&c->lock);
+	if (c->gps && !c->shutdown && c->wifi.gps_active)
+		ret = mt6761_stp_transport_send(c->link.transport, MT6761_STP_GPS, data, len);
+	mutex_unlock(&c->lock);
 	return ret;
 }
 
@@ -2192,6 +2342,7 @@ static int f21_conn_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	mutex_init(&c->power_lock);
 	mutex_init(&c->bt_rx);
+	mutex_init(&c->gps_rx);
 	mutex_init(&c->lock);
 	init_completion(&c->writable);
 	skb_queue_head_init(&c->tx_queue);
@@ -2227,6 +2378,11 @@ static int f21_conn_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, f21_bt_unregister, child);
 	if (ret)
 		return ret;
+	ret = mt6761_gps_register(dev, &(struct mt6761_gps_port) {
+		.owner = c, .open = f21_gps_open, .close = f21_gps_close, .send = f21_gps_send,
+	});
+	if (ret)
+		return dev_err_probe(dev, ret, "GPS port registration failed\n");
 	dev_info(dev, "CONSYS resources ready, waiting for firmware and WLAN demand\n");
 	return 0;
 }
@@ -2239,7 +2395,15 @@ static void f21_conn_shutdown(struct platform_device *pdev)
 	mutex_lock(&c->power_lock);
 	mutex_lock(&c->lock);
 	c->shutdown = true;
+	f21_gps_detach(c);
 	f21_bt_detach(c);
+	if (c->wifi.gps_active) {
+		ret = mt6761_consys_gps_lna(&c->link.power, false);
+		if (!ret)
+			ret = mt6761_wmt_gps_set(&c->wifi, false);
+		if (ret)
+			dev_err(&pdev->dev, "GPS shutdown failed: %d\n", ret);
+	}
 	if (c->wifi.bt_active) {
 		ret = mt6761_wmt_bt_set(&c->wifi, false);
 		if (ret)

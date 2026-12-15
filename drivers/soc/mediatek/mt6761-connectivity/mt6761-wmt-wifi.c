@@ -273,14 +273,12 @@ int mt6761_wmt_wifi_idc(struct mt6761_wmt_wifi *w, const u8 *cmd, unsigned int l
 	return ret;
 }
 
-/*
- * wmt_func_bt_on/off and wmt_core_func_ctrl_cmd. The shared CONNSYS
- * power sequence already holds VCN33_BT. Serialize with calibration and
- * IDC because WMT function replies contain neither a token nor a client ID.
+/* MT6761 wmt_core_func_ctrl_cmd replies have neither a sequence number
+ * nor a client ID. Serialize GPS and Bluetooth with calibration and IDC.
  */
-int mt6761_wmt_bt_set(struct mt6761_wmt_wifi *w, bool on)
+static int wmt_function_set(struct mt6761_wmt_wifi *w, u8 function, bool *active, bool on)
 {
-	const u8 cmd[] = { 1, 6, 2, 0, 0, on };
+	const u8 cmd[] = { 1, 6, 2, 0, function, on };
 	int ret;
 
 	mutex_lock(&w->lifecycle);
@@ -291,18 +289,31 @@ int mt6761_wmt_bt_set(struct mt6761_wmt_wifi *w, bool on)
 	mutex_lock(&w->rx);
 	ret = w->fault;
 	mutex_unlock(&w->rx);
-	if (ret || w->bt_active == on)
+	if (ret || *active == on)
 		goto out;
 	ret = wifi_expect(w, cmd, sizeof(cmd), -1);
 	if (ret == -EREMOTEIO && w->size != 5)
 		ret = -EPROTO;
 	if (!ret)
-		w->bt_active = on;
+		*active = on;
 	else if (ret != -EREMOTEIO && ret != -EAGAIN)
 		mt6761_wmt_wifi_fault(w, ret);
 out:
 	mutex_unlock(&w->lifecycle);
 	return ret;
+}
+
+int mt6761_wmt_bt_set(struct mt6761_wmt_wifi *w, bool on)
+{
+	return wmt_function_set(w, 0, &w->bt_active, on);
+}
+
+/* Function 2 is WMTDRV_TYPE_GPS in the MediaTek 4.19 wmt_exp.h.
+ * The platform owner handles VCN28 and the external LNA separately.
+ */
+int mt6761_wmt_gps_set(struct mt6761_wmt_wifi *w, bool on)
+{
+	return wmt_function_set(w, 2, &w->gps_active, on);
 }
 
 /* On this SoC wmt_func_wifi_on/off invoke the registered AXI probe and
@@ -347,4 +358,5 @@ void mt6761_wmt_wifi_release(struct mt6761_wmt_wifi *w)
 	memzero_explicit(w->event, sizeof(w->event));
 	w->calibrated = false;
 	w->bt_active = false;
+	w->gps_active = false;
 }

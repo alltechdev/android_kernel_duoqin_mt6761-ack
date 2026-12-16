@@ -191,6 +191,10 @@ static int f21_boot_frame(void *ctx, void *dst, size_t capacity, u64 *stamp)
 			if (ret)
 				goto fail;
 		} else {
+			/* The idle deadline covers admission, not capture time.
+			 * Rearm after packing or drop the vote on failure.
+			 */
+			cam->standby_deadline = 0;
 			cancel_delayed_work(&cam->standby_expiry);
 		}
 	}

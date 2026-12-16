@@ -1402,14 +1402,14 @@ static int f21_check(struct f21_camera *cam, unsigned int index,
 		      f21_standby_owner(cam, index);
 
 	if (cam->standby_parent) {
-		/* Consume the hold once, even if receiver startup fails. */
+		/* Keep only the sensor vote provisional until frame validation.
+		 * Receiver shutdown and buffer verification still run every time.
+		 */
 		ret = retain && cam->standby_port == port ? read_id(cam) : -EIO;
-		err = f21_standby_release(cam);
-		if (ret != sensor->id)
-			return ret < 0 ? ret : -ENODEV;
-		dev_dbg(cam->dev, "port=%u reuse seq=%llu release=%d\n", index,
-			cam->frames.sequence, err);
-		return err;
+		if (ret == sensor->id)
+			return 0;
+		f21_standby_release(cam);
+		return ret < 0 ? ret : -ENODEV;
 	}
 	ops.read_id = read_id;
 	port->id = -1;

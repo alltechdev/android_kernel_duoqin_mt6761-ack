@@ -1026,6 +1026,8 @@ static int f21_receive_id(void *ctx)
 			/* Keep a full frame before the first drain observation. */
 			if (i && recover && !drain && cam->active_done && sv.drain_tg)
 				f21_sv_idle_dwell(&sv);
+			else if (!i && sv.warm && recover && !drain && cam->active_done)
+				usleep_range(50000, 50500);
 			else
 				fsleep(50000);
 			if (!i && recover && cam->dest.streaming) {
@@ -1137,7 +1139,11 @@ static int f21_receive_id(void *ctx)
 		if (!ret && manual && rear)
 			cam->frames.settings_error = f21_manual_verify(client, true, &settings);
 		stop = i2c_smbus_write_byte_data(client, reg, 0);
-		fsleep(50000);
+		/* Preserve the full standby interval without tick rounding. */
+		if (!ret && !stop && sv.warm && recover && cam->active_done)
+			usleep_range(50000, 50500);
+		else
+			fsleep(50000);
 		off = i2c_smbus_read_byte_data(client, reg);
 		stopped = !stop && !off;
 		if (f21_rx_sample(cam, base, 8, recover ? &sv : NULL) && !ret)

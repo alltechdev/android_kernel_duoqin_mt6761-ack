@@ -44,11 +44,23 @@ static inline int f21_pack_raw10(bool rear, enum f21_raw10 packing, const u8 *sr
 			u8 *d = dst + x;
 
 			if (packing == F21_RAW10_LE) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+				/* Five-byte groups are unaligned. Never read beyond p[4]. */
+				unsigned int v, high;
+
+				memcpy(&v, p, 4);
+				high = ((v >> 2) & 0xff) | ((v >> 4) & 0xff00) |
+				       ((v >> 6) & 0xff0000) | (unsigned int)p[4] << 24;
+				memcpy(d, &high, 4);
+				d[4] = (v & 3) | ((v >> 8) & 12) |
+				       ((v >> 16) & 48) | ((v >> 24) & 192);
+#else
 				d[0] = p[0] >> 2 | p[1] << 6;
 				d[1] = p[1] >> 4 | p[2] << 4;
 				d[2] = p[2] >> 6 | p[3] << 2;
 				d[3] = p[4];
 				d[4] = (p[0] & 3) | (p[1] & 12) | (p[2] & 48) | (p[3] & 192);
+#endif
 			} else {
 				d[0] = p[0];
 				d[1] = p[1] << 2 | p[2] >> 6;

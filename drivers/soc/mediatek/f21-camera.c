@@ -29,6 +29,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 
 #include "f21-camera-mux.h"
 #include "f21-camera-sv.h"
@@ -83,6 +84,11 @@ struct f21_camera {
 	struct f21_frame_stream frames;
 	struct f21_capture *video;
 	bool removing;
+	bool sleeping;
+	struct delayed_work front_expiry;
+	struct clk *front_parent;
+	u64 front_deadline;
+	int front_release_error;
 	struct mutex lock;
 	struct device *dev;
 	struct regmap *ana;
@@ -755,6 +761,113 @@ static int f21_manual_apply(struct i2c_client *client, bool rear,
 	return ret < 0 ? ret : (ret & 1) ? -EBUSY : 0;
 }
 
+
+/* All ownership transitions run under cam->lock. A parent pointer records
+ * exactly one complete sensor power sequence and the matching TG vote.
+ * The receiver and all its DMA state must still shut down every frame.
+ */
+#define F21_FRONT_IDLE_MS 80U
+
+static bool f21_front_owner(struct f21_camera *cam)
+{
+	struct f21_frame_stream *s = &cam->frames;
+	struct f21_video_route *route = &s->route[1];
+
+	return !cam->removing && !cam->sleeping && cam->video && s->peer &&
+	       s->active && s->reserved && !s->rear && !route->rear &&
+	       route->cam == cam && route->qualified && cam->baseline[1] &&
+	       !cam->fault && !cam->hold_power && !cam->exposed && !cam->retained &&
+	       !cam->dest.attempted && cam->capture && !cam->two_pixels && !cam->targets;
+}
+
+static int f21_front_release(struct f21_camera *cam)
+{
+	struct f21_port *front = &cam->port[1];
+	struct clk *parent = cam->front_parent;
+	unsigned int i;
+	int ret, err;
+
+	if (!parent)
+		return cam->front_release_error;
+	cam->front_parent = NULL;
+	cam->front_deadline = 0;
+	cancel_delayed_work(&cam->front_expiry);
+	/* Never drop a vote on the peer pins, even on an ownership error. */
+	cam->selected = front;
+	ret = f21_release_steps(&f21_front, &f21_ops, cam, ARRAY_SIZE(f21_front.steps));
+	clk_disable_unprepare(front->tg);
+	err = clk_set_parent(front->tg, parent);
+	ret = ret ?: err;
+	for (i = 0; i < ARRAY_SIZE(cam->rails); i++) {
+		err = regulator_is_enabled(cam->rails[i].consumer);
+		if (err && !ret)
+			ret = err < 0 ? err : -EBUSY;
+	}
+	if (ret) {
+		cam->fault = true;
+		cam->front_release_error = ret;
+		dev_err(cam->dev, "front standby cleanup failed: %d\n", ret);
+	}
+	return ret;
+}
+
+static int f21_front_ready(struct f21_camera *cam)
+{
+	struct f21_port *front = &cam->port[1];
+	unsigned long rate;
+	unsigned int i;
+
+	if (!cam->front_parent || !f21_front_owner(cam) || cam->selected != front ||
+	    front->id != f21_front.id || !clk_is_match(clk_get_parent(front->tg), cam->source))
+		return -EIO;
+	rate = clk_get_rate(front->tg);
+	if (rate < 23997600 || rate > 24002400)
+		return -EIO;
+	for (i = 0; i < ARRAY_SIZE(cam->rails); i++)
+		if (regulator_is_enabled(cam->rails[i].consumer) != 1)
+			return -EIO;
+	return i2c_smbus_read_byte_data(front->client, 0xc2) ? -EIO : 0;
+}
+
+/* The ID read selects page zero. Always return to the front stream page. */
+static int f21_front_restart_id(struct f21_camera *cam)
+{
+	struct i2c_client *client = cam->port[1].client;
+	int id, restore;
+
+	if (f21_front_ready(cam))
+		return -EIO;
+	id = f21_read_id(cam);
+	restore = i2c_smbus_write_byte_data(client, 0xfd, 3);
+	if (restore)
+		return restore;
+	if (id != f21_front.id)
+		return id < 0 ? id : -ENODEV;
+	if (i2c_smbus_read_byte_data(client, 0xc2) ||
+	    i2c_smbus_read_byte_data(client, 0x97) != 0x6c ||
+	    i2c_smbus_read_byte_data(client, 0x98) != 0x60)
+		return -EIO;
+	return id;
+}
+
+static void f21_front_expire(struct work_struct *work)
+{
+	struct f21_camera *cam = container_of(to_delayed_work(work), struct f21_camera,
+					      front_expiry);
+
+	guard(mutex)(&cam->lock);
+	/* A previous timer may have waited on the mutex across a new hold. */
+	if (cam->front_parent && ktime_get_ns() >= cam->front_deadline)
+		f21_front_release(cam);
+}
+
+static void f21_front_arm(struct f21_camera *cam)
+{
+	cam->front_deadline = ktime_get_ns() + F21_FRONT_IDLE_MS * NSEC_PER_MSEC;
+	mod_delayed_work(system_wq, &cam->front_expiry,
+			 msecs_to_jiffies(F21_FRONT_IDLE_MS) + 1);
+}
+
 static int f21_receive_id(void *ctx)
 {
 	struct f21_camera *cam = ctx;
@@ -789,7 +902,7 @@ static int f21_receive_id(void *ctx)
 	struct f21_settings settings;
 	bool manual = cam->video && cam->frames.active;
 
-	id = f21_standby_id(ctx);
+	id = cam->front_parent ? f21_front_restart_id(cam) : f21_standby_id(ctx);
 	if (id < 0)
 		return id;
 	/* Do not change the output-off control pass or non-VB2 diagnostics. */
@@ -1278,7 +1391,19 @@ static int f21_check(struct f21_camera *cam, unsigned int index,
 	unsigned long rate;
 	int ret, err, cleanup;
 	unsigned int i;
+	bool retain = index == 1 && read_id == f21_receive_id &&
+		      cam->frames.fast && f21_front_owner(cam);
 
+	if (cam->front_parent) {
+		/* Consume the hold once, even if receiver startup fails. */
+		ret = retain ? read_id(cam) : -EIO;
+		err = f21_front_release(cam);
+		if (ret != f21_front.id)
+			return ret < 0 ? ret : -ENODEV;
+		dev_dbg(cam->dev, "front reuse seq=%llu release=%d\n",
+			cam->frames.sequence, err);
+		return err;
+	}
 	ops.read_id = read_id;
 	port->id = -1;
 	if (cam->fault || cam->retained)
@@ -1316,7 +1441,14 @@ static int f21_check(struct f21_camera *cam, unsigned int index,
 		/* Allow fractional PLL rounding within 100 ppm. */
 		rate = clk_get_rate(port->tg);
 		if (rate >= 23997600 && rate <= 24002400) {
-			ret = f21_identify(sensor, &ops, cam, &cleanup);
+			ret = f21_sequence(sensor, &ops, cam, &cleanup, retain);
+			if (!ret && retain) {
+				/* Provisional until full receiver teardown, double
+				 * verification, scrub and userspace packing succeed.
+				 */
+				cam->front_parent = old;
+				return 0;
+			}
 			if (cleanup)
 				cam->fault = true;
 		} else {
@@ -1832,6 +1964,15 @@ static int f21_route_cycle(struct device *dev, struct f21_camera *cam)
 	unsigned int i;
 	int ret;
 
+	/* Do not exercise the rear selector with a powered front sensor.
+	 * The real front path still programs and verifies the mux in full.
+	 */
+	if (cam->front_parent) {
+		if (!cam->frames.fast || f21_front_ready(cam) ||
+		    (readl(ctl) & (BIT(31) | GENMASK(1, 0))) || readl(sel) == U32_MAX)
+			return -EIO;
+		return 0;
+	}
 	for (i = 0; i < ARRAY_SIZE(cam->rails); i++) {
 		ret = regulator_is_enabled(cam->rails[i].consumer);
 		if (ret)
@@ -2132,6 +2273,7 @@ static void f21_video_stop(void *ctx)
 	guard(mutex)(&cam->lock);
 	/* A stop on the other queue must never release the current owner. */
 	if (cam->frames.rear == route->rear) {
+		f21_front_release(cam);
 		cam->frames.active = false;
 		cam->frames.reserved = false;
 	}
@@ -2144,11 +2286,13 @@ static void f21_camera_remove(struct platform_device *pdev)
 
 	mutex_lock(&cam->lock);
 	cam->removing = true;
+	f21_front_release(cam);
 	video = cam->video;
 	peer = cam->frames.peer;
 	cam->video = NULL;
 	cam->frames.peer = NULL;
 	mutex_unlock(&cam->lock);
+	cancel_delayed_work_sync(&cam->front_expiry);
 	/* STREAMOFF can be waiting for a worker that takes cam->lock. */
 	if (peer)
 		f21_capture_unregister(peer);
@@ -2213,6 +2357,7 @@ static int f21_camera_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	mutex_init(&cam->lock);
+	INIT_DELAYED_WORK(&cam->front_expiry, f21_front_expire);
 	/* Claim the F21 LK SENINF resource before exposing receiver controls. */
 	np = of_find_node_by_path("/kd_camera_hw1@15040000");
 	if (!np)
@@ -2282,11 +2427,43 @@ static const struct of_device_id f21_camera_match[] = {
 	{}
 };
 
+static int f21_camera_suspend(struct device *dev)
+{
+	struct f21_camera *cam = dev_get_drvdata(dev);
+
+	guard(mutex)(&cam->lock);
+	/* An unresolved receiver shutdown still owns the power domain. */
+	if (cam->hold_power)
+		return -EBUSY;
+	if (f21_front_release(cam))
+		return -EIO;
+	cam->sleeping = true;
+	return 0;
+}
+
+static int f21_camera_resume(struct device *dev)
+{
+	struct f21_camera *cam = dev_get_drvdata(dev);
+
+	guard(mutex)(&cam->lock);
+	cam->sleeping = false;
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(f21_camera_pm, f21_camera_suspend, f21_camera_resume);
+
+static void f21_camera_shutdown(struct platform_device *pdev)
+{
+	f21_camera_suspend(&pdev->dev);
+}
+
 static struct platform_driver f21_camera_driver = {
+	.shutdown = f21_camera_shutdown,
 	.probe = f21_camera_probe,
 	.remove = f21_camera_remove,
 	.driver = {
 		.name = "f21-camera",
+		.pm = pm_sleep_ptr(&f21_camera_pm),
 		.suppress_bind_attrs = true,
 		.of_match_table = f21_camera_match,
 	},

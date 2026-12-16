@@ -8,7 +8,8 @@
  * Registration and open are metadata only. A queue reserves the shared
  * controller at VB2 start with a pending request. During the cold control
  * pass the reservation remains held while IMGO and frames.active stay off.
- * Every operation runs under cam->lock and returns with hardware stopped.
+ * Every operation runs under cam->lock and returns with the receiver stopped.
+ * The front sensor alone can remain in standby until the next request.
  */
 static bool f21_boot_owner(const struct f21_video_route *route)
 {
@@ -23,10 +24,15 @@ static int f21_boot_idle(struct f21_camera *cam)
 {
 	unsigned int i;
 
-	if (cam->fault || cam->hold_power || cam->retained || cam->exposed ||
+	if (cam->sleeping || cam->fault || cam->hold_power || cam->retained || cam->exposed ||
 	    cam->frames.fast ||
 	    cam->dest.attempted || !f21_sv_irq_isolated(cam))
 		return -EIO;
+	if (cam->front_parent) {
+		if (cam->front_deadline && ktime_get_ns() >= cam->front_deadline)
+			return f21_front_release(cam);
+		return f21_front_ready(cam);
+	}
 	for (i = 0; i < ARRAY_SIZE(cam->rails); ++i) {
 		int ret = regulator_is_enabled(cam->rails[i].consumer);
 
@@ -44,7 +50,7 @@ static int f21_boot_start(void *ctx)
 	int ret;
 
 	guard(mutex)(&cam->lock);
-	if (cam->removing || !cam->video || !s->peer || route != &s->route[!route->rear])
+	if (cam->sleeping || cam->removing || !cam->video || !s->peer || route != &s->route[!route->rear])
 		return -ENODEV;
 	if (s->reserved || s->active)
 		return -EBUSY;
@@ -115,6 +121,11 @@ static int f21_boot_prepare(void *ctx)
 	guard(mutex)(&cam->lock);
 	if (!f21_boot_owner(route))
 		return -ENODEV;
+	/* A queued worker can acquire the lock after system suspend.
+	 * Fail this queue without latching a permanent hardware fault.
+	 */
+	if (cam->sleeping)
+		return -EBUSY;
 	ret = f21_boot_idle(cam);
 	if (ret)
 		goto fail;
@@ -142,6 +153,7 @@ static int f21_boot_prepare(void *ctx)
 		return 1;
 	ret = -EIO;
 fail:
+	f21_front_release(cam);
 	cam->fault = true;
 	return ret;
 }
@@ -166,6 +178,18 @@ static int f21_boot_frame(void *ctx, void *dst, size_t capacity, u64 *stamp)
 	before = s->sequence;
 	if (!route->qualified && before - s->cold_sequence != 2)
 		return -EBUSY;
+	/* Recheck at admission even if the timer is queued behind this mutex. */
+	if (cam->sleeping)
+		return -EBUSY;
+	if (cam->front_parent) {
+		if (ktime_get_ns() >= cam->front_deadline) {
+			ret = f21_front_release(cam);
+			if (ret)
+				goto fail;
+		} else {
+			cancel_delayed_work(&cam->front_expiry);
+		}
+	}
 	/* Only the three completed captures on this route qualify it. */
 	s->fast = route->qualified;
 	ret = f21_frame_step(cam, &image, stamp);
@@ -184,9 +208,12 @@ static int f21_boot_frame(void *ctx, void *dst, size_t capacity, u64 *stamp)
 	kvfree_sensitive(image, span);
 	if (ret < 0 || (unsigned int)ret != bytes)
 		goto fail;
+	if (cam->front_parent)
+		f21_front_arm(cam);
 	route->qualified = true;
 	return ret;
 fail:
+	f21_front_release(cam);
 	cam->fault = true;
 	*stamp = 0;
 	return ret < 0 ? ret : -EIO;

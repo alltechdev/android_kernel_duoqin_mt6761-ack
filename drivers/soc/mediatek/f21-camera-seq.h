@@ -50,18 +50,38 @@ struct f21_sensor_ops {
 	int (*read_id)(void *ctx);
 };
 
+/* Release exactly the acquired prefix, including all reverse delays. */
+static inline int f21_release_steps(const struct f21_sensor *sensor,
+				    const struct f21_sensor_ops *ops, void *ctx,
+				    unsigned int done)
+{
+	int cleanup = 0;
+
+	while (done) {
+		const struct f21_step *step = &sensor->steps[--done];
+		int err;
+
+		if (step->delay_ms)
+			ops->wait_ms(step->delay_ms);
+		err = ops->set(ctx, step->control, false);
+		if (err && !cleanup)
+			cleanup = err;
+	}
+	return cleanup;
+}
+
 /*
  * Caller serializes both ports because their supplies are shared. A failed
  * enable must leave that step inactive. Preserve cleanup failure separately
  * so even a mismatched ID cannot trigger another probe on uncertain rails.
  */
-static inline int f21_identify(const struct f21_sensor *sensor,
+static inline int f21_sequence(const struct f21_sensor *sensor,
 			       const struct f21_sensor_ops *ops, void *ctx,
-			       int *cleanup)
+			       int *cleanup, bool retain)
 {
 	const struct f21_step *step;
 	unsigned int done = 0;
-	int ret, err;
+	int ret;
 
 	*cleanup = 0;
 	while (done < ARRAY_SIZE(sensor->steps)) {
@@ -79,17 +99,17 @@ static inline int f21_identify(const struct f21_sensor *sensor,
 	if (ret >= 0)
 		ret = ret == sensor->id ? 0 : -ENODEV;
 
+	if (!ret && retain)
+		return 0;
 unwind:
-	/* The stock power-down delay precedes each reverse operation. */
-	while (done) {
-		step = &sensor->steps[--done];
-		if (step->delay_ms)
-			ops->wait_ms(step->delay_ms);
-		err = ops->set(ctx, step->control, false);
-		if (err && !*cleanup)
-			*cleanup = err;
-	}
-
+	*cleanup = f21_release_steps(sensor, ops, ctx, done);
 	return ret ?: *cleanup;
+}
+
+static inline int f21_identify(const struct f21_sensor *sensor,
+			       const struct f21_sensor_ops *ops, void *ctx,
+			       int *cleanup)
+{
+	return f21_sequence(sensor, ops, ctx, cleanup, false);
 }
 #endif

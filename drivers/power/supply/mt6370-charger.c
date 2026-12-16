@@ -5,6 +5,7 @@
  * Author: ChiaEn Wu <chiaen_wu@richtek.com>
  */
 
+#include <linux/alarmtimer.h>
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/delay.h>
@@ -20,15 +21,20 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/property.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
+#include <linux/rtc.h>
+#include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/workqueue.h>
 
 #include "mt6371-boost-seq.h"
 #include "mt6371-charge-ranges.h"
 #include "mt6371-init-seq.h"
+#include "mt6371-temp-seq.h"
 
 #define MT6370_REG_CHG_CTRL1		0x111
 #define MT6370_REG_CHG_CTRL2		0x112
@@ -101,7 +107,18 @@ struct mt6371_initial_config {
 	bool termination, disable_vlgc, fast_unknown_ta;
 };
 
+struct mt6371_temperature_poll {
+	struct alarm alarm;
+	struct work_struct work;
+	struct wakeup_source *ws;
+	spinlock_t lock;
+	bool ready;	/* bc12_transition_lock */
+	bool active, busy, suspended;	/* lock */
+};
+
 struct mt6370_priv {
+	struct mt6371_charge_gate gate;
+	struct mt6371_temperature_poll temp_poll;
 	struct device *dev;
 	struct iio_channel *iio_adcs;
 	struct mutex attach_lock;
@@ -215,6 +232,55 @@ static const struct mt6370_chg_field mt6370_chg_fields[F_MAX] = {
 	MT6370_CHG_FIELD(F_UVP_D_STAT, MT6370_REG_OVPCTRL_STAT, 4, 4),
 };
 
+/* Read the battery thermistor, not the temperature of the charger die. */
+static int mt6371_battery_temp(int *temp)
+{
+	union power_supply_propval value;
+	struct power_supply *battery;
+	int ret;
+
+	battery = power_supply_get_by_name("mt6357-gauge");
+	if (!battery)
+		return -ENODEV;
+	ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_TEMP, &value);
+	power_supply_put(battery);
+	if (ret)
+		return ret;
+	if (value.intval < -400 || value.intval > 600)
+		return -ERANGE;
+	*temp = value.intval;
+	return 0;
+}
+
+static void mt6371_check_temperature(struct mt6370_priv *priv)
+{
+	struct mt6371_charge_gate *gate = &priv->gate;
+	bool resuming, changed;
+	int temp = 0, sample, ret;
+
+	sample = mt6371_battery_temp(&temp);
+	if (sample)
+		dev_err_ratelimited(priv->dev, "Battery temperature unavailable: %d\n", sample);
+
+	guard(mutex)(&priv->boost_lock);
+	ret = mt6371_pmu_lock(priv->dev);
+	if (ret)
+		goto failed;
+
+	resuming = gate->resume;
+	ret = mt6371_apply_temperature(gate, priv->regmap,
+					!sample && !priv->boost_active &&
+					!priv->boost_recover, temp);
+	changed = resuming != gate->resume;
+	mt6371_pmu_unlock(priv->dev);
+	if (changed)
+		power_supply_changed(priv->psy);
+	if (!ret)
+		return;
+failed:
+	dev_err_ratelimited(priv->dev, "Charge temperature guard failed: %d\n", ret);
+}
+
 static inline int mt6370_chg_field_get(struct mt6370_priv *priv,
 				       enum mt6370_chg_reg_field fd,
 				       unsigned int *val)
@@ -266,7 +332,11 @@ static inline int mt6370_chg_field_set(struct mt6370_priv *priv,
 		ret = mt6371_pmu_lock(priv->dev);
 		if (ret)
 			return ret;
-		ret = regmap_field_write(priv->rmap_fields[fd], val);
+		if (fd == F_ICHG && (priv->gate.resume || priv->gate.pending_stop ||
+				     priv->gate.unknown_state))
+			ret = -EBUSY;
+		else
+			ret = regmap_field_write(priv->rmap_fields[fd], val);
 		mt6371_pmu_unlock(priv->dev);
 		return ret;
 	}
@@ -309,6 +379,162 @@ static int mt6370_chg_otg_of_parse_cb(struct device_node *of,
 				  MT6370_OTG_PIN_EN_MASK,
 				  MT6370_OTG_PIN_EN_MASK);
 }
+
+/* The alarm, attach and resume paths share one hold until the last check. */
+static void mt6371_temperature_queue(struct mt6371_temperature_poll *poll)
+{
+	lockdep_assert_held(&poll->lock);
+	if (poll->suspended)
+		pm_system_wakeup();
+	if (!poll->busy) {
+		poll->busy = true;
+		__pm_stay_awake(poll->ws);
+	}
+	queue_work(system_freezable_wq, &poll->work);
+}
+
+static void mt6371_temperature_alarm(struct alarm *alarm, ktime_t now)
+{
+	struct mt6371_temperature_poll *poll = container_of(alarm,
+					struct mt6371_temperature_poll, alarm);
+	unsigned long flags;
+
+	spin_lock_irqsave(&poll->lock, flags);
+	if (poll->active) {
+		alarm_start_relative(alarm, ktime_set(10, 0));
+		mt6371_temperature_queue(poll);
+	}
+	spin_unlock_irqrestore(&poll->lock, flags);
+}
+
+static void mt6371_temperature_work(struct work_struct *work)
+{
+	struct mt6370_priv *priv = container_of(work, struct mt6370_priv, temp_poll.work);
+	struct mt6371_temperature_poll *poll = &priv->temp_poll;
+	unsigned long flags;
+	bool active;
+
+	spin_lock_irqsave(&poll->lock, flags);
+	active = poll->active;
+	spin_unlock_irqrestore(&poll->lock, flags);
+	if (active)
+		mt6371_check_temperature(priv);
+
+	spin_lock_irqsave(&poll->lock, flags);
+	if (!work_pending(work)) {
+		poll->busy = false;
+		__pm_relax(poll->ws);
+	}
+	spin_unlock_irqrestore(&poll->lock, flags);
+}
+
+/* Called with the transition lock, never the attach or PMU lock. */
+static void mt6371_temperature_online(struct mt6370_priv *priv, bool online)
+{
+	struct mt6371_temperature_poll *poll = &priv->temp_poll;
+	unsigned long flags;
+
+	lockdep_assert_held(&priv->bc12_transition_lock);
+	if (!poll->ready)
+		return;
+
+	spin_lock_irqsave(&poll->lock, flags);
+	poll->active = online;
+	if (online) {
+		alarm_start_relative(&poll->alarm, ktime_set(10, 0));
+		mt6371_temperature_queue(poll);
+	}
+	spin_unlock_irqrestore(&poll->lock, flags);
+	if (online)
+		return;
+
+	/* No new requests once inactive. Drain both producers before release. */
+	alarm_cancel(&poll->alarm);
+	cancel_work_sync(&poll->work);
+	spin_lock_irqsave(&poll->lock, flags);
+	if (poll->busy) {
+		poll->busy = false;
+		__pm_relax(poll->ws);
+	}
+	spin_unlock_irqrestore(&poll->lock, flags);
+}
+
+static void mt6371_temperature_cleanup(void *data)
+{
+	struct mt6370_priv *priv = data;
+	struct mt6371_temperature_poll *poll = &priv->temp_poll;
+
+	mutex_lock(&priv->bc12_transition_lock);
+	mt6371_temperature_online(priv, false);
+	poll->ready = false;
+	mutex_unlock(&priv->bc12_transition_lock);
+	wakeup_source_unregister(poll->ws);
+}
+
+/* Install after registering the supply so teardown runs before its release. */
+static int mt6371_temperature_init(struct mt6370_priv *priv)
+{
+	struct mt6371_temperature_poll *poll = &priv->temp_poll;
+
+	if (!priv->mt6371)
+		return 0;
+	spin_lock_init(&poll->lock);
+	INIT_WORK(&poll->work, mt6371_temperature_work);
+	alarm_init(&poll->alarm, ALARM_BOOTTIME, mt6371_temperature_alarm);
+	poll->ws = wakeup_source_register(priv->dev, "mt6371-temperature");
+	if (IS_ENABLED(CONFIG_PM_SLEEP) && !poll->ws)
+		return -ENOMEM;
+
+	mutex_lock(&priv->bc12_transition_lock);
+	poll->ready = true;
+	/* Reconcile an ONLINE callback during supply registration. */
+	if (priv->attach)
+		mt6371_temperature_online(priv, true);
+	mutex_unlock(&priv->bc12_transition_lock);
+	return devm_add_action_or_reset(priv->dev, mt6371_temperature_cleanup, priv);
+}
+
+static int mt6371_temperature_suspend(struct device *dev)
+{
+	struct mt6370_priv *priv = dev_get_drvdata(dev);
+	struct mt6371_temperature_poll *poll = &priv->temp_poll;
+	struct rtc_device *rtc;
+	unsigned long flags;
+	bool wake;
+	int ret = 0;
+
+	if (!priv->mt6371)
+		return 0;
+	rtc = alarmtimer_get_rtcdev();
+	wake = rtc && rtc->dev.parent && test_bit(RTC_FEATURE_ALARM, rtc->features) &&
+	       device_may_wakeup(rtc->dev.parent);
+	spin_lock_irqsave(&poll->lock, flags);
+	if (poll->active && (poll->busy || !wake))
+		ret = -EBUSY;
+	else
+		poll->suspended = true;
+	spin_unlock_irqrestore(&poll->lock, flags);
+	return ret;
+}
+
+static int mt6371_temperature_resume(struct device *dev)
+{
+	struct mt6370_priv *priv = dev_get_drvdata(dev);
+	struct mt6371_temperature_poll *poll = &priv->temp_poll;
+	unsigned long flags;
+
+	if (!priv->mt6371)
+		return 0;
+	spin_lock_irqsave(&poll->lock, flags);
+	poll->suspended = false;
+	if (poll->active)
+		mt6371_temperature_queue(poll);
+	spin_unlock_irqrestore(&poll->lock, flags);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mt6371_temperature_pm, mt6371_temperature_suspend,
+				mt6371_temperature_resume);
 
 /* Fitted F21 bc12_sel1: MT6357 owns analog detection and the shared PHY. */
 static void mt6371_chg_bc12_retry(struct work_struct *work)
@@ -385,6 +611,7 @@ static int mt6371_chg_set_online(struct mt6370_priv *priv, bool online)
 	priv->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 	priv->psy_desc.type = POWER_SUPPLY_TYPE_UNKNOWN;
 	mutex_unlock(&priv->attach_lock);
+	mt6371_temperature_online(priv, online);
 	/* Consumers must see UNKNOWN before this generation starts analog work. */
 	power_supply_changed(priv->psy);
 	if (online) {
@@ -1403,6 +1630,9 @@ static int mt6370_chg_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to init psy\n");
 
+	ret = mt6371_temperature_init(priv);
+	if (ret)
+		return ret;
 	ret = mt6370_chg_init_irq(priv);
 	if (ret)
 		return ret;
@@ -1432,6 +1662,8 @@ static void mt6370_chg_remove(struct platform_device *pdev)
 	priv->attach = 0;
 	priv->attach_generation++;
 	mutex_unlock(&priv->attach_lock);
+	if (priv->mt6371)
+		mt6371_temperature_online(priv, false);
 	cancel_delayed_work_sync(&priv->bc12_retry);
 	cancel_work_sync(&priv->bc12_work);
 	if (priv->bc12_source) {
@@ -1454,6 +1686,7 @@ static struct platform_driver mt6370_chg_driver = {
 	.remove = mt6370_chg_remove,
 	.driver = {
 		.name = "mt6370-charger",
+		.pm = pm_sleep_ptr(&mt6371_temperature_pm),
 		.of_match_table = mt6370_chg_of_match,
 	},
 };

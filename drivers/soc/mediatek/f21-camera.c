@@ -1023,7 +1023,11 @@ static int f21_receive_id(void *ctx)
 			f21_sv_snapshot(cam, "vf-retry", err);
 		}
 		for (i = 0; !err && i < 2; i++) {
-			fsleep(50000);
+			/* Keep a full frame before the first drain observation. */
+			if (i && recover && !drain && cam->active_done && sv.drain_tg)
+				f21_sv_idle_dwell(&sv);
+			else
+				fsleep(50000);
 			if (!i && recover && cam->dest.streaming) {
 				u32 fbc = readl(cam->sv + 0x1c);
 
@@ -1073,7 +1077,11 @@ static int f21_receive_id(void *ctx)
 			f21_sv_snapshot(cam, "mode", err);
 		}
 		for (i = 0; !err && i < 2; i++) {
-			fsleep(50000);
+			/* IMGO is disabled, with four quiet LARB samples. */
+			if (recover && !drain && cam->active_done)
+				f21_sv_idle_dwell(&sv);
+			else
+				fsleep(50000);
 			if (f21_sv_observe(cam) ||
 			    !(recover ? f21_sv_capture_state(&sv, &cam->dest, F21_SV_STOPPED) :
 			      f21_sv_output_off(cam->sv, false)) ||
@@ -1134,7 +1142,11 @@ static int f21_receive_id(void *ctx)
 		stopped = !stop && !off;
 		if (f21_rx_sample(cam, base, 8, recover ? &sv : NULL) && !ret)
 			ret = -EIO;
-		fsleep(50000);
+		/* Sample 8 verified standby after the full sensor wait. */
+		if (!ret && stopped && recover && cam->active_done)
+			f21_sv_idle_dwell(&sv);
+		else
+			fsleep(50000);
 		if (f21_rx_sample(cam, base, 9, recover ? &sv : NULL) && !ret)
 			ret = -EIO;
 		writel(U32_MAX, base + 0xa14);

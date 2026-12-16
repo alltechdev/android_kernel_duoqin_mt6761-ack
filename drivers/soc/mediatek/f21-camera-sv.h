@@ -279,7 +279,7 @@ static inline int f21_sv_reset_pulse(void __iomem *ctl, u32 *ack)
 
 /* Only shorten repeat samples of an already idle timing generator.
  * A cold session still qualifies both slots with the full dwell time.
- * Streaming, VF drain and sensor standby keep their frame-length waits.
+ * Keep a full frame before sampling VF drain and sensor standby.
  */
 static inline void f21_sv_idle_dwell(const struct f21_sv *sv)
 {

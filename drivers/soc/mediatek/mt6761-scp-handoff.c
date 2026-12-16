@@ -23,6 +23,7 @@
 #include <linux/devm-helpers.h>
 #include <linux/interrupt.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/soc/mediatek/mtk_sip_svc.h>
 #include <linux/workqueue.h>
 #include <linux/hex.h>
@@ -88,6 +89,7 @@ struct cm4 {
 	void __iomem *cfg;
 	struct work_struct calibrated;
 	struct device *dev;
+	struct wakeup_source *ps_wake;
 	struct clk *boot_clk;
 	int irq;
 	bool ready;
@@ -612,8 +614,12 @@ static void cm4_sample(struct cm4 *scp, const struct cm4_notice *n, const u32 *r
 	scan.value[0] = record[3];
 	if (index)
 		scan.value[1] = record[4];
-	if (iio_push_to_buffers_with_ts(indio, &scan, sizeof(scan), time))
+	if (iio_push_to_buffers_with_ts(indio, &scan, sizeof(scan), time)) {
 		dev_warn_ratelimited(scp->dev, "sensor %d buffer full\n", index);
+	} else if (index == 1) {
+		/* Bridge proximity delivery to the Android wake-up sensor lock. */
+		__pm_wakeup_event(scp->ps_wake, 100);
+	}
 out:
 	mutex_unlock(&scp->stream_lock[index]);
 }
@@ -835,6 +841,11 @@ static void cm4_calibrated(struct work_struct *work)
 	pr_info("MT6761 SCP: boot clock released after READY\n");
 }
 
+static void cm4_unregister_wake(void *data)
+{
+	wakeup_source_unregister(data);
+}
+
 static int cm4_start(struct platform_device *pdev, void __iomem *tcm,
 		     void __iomem *cfg, u32 shared, struct clk *clk)
 {
@@ -846,6 +857,12 @@ static int cm4_start(struct platform_device *pdev, void __iomem *tcm,
 		return -ENOMEM;
 	scp->dev = &pdev->dev;
 	scp->boot_clk = clk;
+	scp->ps_wake = wakeup_source_register(scp->dev, "mt6761-proximity");
+	if (!scp->ps_wake)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(scp->dev, cm4_unregister_wake, scp->ps_wake);
+	if (ret)
+		return ret;
 	ret = devm_work_autocancel(&pdev->dev, &scp->calibrated, cm4_calibrated);
 	if (ret)
 		return ret;

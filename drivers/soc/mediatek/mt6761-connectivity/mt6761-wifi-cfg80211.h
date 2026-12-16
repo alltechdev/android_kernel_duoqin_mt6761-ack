@@ -24,6 +24,22 @@ static void f21_reg_notify(struct wiphy *wiphy, struct regulatory_request *req);
 static struct wiphy *f21_phy_register(struct device *dev, const u8 *addr,
 				      struct f21_conn *conn, const struct cfg80211_ops *ops)
 {
+	static const struct ieee80211_txrx_stypes mgmt[NUM_NL80211_IFTYPES] = {
+		[NL80211_IFTYPE_AP] = {
+			.rx = BIT(IEEE80211_STYPE_ASSOC_REQ >> 4) |
+			      BIT(IEEE80211_STYPE_REASSOC_REQ >> 4) |
+			      BIT(IEEE80211_STYPE_DISASSOC >> 4) |
+			      BIT(IEEE80211_STYPE_AUTH >> 4) |
+			      BIT(IEEE80211_STYPE_DEAUTH >> 4),
+			.tx = BIT(IEEE80211_STYPE_ASSOC_RESP >> 4) |
+			      BIT(IEEE80211_STYPE_REASSOC_RESP >> 4) |
+			      BIT(IEEE80211_STYPE_PROBE_RESP >> 4) |
+			      BIT(IEEE80211_STYPE_DISASSOC >> 4) |
+			      BIT(IEEE80211_STYPE_AUTH >> 4) |
+			      BIT(IEEE80211_STYPE_DEAUTH >> 4) |
+			      BIT(IEEE80211_STYPE_ACTION >> 4),
+		},
+	};
 	static const u32 ciphers[] = { WLAN_CIPHER_SUITE_CCMP };
 	static const int rates[] = { 10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540 };
 	struct f21_phy *phy;
@@ -54,6 +70,7 @@ static struct wiphy *f21_phy_register(struct device *dev, const u8 *addr,
 	phy->band.n_channels = ARRAY_SIZE(phy->channels);
 	phy->band.bitrates = phy->rates;
 	phy->band.n_bitrates = ARRAY_SIZE(phy->rates);
+	wiphy->mgmt_stypes = mgmt;
 	wiphy->cipher_suites = ciphers;
 	wiphy->n_cipher_suites = ARRAY_SIZE(ciphers);
 	wiphy->reg_notifier = f21_reg_notify;

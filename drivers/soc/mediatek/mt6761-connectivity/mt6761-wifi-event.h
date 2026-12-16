@@ -101,6 +101,9 @@ static inline int mt6761_wifi_mgmt_done(const struct mt6761_wifi_event *event,
 #define MT6761_CH_JOIN 0
 #define MT6761_CH_ROC 1
 #define MT6761_JOIN_MS 4000
+/* gen4m include/nic/{wlan_def,p2p}.h, mgmt/p2p_role_state.c */
+#define MT6761_CH_GO_START_BSS 3
+#define MT6761_SAP_MS 5000
 
 static inline int mt6761_wifi_channel_grant(const struct mt6761_wifi_event *event,
 					    u8 token, u8 channel, u32 requested, u8 type)

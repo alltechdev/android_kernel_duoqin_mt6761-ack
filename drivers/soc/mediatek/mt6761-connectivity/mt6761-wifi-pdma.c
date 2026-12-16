@@ -397,6 +397,14 @@ int mt6761_wifi_pdma_ethernet(struct mt6761_wifi_pdma *p, u16 token,
 	tx[6] = peer->tid << 5;
 	tx[7] = peer->own_mac << 2;
 	put_unaligned_le16((30 << 11) | (peer->protected_frame ? BIT(1) : 0), tx + 12);
+	/* gen4m nicTxDescCompose uses BMC and no-ACK on multicast.
+	 * Only the exclusive SAP role uses broadcast WTBL 2. Station
+	 * multicast still travels to its unicast AP on WTBL 3.
+	 */
+	if (peer->wlan_idx == 2 && (frame[0] & 1)) {
+		tx[9] |= BIT(2);
+		tx[12] |= BIT(0);
+	}
 	put_unaligned_le16(token | BIT(15), tx + 32);
 	put_unaligned_le32(lower_32_bits(payload), tx + 40);
 	put_unaligned_le16(len | (upper_32_bits(payload) << 12) | BIT(15), tx + 44);

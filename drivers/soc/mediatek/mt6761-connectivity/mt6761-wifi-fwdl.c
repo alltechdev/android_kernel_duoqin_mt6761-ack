@@ -150,7 +150,7 @@ static int n9_caps(struct mt6761_wifi_caps *caps, const struct mt6761_wifi_event
 	struct mt6761_wifi_caps next = {};
 	const u8 *p = msg->payload;
 	u32 left = msg->len;
-	bool have_addr = false;
+	bool have_addr = false, have_mac_cap = false;
 	u16 count;
 
 	if (left < 4)
@@ -199,12 +199,22 @@ static int n9_caps(struct mt6761_wifi_caps *caps, const struct mt6761_wifi_event
 			next.bandwidth = p[3];
 			next.nss = p[4];
 			break;
+		case 9: /* TAG_CAP_MAC_CAP, gen4m nicCfgChipCapMacCap */
+			if (have_mac_cap || len < 4)
+				return -EBADMSG;
+			have_mac_cap = true;
+			if (p[2] && p[2] <= 32)
+				next.default_wtbl = p[2] - 1;
+			break;
 		}
 		p += len;
 		left -= len;
 	}
 	if (!next.product || !next.nss || left)
 		return -EBADMSG;
+	/* gen4m common/wlan_lib.c uses WTBL_SIZE - 1 before MAC capability. */
+	if (!have_mac_cap)
+		next.default_wtbl = 31;
 	next.valid = true;
 	*caps = next;
 	return 0;
@@ -315,6 +325,14 @@ static void n9_header(u8 *cmd, u16 bytes, u8 id, bool set, u8 seq)
 	cmd[39] = seq;
 }
 
+#include "mt6761-wifi-ap-beacon.h"
+#include "mt6761-ap-peer-n9.h"
+
+int mt6761_wifi_peer_submit(void *ctx, u8 *seq, u8 cid, const u8 *body, u16 len)
+{
+	return mt6761_ap_peer_n9(ctx, seq, cid, body, len);
+}
+
 /*
  * wlanLoadManufactureData selects the unfragmented CMD_NVRAM_SETTING
  * on F21. This set command has no firmware acknowledgment.
@@ -355,7 +373,8 @@ static int channel_request(struct mt6761_wifi_pdma *p, u8 *seq, u8 token,
 	u8 *req = cmd + N9_HEADER;
 	int ret;
 
-	if (!p || !seq || channel > 13 || !!channel != !!duration || duration > 4000)
+	if (!p || !seq || channel > 13 || !!channel != !!duration ||
+	    duration > (type == MT6761_CH_GO_START_BSS ? MT6761_SAP_MS : MT6761_JOIN_MS))
 		return -EINVAL;
 	if (!p->running || !p->caps.valid)
 		return -EHOSTDOWN;
@@ -378,6 +397,11 @@ static int channel_request(struct mt6761_wifi_pdma *p, u8 *seq, u8 token,
 int mt6761_wifi_roc(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel, u32 duration)
 {
 	return channel_request(p, seq, token, channel, duration, MT6761_CH_ROC);
+}
+
+int mt6761_wifi_sap_channel(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel)
+{
+	return channel_request(p, seq, token, channel, MT6761_SAP_MS, MT6761_CH_GO_START_BSS);
 }
 
 int mt6761_wifi_join_channel(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel)
@@ -522,10 +546,14 @@ int mt6761_wifi_domain(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *alpha2,
  * mgmt/cnm.c cnmGetBssInfoAndInit and mgmt/privacy.c secPrivacySeekForBcEntry
  * at 9e222acca6c03c28372ff303dbb2b50cb412dbe5. First AIS uses BSS 0,
  * own MAC 1 (0 reserved for MBSS) and broadcast WTBL 2 (0/1 for BIP).
+ * In the exclusive wlan0 SAP role, gen4m os/linux/gl_cfg80211.c
+ * mtk_cfg_change_iface releases AIS before initializing the P2P role.
+ * Reuse the first free BSS, MAC and BMC slots. Both activate and
+ * deactivate carry the same ENUM_NETWORK_TYPE (AIS=0, P2P=1).
  * CMD_BSS_ACTIVATE_CTRL is a set command without a firmware response.
  */
-int mt6761_wifi_station_bss(struct mt6761_wifi_pdma *p, u8 *seq,
-			    const u8 *addr, bool active)
+int mt6761_wifi_set_bss_active(struct mt6761_wifi_pdma *p, u8 *seq,
+			       const u8 *addr, bool active, bool sap)
 {
 	u8 cmd[N9_HEADER + 12] = {};
 	u8 *bss = cmd + N9_HEADER;
@@ -537,10 +565,72 @@ int mt6761_wifi_station_bss(struct mt6761_wifi_pdma *p, u8 *seq,
 		return -EHOSTDOWN;
 	n9_header(cmd, sizeof(cmd), 0x11, true, *seq + 1);
 	bss[1] = active;
+	bss[2] = sap;
 	bss[3] = 1;
 	if (active)
 		memcpy(bss + 4, addr, 6);
 	bss[10] = 2;
+	ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
+	if (!ret)
+		*seq = cmd[39];
+	return ret;
+}
+
+/*
+ * MediaTek gen4m nic/nic.c nicUpdateBss, mgmt/rlm.c rlmFillSyncCmdParam,
+ * mgmt/p2p_func.c p2pFuncStartGO and mgmt/p2p_role_fsm.c at kernel-f21
+ * 9e222acca6c03c28372ff303dbb2b50cb412dbe5. The AP has no upstream STA
+ * record. Its media state follows the first client join and last leave.
+ * Submit after the channel grant and before the beacon and PM creation.
+ */
+int mt6761_wifi_sap_info(struct mt6761_wifi_pdma *p, u8 *seq,
+			 const struct mt6761_sap_bss *sap)
+{
+	u8 cmd[N9_HEADER + 116] = {};
+	u8 *bss = cmd + N9_HEADER;
+	u8 *rlm = bss + 68;
+	struct mt6761_wifi_rates rates;
+	int ret;
+
+	if (!p || !seq || !sap || !sap->local || !mt6761_wifi_unicast(sap->local) ||
+	    !sap->ssid || !sap->ssid_len || sap->ssid_len > 32 ||
+	    !sap->channel || sap->channel > 13)
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	ret = mt6761_wifi_rates_parse(sap->ies, sap->ies_len, &rates);
+	if (ret)
+		return ret;
+	if (!rates.basic)
+		return -EINVAL;
+
+	bss[1] = !sap->clients; /* MEDIA_STATE_DISCONNECTED */
+	bss[2] = 2; /* OP_MODE_ACCESS_POINT */
+	bss[3] = sap->ssid_len;
+	memcpy(bss + 4, sap->ssid, sap->ssid_len);
+	memcpy(bss + 36, sap->local, 6);
+	bss[42] = sap->qbss;
+	put_unaligned_le16(rates.supported, bss + 44);
+	put_unaligned_le16(rates.basic, bss + 46);
+	bss[48] = 0xfe; /* STA_REC_INDEX_NOT_FOUND */
+	put_unaligned_le16(rates.fixed, bss + 50);
+	bss[52] = !!(rates.phy & 2);
+	bss[53] = 7; /* AUTH_MODE_WPA2_PSK */
+	bss[54] = 6; /* ENUM_ENCRYPTION3_ENABLED */
+	bss[55] = rates.phy;
+	bss[57] = 1; /* ucIsApMode */
+	bss[58] = 2; /* BMC WTBL */
+	bss[90] = 4; /* ENUM_BAND_AUTO */
+	bss[93] = 1; /* single spatial stream */
+	rlm[1] = 1; /* BAND_2G4 */
+	rlm[2] = sap->channel;
+	rlm[4] = sap->erp_protection;
+	rlm[13] = sap->short_preamble;
+	rlm[14] = sap->short_slot;
+	put_unaligned_le16(rates.basic, rlm + 18);
+	rlm[20] = 1;
+	rlm[21] = 1;
+	n9_header(cmd, sizeof(cmd), 0x12, true, *seq + 1);
 	ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
 	if (!ret)
 		*seq = cmd[39];
@@ -676,6 +766,78 @@ static int submit_join(struct mt6761_wifi_pdma *p, u8 *tx, size_t len)
 	ret = mt6761_wifi_pdma_command(p, false, tx, len);
 	if (!ret)
 		p->management_sn = sn;
+	return ret;
+}
+
+/*
+ * gen4m mgmt/p2p_func.c p2pFuncTxMgmtFrame and nic/nic_tx.c
+ * nicTxGetWlanIdx at kernel-f21 9e222acca6c03c28372ff303dbb2b50cb412dbe5.
+ * Use the unassociated WTBL slot until a peer record has been submitted.
+ * PID zero suppresses the TX completion request for no-wait frames.
+ */
+int mt6761_wifi_sap_tx(struct mt6761_wifi_pdma *p, u8 pid, u8 peer_wtbl,
+		       const u8 *local, const u8 *frame, size_t len, u16 rate, bool no_ack)
+{
+	static const u8 broadcast[] = { 255, 255, 255, 255, 255, 255 };
+	u8 *tx, subtype, retries;
+	int ret;
+	bool group;
+
+	if (!p || !local || !frame || len < 26 || len > 2352 || pid > 127 ||
+	    !mt6761_wifi_unicast(local) || !memcmp(frame + 4, local, 6) ||
+	    memcmp(frame + 10, local, 6) || memcmp(frame + 16, local, 6) ||
+	    (frame[0] & 0xf) || frame[1] || (frame[22] & 0xf))
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	if (p->caps.default_wtbl < 4 || p->caps.default_wtbl > 31 ||
+	    (peer_wtbl && (peer_wtbl < 3 || peer_wtbl >= p->caps.default_wtbl)))
+		return -ERANGE;
+
+	group = !memcmp(frame + 4, broadcast, 6);
+	subtype = frame[0] >> 4;
+	if (group ? (peer_wtbl || (subtype != 10 && subtype != 12)) :
+	    !mt6761_wifi_unicast(frame + 4))
+		return -EINVAL;
+	switch (subtype) {
+	case 1: /* Association response */
+	case 3: /* Reassociation response */
+		if (len < 30 || (!peer_wtbl && !get_unaligned_le16(frame + 26)))
+			return -EINVAL;
+		break;
+	case 5: /* Probe response */
+		if (len < 36)
+			return -EINVAL;
+		break;
+	case 11: /* Open System authentication response */
+		if (len < 30 || get_unaligned_le16(frame + 24) ||
+		    get_unaligned_le16(frame + 26) != 2)
+			return -EINVAL;
+		break;
+	case 10: /* Disassociation */
+	case 12: /* Deauthentication */
+	case 13: /* Action */
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	tx = kzalloc(32 + len, GFP_KERNEL);
+	if (!tx)
+		return -ENOMEM;
+	join_header(tx, 32 + len, subtype, pid, rate, local, frame + 4);
+	tx[4] = peer_wtbl ? peer_wtbl : p->caps.default_wtbl;
+	tx[9] = group ? BIT(2) : 0;
+	retries = subtype == 5 ? 6 : 30;
+	if (group || no_ack)
+		put_unaligned_le16(BIT(11) | BIT(4) | BIT(0), tx + 12);
+	else
+		put_unaligned_le16((retries << 11) | BIT(4), tx + 12);
+	if (!pid)
+		tx[21] = 0;
+	memcpy(tx + 32, frame, len);
+	ret = submit_join(p, tx, 32 + len);
+	kfree(tx);
 	return ret;
 }
 

@@ -31,13 +31,35 @@ int mt6761_wifi_domain(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *alpha2,
 
 /* Channel 0 releases the outstanding firmware privilege. */
 int mt6761_wifi_roc(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel, u32 duration);
+int mt6761_wifi_peer_submit(void *ctx, u8 *seq, u8 cid, const u8 *body, u16 len);
+int mt6761_wifi_sap_tx(struct mt6761_wifi_pdma *p, u8 pid, u8 peer_wtbl,
+		       const u8 *local, const u8 *frame, size_t len, u16 rate, bool no_ack);
+int mt6761_wifi_sap_channel(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel);
 int mt6761_wifi_join_channel(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel);
 
-/* Queue the first AIS BSS while holding AXI ownership and the transport lock. */
 int mt6761_wifi_station_ccmp(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *ap,
 			      bool pairwise, u8 index, const u8 *key, size_t len);
-int mt6761_wifi_station_bss(struct mt6761_wifi_pdma *p, u8 *seq,
-			    const u8 *addr, bool active);
+/* 2.4 GHz legacy WPA2 Personal SAP on BSS 0. Inputs borrowed for submission. */
+struct mt6761_sap_bss {
+	const u8 *local;
+	const u8 *ssid;
+	const u8 *ies;
+	size_t ies_len;
+	u8 ssid_len;
+	u8 channel;
+	bool qbss;
+	bool short_preamble;
+	bool short_slot;
+	bool erp_protection;
+	bool clients;
+};
+
+int mt6761_wifi_sap_info(struct mt6761_wifi_pdma *p, u8 *seq,
+			 const struct mt6761_sap_bss *sap);
+
+/* Queue the exclusive AIS or SAP BSS with AXI ownership and transport lock. */
+int mt6761_wifi_set_bss_active(struct mt6761_wifi_pdma *p, u8 *seq,
+			       const u8 *addr, bool active, bool sap);
 
 /* Legacy AIS peer, with the AP's beacon IEs. AID zero means pre-auth. */
 struct mt6761_wifi_ap {

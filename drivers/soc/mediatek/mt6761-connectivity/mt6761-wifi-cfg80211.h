@@ -68,6 +68,12 @@ static struct wiphy *f21_phy_register(struct device *dev, const u8 *addr,
 		phy->rates[i].bitrate = rates[i];
 		phy->rates[i].hw_value = i < 4 ? 0x1000 + i : 0x2000 + i - 4;
 	}
+	if (IS_ENABLED(CONFIG_MTK_MT6761_AP_HT20)) {
+		phy->band.ht_cap.ht_supported = true;
+		phy->band.ht_cap.cap = IEEE80211_HT_CAP_SM_PS;
+		phy->band.ht_cap.mcs.rx_mask[0] = 0xff;
+		phy->band.ht_cap.mcs.tx_params = IEEE80211_HT_MCS_TX_DEFINED;
+	}
 	phy->band.channels = phy->channels;
 	phy->band.n_channels = ARRAY_SIZE(phy->channels);
 	phy->band.bitrates = phy->rates;

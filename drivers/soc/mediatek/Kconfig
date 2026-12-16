@@ -18,6 +18,14 @@ config MTK_MT6761_BTIF
 	  functions. The WMT owner must power the controller before opening
 	  a link. Probe leaves the clocks and DMA channels idle.
 
+config MTK_MT6761_AP_HT20
+	bool "MT6761 single stream 2.4 GHz HT20"
+	depends on MTK_MT6761_BTIF
+	help
+	  Allow one stream on an exclusive 20 MHz WPA2 AP. No HT40, short
+	  guard interval or aggregation. The wiphy is shared with the station
+	  role, which still sends legacy association requests.
+
 config MTK_CMDQ
 	tristate "MediaTek CMDQ Support"
 	depends on ARCH_MEDIATEK || COMPILE_TEST

@@ -15,12 +15,14 @@
 #include <net/cfg80211.h>
 #endif
 #include "mt6761-wifi-ap-beacon.h"
+#include "mt6761-ap-ht20.h"
 
 struct mt6761_ap_settings {
 	struct mt6761_ap_beacon beacon;
 	struct mt6761_wifi_rates rates;
 	u8 ssid[32], ssid_len, channel, replay_caps;
 	bool wmm;
+	struct mt6761_ht20 ht;
 };
 
 /* Android hostapd src/ap/wmm.c emits one parameter element with all
@@ -92,9 +94,7 @@ static inline int mt6761_ap_validate_template(struct mt6761_ap_settings *ap)
 				return -EINVAL;
 			break;
 		case 37: /* channel switch */
-		case 45: /* HT capabilities */
 		case 60: /* extended channel switch */
-		case 61: /* HT operation */
 		case 71: /* multiple BSSID */
 		case 191: /* VHT capabilities */
 		case 192: /* VHT operation */
@@ -124,6 +124,12 @@ static inline int mt6761_ap_validate_template(struct mt6761_ap_settings *ap)
 	 */
 	for (u16 bits = ap->rates.supported; bits; bits &= bits - 1)
 		rate_count--;
+	ret = mt6761_ap_ht20_parse(ap->beacon.ies, ap->beacon.len, ap->channel,
+				    ap->wmm, NULL, &ap->ht);
+	if (ret)
+		return ret;
+	if (ap->ht.mcs && (!(ap->rates.phy & 2) || !mt6761_ht20_local(&ap->ht)))
+		return -EOPNOTSUPP;
 	if (!ap->rates.basic || rate_count)
 		return -EOPNOTSUPP;
 	return 0;
@@ -213,10 +219,11 @@ mt6761_ap_translate(struct mt6761_ap_settings *out, const struct cfg80211_ap_set
 	    ch->center_freq != 2407 + 5 * ch->hw_value ||
 	    ch->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_IR |
 			 IEEE80211_CHAN_RADAR | IEEE80211_CHAN_NO_20MHZ) ||
-	    s->chandef.width != NL80211_CHAN_WIDTH_20_NOHT ||
+	    (s->chandef.width != NL80211_CHAN_WIDTH_20_NOHT &&
+	     s->chandef.width != NL80211_CHAN_WIDTH_20) ||
 	    s->chandef.center_freq1 != ch->center_freq || s->chandef.center_freq2 ||
 	    s->hidden_ssid != NL80211_HIDDEN_SSID_NOT_IN_USE ||
-	    s->ht_cap || s->vht_cap || s->he_cap || s->eht_cap ||
+	    s->vht_cap || s->he_cap || s->eht_cap ||
 	    s->ht_required || s->vht_required || s->he_required || s->pbss ||
 	    s->p2p_ctwindow || s->p2p_opp_ps || s->acl)
 		return -EOPNOTSUPP;
@@ -233,6 +240,9 @@ mt6761_ap_translate(struct mt6761_ap_settings *out, const struct cfg80211_ap_set
 	next.ssid_len = s->ssid_len;
 	memcpy(next.ssid, s->ssid, s->ssid_len);
 	ret = mt6761_ap_merge(&next, NULL, &s->beacon, local, s->beacon_interval, s->dtim_period);
+	if (!ret && (!!next.ht.mcs != (s->chandef.width == NL80211_CHAN_WIDTH_20) ||
+		     !!next.ht.mcs != !!s->ht_cap))
+		return -EOPNOTSUPP;
 	if (!ret)
 		*out = next;
 	return ret;
@@ -255,7 +265,8 @@ mt6761_ap_change(struct mt6761_ap_settings *out, const struct mt6761_ap_settings
 	 * (bit 10) as legacy peers join and leave. f21_sap_info applies
 	 * both bits before the updated beacon is submitted.
 	 */
-	if (next.wmm != old->wmm || next.replay_caps != old->replay_caps ||
+	if (next.ht.mcs != old->ht.mcs || next.wmm != old->wmm ||
+	    next.replay_caps != old->replay_caps ||
 	    next.rates.basic != old->rates.basic ||
 	    next.rates.supported != old->rates.supported ||
 	    ((next.beacon.capability ^ old->beacon.capability) & ~0x0420))

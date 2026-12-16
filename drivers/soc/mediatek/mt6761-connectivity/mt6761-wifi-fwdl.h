@@ -3,6 +3,7 @@
 #define MT6761_WIFI_FWDL_H
 
 #include "mt6761-wifi-pdma.h"
+#include "mt6761-ap-ht20.h"
 
 struct mt6761_wmt_wifi;
 
@@ -42,7 +43,7 @@ int mt6761_wifi_sap_ccmp(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *addr,
 int mt6761_wifi_sap_default(struct mt6761_wifi_pdma *p, u8 *seq, u8 index);
 int mt6761_wifi_station_ccmp(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *ap,
 			      bool pairwise, u8 index, const u8 *key, size_t len);
-/* 2.4 GHz legacy WPA2 Personal SAP on BSS 0. Inputs borrowed for submission. */
+/* 2.4 GHz WPA2 Personal SAP on BSS 0. Inputs borrowed for submission. */
 struct mt6761_sap_bss {
 	const u8 *local;
 	const u8 *ssid;
@@ -55,6 +56,7 @@ struct mt6761_sap_bss {
 	bool short_slot;
 	bool erp_protection;
 	bool clients;
+	struct mt6761_ht20 ht;
 };
 
 int mt6761_wifi_sap_info(struct mt6761_wifi_pdma *p, u8 *seq,

@@ -506,6 +506,7 @@ static void f21_sap_rx(struct f21_conn *c, const struct mt6761_wifi_bss *rx)
 			f21_sap_remove(c, peer);
 			return;
 		}
+		peer->ht = req.ht;
 	}
 	if (!leave) {
 		ap->response[peer->index] = req.subtype == 11 ? 11 : req.subtype + 1;
@@ -2091,6 +2092,13 @@ static int f21_add_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	if (params->listen_interval != peer->listen ||
 	    !!(set & BIT(NL80211_STA_FLAG_WME)) != peer->qos)
 		goto out;
+	if (c->sap.settings.ht.mcs) {
+		const struct ieee80211_ht_cap *ht = params->link_sta_params.ht_capa;
+
+		if (!!ht != !!peer->ht.mcs ||
+		    (ht && (ht->mcs.rx_mask[0] != peer->ht.mcs || !peer->qos)))
+			goto out;
+	}
 	ret = mt6761_ap_admit(&c->sap.clients, peer, params->aid);
 	if (!ret) {
 		peer->short_preamble = !!(set & BIT(NL80211_STA_FLAG_SHORT_PREAMBLE));
@@ -2841,6 +2849,7 @@ static int f21_sap_info(struct f21_conn *c, const struct mt6761_ap_settings *set
 		.local = c->netdev->dev_addr,
 		.ssid = settings->ssid,
 		.ssid_len = settings->ssid_len,
+		.ht = settings->ht,
 		.clients = !!f21_sap_active(&c->sap),
 		.ies = b->ies,
 		.ies_len = b->len,
@@ -2868,7 +2877,9 @@ static int f21_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	unsigned long done, now;
 	int ret;
 
-	if (!(wiphy->interface_modes & BIT(NL80211_IFTYPE_AP)) ||
+	if ((s->chandef.width == NL80211_CHAN_WIDTH_20 &&
+	     !wiphy->bands[NL80211_BAND_2GHZ]->ht_cap.ht_supported) ||
+	    !(wiphy->interface_modes & BIT(NL80211_IFTYPE_AP)) ||
 	    !cfg80211_reg_can_beacon(wiphy, &s->chandef, NL80211_IFTYPE_AP))
 		return -EOPNOTSUPP;
 	mutex_lock(&c->lock);

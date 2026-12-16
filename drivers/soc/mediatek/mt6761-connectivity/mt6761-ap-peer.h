@@ -13,6 +13,7 @@
 #define MT6761_AP_PEER_H
 #include "mt6761-wifi-bss.h"
 #include "mt6761-wifi-event.h"
+#include "mt6761-ap-ht20.h"
 
 enum mt6761_ap_peer_phase {
 	MT6761_PEER_FREE,
@@ -29,6 +30,7 @@ struct mt6761_ap_peer {
 	u16 listen, aid;
 	u8 addr[6], index, rcpi, seq, phase;
 	bool qos, authorized, short_preamble;
+	struct mt6761_ht20 ht;
 };
 
 #define MT6761_SAP_PEERS 27
@@ -75,6 +77,11 @@ static inline int mt6761_ap_peer_record(const struct mt6761_ap_peer *p, bool ass
 		sta[51] = 1; /* activation required */
 	}
 	sta[13] = p->rates.phy;
+	if (assoc && p->ht.mcs) {
+		if (!p->qos || !(p->rates.phy & 2))
+			return -EINVAL;
+		mt6761_ht20_peer(sta, &p->ht);
+	}
 	put_unaligned_le16(p->rates.supported, sta + 14);
 	put_unaligned_le16(p->rates.basic, sta + 16);
 	sta[50] = p->rcpi;

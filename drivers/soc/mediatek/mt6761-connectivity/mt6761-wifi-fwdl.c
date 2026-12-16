@@ -630,6 +630,9 @@ int mt6761_wifi_sap_info(struct mt6761_wifi_pdma *p, u8 *seq,
 	put_unaligned_le16(rates.basic, rlm + 18);
 	rlm[20] = 1;
 	rlm[21] = 1;
+	if (sap->ht.mcs && (!sap->qbss || !mt6761_ht20_local(&sap->ht)))
+		return -EINVAL;
+	mt6761_ht20_bss(bss, &sap->ht);
 	n9_header(cmd, sizeof(cmd), 0x12, true, *seq + 1);
 	ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
 	if (!ret)

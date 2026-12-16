@@ -19,6 +19,7 @@ struct mt6761_ap_rx {
 	u16 listen, reason, capability;
 	u8 subtype;
 	bool qos;
+	struct mt6761_ht20 ht;
 };
 
 /* One CCMP pairwise suite, CCMP group, one PSK AKM. Optional PMKIDs are
@@ -127,6 +128,9 @@ static inline int mt6761_ap_rx_assoc_ies(struct mt6761_ap_rx *rx,
 	if (!ap->rates.basic || (ap->rates.basic & ~rates.supported))
 		return -EOPNOTSUPP;
 	rx->qos = wmm && mt6761_ap_rx_wmm_enabled(&ap->beacon);
+	if (ap->ht.mcs)
+		return mt6761_ap_ht20_parse(rx->ies, rx->ies_len, ap->channel,
+					    rx->qos, &ap->ht, &rx->ht);
 	return 0;
 }
 

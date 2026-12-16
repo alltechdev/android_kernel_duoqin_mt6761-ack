@@ -10,6 +10,7 @@
 #include "mt6761-consys-power.dtsi"
 #include "mt6761-f21-amp.dtsi"
 #include "mt6761-f21-card.dtsi"
+#include "mt6761-f21-camera.dtsi"
 
 /* LK recreates the memory blocks for each boot. */
 &{/reserved-memory} {

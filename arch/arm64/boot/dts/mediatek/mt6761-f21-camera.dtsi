@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* F21 routing from the LK overlay and the 4.19 F21 camera pin definitions. */
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/memory/mt6761-larb-port.h>
+#include <dt-bindings/pinctrl/mt6761-pinfunc.h>
+
+&pio {
+	f21_cam_idle: camera-idle-pins {
+		pins-idle {
+			pinmux = <PINMUX_GPIO99__FUNC_GPIO99>, <PINMUX_GPIO100__FUNC_GPIO100>;
+			output-low;
+		};
+	};
+
+	f21_cam_rear: camera-rear-pins {
+		pins-clock {
+			pinmux = <PINMUX_GPIO99__FUNC_CMMCLK0>;
+		};
+		pins-idle {
+			pinmux = <PINMUX_GPIO100__FUNC_GPIO100>;
+			output-low;
+		};
+	};
+
+	f21_cam_front: camera-front-pins {
+		pins-clock {
+			pinmux = <PINMUX_GPIO100__FUNC_CMMCLK1>;
+		};
+		pins-idle {
+			pinmux = <PINMUX_GPIO99__FUNC_GPIO99>;
+			output-low;
+		};
+	};
+};
+
+/ {
+	camera-control {
+		mediatek,larb = <&larb2>;
+		iommus = <&m4u M4U_PORT_CAM_IMGO_S>;
+		compatible = "qin,f21-pro-camera-control";
+		/* Stock MT6761 ispsys interrupt index 5, ISP_CAMSV0_IRQ_IDX. */
+		interrupts = <GIC_SPI 186 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "camsv0";
+		pinctrl-names = "idle", "rear", "front";
+		pinctrl-0 = <&f21_cam_idle>;
+		pinctrl-1 = <&f21_cam_rear>;
+		pinctrl-2 = <&f21_cam_front>;
+		reset-gpios = <&pio 101 GPIO_ACTIVE_LOW>, <&pio 102 GPIO_ACTIVE_LOW>;
+		powerdown-gpios = <&pio 97 GPIO_ACTIVE_LOW>, <&pio 98 GPIO_ACTIVE_LOW>;
+		clocks = <&topckgen CLK_TOP_CAMTG_SEL>, <&topckgen CLK_TOP_CAMTG1_SEL>,
+			 <&topckgen CLK_TOP_USB20_192M_D8>,
+			 <&{/camsys@15000000} CLK_CAMTG>,
+			 <&{/camsys@15000000} CLK_CAM_SENINF>,
+			 <&{/camsys@15000000} CLK_CAMSV0>,
+			 <&{/camsys@15000000} CLK_CAMSV1>,
+			 <&apmixedsys CLK_APMIXED_MIPIC0_26M>,
+			 <&apmixedsys CLK_APMIXED_MIPIC1_26M>,
+			 <&{/mipi_rx_ana_csi0a@11c10000} CLK_MIPI0A_CSR_CSI_EN_0A>;
+		clock-names = "rear", "front", "source", "tg", "seninf", "sv0", "sv1",
+			      "mipic0", "mipic1", "csi0a";
+		power-domains = <&scpsys 3>, <&scpsys 8>;
+		power-domain-names = "mm", "cam";
+		avdd-supply = <&mt6357_vcama_reg>;
+		dvdd-supply = <&mt6357_vcamd_reg>;
+		dovdd-supply = <&mt6357_vcamio_reg>;
+	};
+};
+
+/* Only the four RX banks and two SENINF inputs wired on the F21. */
+&kd_camera_hw1 {
+	reg = <0 0x15040000 0 0x1000>, <0 0x15044000 0 0x1000>,
+	      <0 0x11c11000 0 0x1000>, <0 0x11c14000 0 0x2000>,
+	      <0 0x15050000 0 0x1000>;
+	reg-names = "seninf0", "seninf4", "csi0b", "csi2", "camsv0";
+};
+
+&devinfo {
+	f21_csi_front: csi-front@19c {
+		reg = <0x19c 8>;
+	};
+	f21_csi_rear: csi-rear@1cc {
+		reg = <0x1cc 8>;
+	};
+};
+
+&{/camera-control} {
+	nvmem-cells = <&f21_csi_front>, <&f21_csi_rear>;
+	nvmem-cell-names = "front", "rear";
+};

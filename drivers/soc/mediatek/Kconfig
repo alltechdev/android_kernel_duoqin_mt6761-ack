@@ -102,4 +102,13 @@ config MTK_SOCINFO
 	  information about the SoC to the userspace including the
 	  manufacturer name, marketing name and soc name.
 
+config VIDEO_F21_AUTOSTART
+	bool "Qin F21 Pro camera capture"
+	depends on ARCH_MEDIATEK && OF && PM && COMMON_CLK_MT6761
+	depends on VIDEO_DEV=y && VIDEOBUF2_V4L2=y && VIDEOBUF2_VMALLOC=y
+	help
+	  Register the SP5508 and OV02B10 as V4L2 capture devices on the
+	  Qin F21 Pro. Both sensors share the CAMSV0 receiver. The first
+	  queued buffer starts sensor identification and validation.
+
 endmenu

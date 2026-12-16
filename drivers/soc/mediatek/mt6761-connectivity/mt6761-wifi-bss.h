@@ -246,8 +246,8 @@ static inline int mt6761_wifi_rx_msdu(const u8 *buf, size_t bytes, const u8 *loc
 }
 
 /* Frame lifetime ends when the caller returns the descriptor to PDMA. */
-static inline int mt6761_wifi_mgmt_decode(const u8 *buf, size_t bytes,
-					 struct mt6761_wifi_bss *result)
+static inline int mt6761_wifi_role_mgmt(const u8 *buf, size_t bytes,
+					struct mt6761_wifi_bss *result, bool sap)
 {
 	u16 count, type, groups, fc;
 	size_t off = 16;
@@ -285,7 +285,9 @@ static inline int mt6761_wifi_mgmt_decode(const u8 *buf, size_t bytes,
 		return -ENOMSG;
 	if ((fc & 0xc700) || (buf[off + 22] & 0x0f) ||
 	    !mt6761_wifi_unicast(buf + off + 10) ||
-	    !mt6761_wifi_unicast(buf + off + 16) ||
+	    (!mt6761_wifi_unicast(buf + off + 16) &&
+	     !(sap && (fc & 0xf0) == 0x40 &&
+	       !memcmp(buf + off + 16, "\xff\xff\xff\xff\xff\xff", 6))) ||
 	    !buf[5] || buf[5] > 14 || rcpi > 220)
 		return -EBADMSG;
 
@@ -294,6 +296,12 @@ static inline int mt6761_wifi_mgmt_decode(const u8 *buf, size_t bytes,
 	result->channel = buf[5];
 	result->rcpi = rcpi;
 	return 0;
+}
+
+static inline int mt6761_wifi_mgmt_decode(const u8 *buf, size_t bytes,
+					 struct mt6761_wifi_bss *result)
+{
+	return mt6761_wifi_role_mgmt(buf, bytes, result, false);
 }
 
 static inline int mt6761_wifi_ies_valid(const u8 *frame, size_t pos, size_t length)
@@ -325,6 +333,17 @@ static inline int mt6761_wifi_bss_decode(const u8 *buf, size_t bytes,
 		return -EMSGSIZE;
 	*result = rx;
 	return 0;
+}
+
+/* Only decoded, same-channel beacons from another BSS belong to hostapd. */
+static inline bool mt6761_wifi_obss(const struct mt6761_wifi_bss *rx,
+				    const u8 *local, u8 channel)
+{
+	static const u8 broadcast[6] = { 255, 255, 255, 255, 255, 255 };
+
+	return rx->length >= 36 && rx->frame[0] == 0x80 && rx->channel == channel &&
+	       !memcmp(rx->frame + 4, broadcast, 6) && memcmp(rx->frame + 10, local, 6) &&
+	       memcmp(rx->frame + 16, local, 6);
 }
 
 /*

@@ -26,7 +26,9 @@ static struct wiphy *f21_phy_register(struct device *dev, const u8 *addr,
 {
 	static const struct ieee80211_txrx_stypes mgmt[NUM_NL80211_IFTYPES] = {
 		[NL80211_IFTYPE_AP] = {
-			.rx = BIT(IEEE80211_STYPE_ASSOC_REQ >> 4) |
+			.rx = BIT(IEEE80211_STYPE_PROBE_REQ >> 4) |
+			      BIT(IEEE80211_STYPE_ACTION >> 4) |
+			      BIT(IEEE80211_STYPE_ASSOC_REQ >> 4) |
 			      BIT(IEEE80211_STYPE_REASSOC_REQ >> 4) |
 			      BIT(IEEE80211_STYPE_DISASSOC >> 4) |
 			      BIT(IEEE80211_STYPE_AUTH >> 4) |
@@ -75,14 +77,14 @@ static struct wiphy *f21_phy_register(struct device *dev, const u8 *addr,
 	wiphy->n_cipher_suites = ARRAY_SIZE(ciphers);
 	wiphy->reg_notifier = f21_reg_notify;
 	wiphy->bands[NL80211_BAND_2GHZ] = &phy->band;
-	wiphy->flags |= WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL;
+	wiphy->flags |= WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL | WIPHY_FLAG_REPORTS_OBSS;
 	wiphy->max_remain_on_channel_duration = 4000;
 	wiphy->max_scan_ssids = 1;
 	wiphy->max_sched_scan_reqs = 1;
 	wiphy->max_sched_scan_ssids = 10;
 	wiphy->max_match_sets = 16;
 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
-	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
+	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_AP);
 	memcpy(wiphy->perm_addr, addr, ETH_ALEN);
 	ret = wiphy_register(wiphy);
 	if (ret) {

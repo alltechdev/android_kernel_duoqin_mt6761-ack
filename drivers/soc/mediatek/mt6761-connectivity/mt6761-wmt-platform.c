@@ -20,6 +20,7 @@
 #include "mt6761-ap-settings.h"
 #include "mt6761-ap-peer.h"
 #include "mt6761-ap-data.h"
+#include "mt6761-ap-keys.h"
 #include "mt6761-ap-rx.h"
 
 struct f21_ap_tx {
@@ -36,6 +37,9 @@ struct f21_ap_tx {
 struct f21_sap {
 	struct mt6761_ap_clients clients;
 	struct mt6761_ap_data data;
+	struct sk_buff *early_eapol[MT6761_SAP_PEERS];
+	u8 early_count;
+	struct mt6761_ap_keys keys;
 	u32 generation;
 	unsigned long peer_deadline[MT6761_SAP_PEERS];
 	u8 response[MT6761_SAP_PEERS];
@@ -277,6 +281,73 @@ static void f21_roc_expire(struct f21_conn *c)
 	c->roc_ready = false;
 }
 
+/* Android hostapd starts WPA on the association TX ACK. That ACK can
+ * precede N9 activation (event 0x0c). Keep the real TX status, but hold
+ * at most one EAPOL frame per peer until activation. The existing two
+ * second peer timeout, peer removal and role teardown retire this slot.
+ */
+static void f21_sap_drop_eapol(struct f21_conn *c, u8 index)
+{
+	struct sk_buff *skb = c->sap.early_eapol[index];
+
+	if (skb) {
+		c->sap.early_eapol[index] = NULL;
+		c->sap.early_count--;
+		c->netdev->stats.tx_dropped++;
+		dev_kfree_skb_any(skb);
+	}
+}
+
+static bool f21_sap_defer_eapol(struct f21_conn *c, struct sk_buff *skb)
+{
+	struct f21_sap *ap = &c->sap;
+	struct mt6761_ap_peer *peer;
+	u8 wtbl, index;
+
+	lockdep_assert_held(&c->lock);
+	if (!c->sap_up || !ap->running || ap->peer_fault ||
+	    mt6761_ap_eth_check(skb->data, skb->len) != 1 ||
+	    !ether_addr_equal(skb->data + ETH_ALEN, c->netdev->dev_addr))
+		return false;
+	wtbl = mt6761_ap_peer_wtbl(&ap->clients, skb->data);
+	if (!wtbl)
+		return false;
+	index = wtbl - 3;
+	peer = &ap->clients.slots[index];
+	if (peer->phase != MT6761_PEER_ACTIVATING || !peer->aid ||
+	    time_after_eq(jiffies, ap->peer_deadline[index]) || ap->early_eapol[index])
+		return false;
+	ap->early_eapol[index] = skb;
+	ap->early_count++;
+	return true;
+}
+
+/* Keep ownership in the peer slot until the worker holds the lock again.
+ * Removal cannot leave a queued frame behind for a new client at this slot.
+ */
+static struct sk_buff *f21_sap_ready_eapol(struct f21_conn *c)
+{
+	struct f21_sap *ap = &c->sap;
+
+	lockdep_assert_held(&c->lock);
+	if (!ap->early_count || !c->sap_up || !ap->running || ap->peer_fault)
+		return NULL;
+	for (unsigned int i = 0; i < ARRAY_SIZE(ap->early_eapol); i++) {
+		struct sk_buff *skb = ap->early_eapol[i];
+
+		if (!skb || ap->clients.slots[i].phase != MT6761_PEER_ACTIVE)
+			continue;
+		if (time_after_eq(jiffies, ap->peer_deadline[i])) {
+			f21_sap_drop_eapol(c, i);
+			continue;
+		}
+		ap->early_eapol[i] = NULL;
+		ap->early_count--;
+		return skb;
+	}
+	return NULL;
+}
+
 /* Protected by the same lock as PDMA service and AP teardown. */
 static void f21_sap_complete(struct f21_conn *c, struct f21_ap_tx *tx, bool ack)
 {
@@ -319,10 +390,21 @@ static int f21_sap_remove(struct f21_conn *c, struct mt6761_ap_peer *peer)
 		if (tx->frame && tx->wtbl == peer->index + 3)
 			f21_sap_complete(c, tx, false);
 	}
+	f21_sap_drop_eapol(c, peer->index);
 	peer->authorized = false;
-	mt6761_ap_data_remove(&ap->data, peer->index);
 	if (visible)
 		ap->generation++;
+	if (ap->data.ports[peer->index].pairwise) {
+		ret = mt6761_ap_ccmp(&c->pdma, &c->sequence, &ap->keys, &ap->data,
+				      c->netdev->dev_addr, peer, 0, NULL, 0, NULL);
+		if (ret) {
+			/* Do not release a slot that still has a live PTK. */
+			peer->phase = MT6761_PEER_REMOVING;
+			ap->peer_fault = true;
+			return ret;
+		}
+	}
+	mt6761_ap_data_remove(&ap->data, peer->index);
 	ret = mt6761_ap_peer_remove(peer, mt6761_wifi_peer_submit, &c->pdma, &c->sequence);
 	if (!ret && active && !f21_sap_active(ap))
 		ret = f21_sap_info(c, &ap->settings);
@@ -383,8 +465,24 @@ static void f21_sap_rx(struct f21_conn *c, const struct mt6761_wifi_bss *rx)
 	u8 wtbl;
 	int ret;
 
-	if (rx->channel != ap->settings.channel ||
-	    mt6761_ap_rx_validate(&req, &ap->settings, local, rx->frame, rx->length))
+	if (rx->channel != ap->settings.channel || rx->length < 24)
+		return;
+	/* hostapd handles discovery before a client record exists. */
+	if (rx->frame[0] == 0x40 || rx->frame[0] == 0xd0) {
+		static const u8 broadcast[6] = { 255, 255, 255, 255, 255, 255 };
+		bool probe = rx->frame[0] == 0x40;
+
+		if ((memcmp(rx->frame + 4, local, 6) && memcmp(rx->frame + 4, broadcast, 6)) ||
+		    (memcmp(rx->frame + 16, local, 6) &&
+		     (!probe || memcmp(rx->frame + 16, broadcast, 6))) ||
+		    (probe ? !mt6761_wifi_ies_valid(rx->frame, 24, rx->length) :
+			     rx->length < 26))
+			return;
+		cfg80211_rx_mgmt(c->netdev->ieee80211_ptr, 2407 + 5 * rx->channel,
+				 mt6761_wifi_rcpi_mbm(rx->rcpi) / 100, rx->frame, rx->length, 0);
+		return;
+	}
+	if (mt6761_ap_rx_validate(&req, &ap->settings, local, rx->frame, rx->length))
 		return;
 	wtbl = mt6761_ap_peer_wtbl(&ap->clients, req.addr);
 	peer = wtbl ? &ap->clients.slots[wtbl - 3] : NULL;
@@ -423,6 +521,8 @@ static void f21_sap_flush(struct f21_conn *c)
 {
 	cancel_delayed_work(&c->sap.timeout);
 	cancel_delayed_work(&c->sap.peer_timeout);
+	for (unsigned int i = 0; i < ARRAY_SIZE(c->sap.early_eapol); i++)
+		f21_sap_drop_eapol(c, i);
 	for (unsigned int i = 0; i < ARRAY_SIZE(c->sap.pending); i++)
 		if (c->sap.pending[i].frame)
 			f21_sap_complete(c, &c->sap.pending[i], false);
@@ -838,6 +938,11 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 			c->join.ap.rcpi = bss.rcpi;
 			f21_join_beacon(c, &bss);
 		}
+		if (c->sap.running && c->netdev && c->wiphy &&
+		    mt6761_wifi_obss(&bss, c->netdev->dev_addr, c->sap.settings.channel))
+			cfg80211_report_obss_beacon(c->wiphy, bss.frame, bss.length,
+						    2407 + 5 * bss.channel,
+						    mt6761_wifi_rcpi_mbm(bss.rcpi) / 100);
 		/* Keep scan visibility independent of support for the AP's basic rates. */
 		if (!mt6761_wifi_rates_parse(bss.frame + 36, bss.length - 36, &rates))
 			c->rate_sets++;
@@ -848,7 +953,7 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 				 bss.channel, bss.rcpi, event ? "event" : "data");
 		return;
 	}
-	if (c->sap.running && !mt6761_wifi_mgmt_decode(frame, len, &bss)) {
+	if (c->sap.running && !mt6761_wifi_role_mgmt(frame, len, &bss, true)) {
 		f21_sap_rx(c, &bss);
 		return;
 	}
@@ -879,9 +984,12 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 	f21_roc_event(c, &msg);
 	f21_sap_event(c, &msg);
 	f21_sap_tx_done(c, &msg);
-	if (c->sap.running && !mt6761_ap_peer_activate(&c->sap.clients, &msg) &&
-	    f21_sap_active(&c->sap) == 1 && f21_sap_info(c, &c->sap.settings))
-		c->sap.peer_fault = true;
+	if (c->sap.running && !mt6761_ap_peer_activate(&c->sap.clients, &msg)) {
+		if (f21_sap_active(&c->sap) == 1 && f21_sap_info(c, &c->sap.settings))
+			c->sap.peer_fault = true;
+		else if (c->sap.early_eapol[msg.payload[6]])
+			schedule_work(&c->tx_work);
+	}
 	result = mt6761_wifi_scan_result(&msg, c->scan_id, c->scan_channels);
 	if (!result || result == -EIO) {
 		if (result)
@@ -1086,6 +1194,7 @@ static int f21_stop(struct f21_conn *c)
 	/* Successful WLAN reset invalidates any quarantined WTBL entries. */
 	memset(&c->sap.clients, 0, sizeof(c->sap.clients));
 	memset(&c->sap.data, 0, sizeof(c->sap.data));
+	memzero_explicit(&c->sap.keys, sizeof(c->sap.keys));
 	c->sap.generation++;
 	c->sap.peer_fault = false;
 	return f21_common_release(c);
@@ -1951,6 +2060,14 @@ static struct mt6761_ap_peer *f21_sap_lookup(struct f21_sap *ap, const u8 *mac)
 	return wtbl ? &ap->clients.slots[wtbl - 3] : NULL;
 }
 
+/* hostapd binds untagged stations to the AP itself via STA_VLAN.
+ * This BSS has no separate VLAN netdev or tagged data path.
+ */
+static bool f21_sap_untagged(struct wireless_dev *wdev, struct station_parameters *params)
+{
+	return !params->vlan_id && (!params->vlan || params->vlan == wdev->netdev);
+}
+
 static int f21_add_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 			   const u8 *mac, struct station_parameters *params)
 {
@@ -1962,7 +2079,7 @@ static int f21_add_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	int ret = -ENOENT;
 
 	if (wdev != &phy->station || wdev->iftype != NL80211_IFTYPE_AP ||
-	    params->vlan || params->vlan_id || params->link_sta_params.mld_mac ||
+	    !f21_sap_untagged(wdev, params) || params->link_sta_params.mld_mac ||
 	    (set & mask) != mask || set & ~(mask | BIT(NL80211_STA_FLAG_WME) |
 					    BIT(NL80211_STA_FLAG_SHORT_PREAMBLE)))
 		return -EOPNOTSUPP;
@@ -2161,6 +2278,40 @@ out:
 	return ret;
 }
 
+/* CCMP only, with the AP as authenticator. Never fall back to the STA
+ * key slots when the AP is down or a client has already departed.
+ */
+static int f21_sap_key(struct f21_conn *c, u8 index, bool pairwise, const u8 *mac,
+		       struct key_params *params)
+{
+	struct f21_sap *ap = &c->sap;
+	struct mt6761_ap_peer *peer = NULL;
+	int ret = -ENOENT;
+
+	mutex_lock(&c->lock);
+	if (!ap->running || c->shutdown || !c->servicing)
+		goto out;
+	if (pairwise) {
+		peer = f21_sap_lookup(ap, mac);
+		if (!peer)
+			goto out;
+	}
+	ret = f21_own(c, true);
+	if (ret)
+		goto out;
+	ret = mt6761_ap_ccmp(&c->pdma, &c->sequence, &ap->keys, &ap->data,
+			      c->netdev->dev_addr, peer, index, params ? params->key : NULL,
+			      params ? params->key_len : 0,
+			      params && params->seq_len ? params->seq : NULL);
+	if (f21_own(c, false) || (!params && ret && ret != -ENOENT)) {
+		f21_stop(c);
+		ret = -EIO;
+	}
+out:
+	mutex_unlock(&c->lock);
+	return ret;
+}
+
 /* Single infrastructure station. N9 encrypts all ordinary uplink traffic
  * for the AP, including Ethernet multicast. Group keys are receive only.
  */
@@ -2184,6 +2335,8 @@ static int f21_station_key(struct wiphy *wiphy, struct wireless_dev *wdev, int l
 		       (params->seq_len && (params->seq_len != 6 || !params->seq))))
 		return -EOPNOTSUPP;
 
+	if (wdev->iftype == NL80211_IFTYPE_AP)
+		return f21_sap_key(c, index, pairwise, mac, params);
 	mutex_lock(&c->lock);
 	ret = -ENOENT;
 	if (!c->servicing || j->state != F21_CONNECTED || !j->link.akm ||
@@ -2248,8 +2401,28 @@ static int f21_del_key(struct wiphy *wiphy, struct wireless_dev *wdev, int link_
 static int f21_default_key(struct wiphy *wiphy, struct net_device *dev, int link_id,
 			   u8 index, bool unicast, bool multicast)
 {
-	/* No WEP or shared transmit key. The PTK selects the transmit WTBL. */
-	return -EOPNOTSUPP;
+	struct f21_phy *phy = wiphy_priv(wiphy);
+	struct f21_conn *c = phy->conn;
+	struct f21_sap *ap = &c->sap;
+	int ret = -ENOENT;
+
+	if (dev->ieee80211_ptr != &phy->station || phy->station.iftype != NL80211_IFTYPE_AP ||
+	    link_id != -1 || index > 3 || !multicast)
+		return -EOPNOTSUPP;
+	mutex_lock(&c->lock);
+	if (!ap->running || c->shutdown || !c->servicing)
+		goto out;
+	ret = f21_own(c, true);
+	if (ret)
+		goto out;
+	ret = mt6761_ap_default(&c->pdma, &c->sequence, &ap->keys, &ap->data, index);
+	if (f21_own(c, false)) {
+		f21_stop(c);
+		ret = -EIO;
+	}
+out:
+	mutex_unlock(&c->lock);
+	return ret;
 }
 
 static int f21_change_station(struct wiphy *wiphy, struct wireless_dev *wdev,
@@ -2269,7 +2442,7 @@ static int f21_change_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 		if (ret)
 			return ret;
 		set = params->sta_flags_set & params->sta_flags_mask;
-		if (params->vlan || params->vlan_id || params->airtime_weight ||
+		if (!f21_sap_untagged(wdev, params) || params->airtime_weight ||
 		    set & BIT(NL80211_STA_FLAG_MFP))
 			return -EOPNOTSUPP;
 		mutex_lock(&c->lock);
@@ -2308,7 +2481,6 @@ out:
  * Use the nl80211 down/change/up sequence. Like mac80211, reject a
  * live role change so ndo_stop drains workers and drops the previous
  * firmware context before ndo_open reuses the same BSS and WTBL slots.
- * Keep AP absent from interface_modes until its full data path exists.
  */
 static int f21_change_iface(struct wiphy *wiphy, struct net_device *dev,
 			    enum nl80211_iftype type, struct vif_params *params)
@@ -2456,7 +2628,36 @@ out:
 	return ret;
 }
 
+static int f21_get_channel(struct wiphy *wiphy, struct wireless_dev *wdev,
+			   unsigned int link_id, struct cfg80211_chan_def *chandef)
+{
+	struct f21_phy *phy = wiphy_priv(wiphy);
+	struct f21_conn *c = phy->conn;
+	u8 channel = 0;
+
+	if (link_id || wdev != &phy->station)
+		return -EINVAL;
+
+	mutex_lock(&c->lock);
+	if (c->servicing && !c->shutdown) {
+		if (wdev->iftype == NL80211_IFTYPE_AP && c->sap.running)
+			channel = c->sap.settings.channel;
+		else if (wdev->iftype == NL80211_IFTYPE_STATION &&
+			 c->join.state == F21_CONNECTED)
+			channel = c->join.link.channel;
+	}
+	mutex_unlock(&c->lock);
+
+	if (!channel || channel > ARRAY_SIZE(phy->channels))
+		return -ENODATA;
+
+	/* Both roles currently negotiate only legacy 20 MHz operation. */
+	cfg80211_chandef_create(chandef, &phy->channels[channel - 1], NL80211_CHAN_NO_HT);
+	return 0;
+}
+
 static const struct cfg80211_ops f21_cfg_ops = {
+	.get_channel = f21_get_channel,
 	.mgmt_tx = f21_mgmt_tx,
 	.start_ap = f21_start_ap,
 	.stop_ap = f21_stop_ap,
@@ -2605,6 +2806,13 @@ static int f21_sap_teardown(struct f21_conn *c)
 		if (ret)
 			goto fail;
 	}
+	if (ap->keys.installed) {
+		ret = mt6761_ap_ccmp(&c->pdma, &c->sequence, &ap->keys, &ap->data,
+				      c->netdev->dev_addr, NULL, ap->keys.index, NULL, 0, NULL);
+		if (ret)
+			goto fail;
+	}
+	memzero_explicit(&ap->keys, sizeof(ap->keys));
 	memset(&ap->data, 0, sizeof(ap->data));
 	if (ap->pm_created)
 		ret = mt6761_ap_beacon_stop(&c->pdma, &c->sequence, 0);
@@ -2727,6 +2935,8 @@ static int f21_start_ap(struct wiphy *wiphy, struct net_device *dev,
 		goto unwind;
 	}
 	ap->running = true;
+	netif_carrier_on(dev);
+	netif_wake_queue(dev);
 	mod_delayed_work(system_wq, &ap->release, ap->deadline - now);
 	goto out;
 unwind:
@@ -2921,15 +3131,23 @@ static void f21_station_tx(struct work_struct *work)
 		int ret = -ENETDOWN;
 
 		mutex_lock(&c->lock);
-		skb = skb_dequeue(&c->tx_queue);
+		skb = f21_sap_ready_eapol(c);
+		if (!skb)
+			skb = skb_dequeue(&c->tx_queue);
 		if (!skb) {
 			mutex_unlock(&c->lock);
 			break;
 		}
-		if (c->servicing && netif_carrier_ok(dev) &&
-		    !skb_linearize(skb) && f21_tx_route(c, skb, &peer)) {
+		if (c->servicing && netif_carrier_ok(dev) && !skb_linearize(skb)) {
 			unsigned int token;
 
+			if (f21_sap_defer_eapol(c, skb)) {
+				netif_wake_queue(dev);
+				mutex_unlock(&c->lock);
+				continue;
+			}
+			if (!f21_tx_route(c, skb, &peer))
+				goto done;
 			for (token = 0; token < ARRAY_SIZE(c->pdma.data_busy); token++)
 				if (!c->pdma.data_busy[token])
 					break;
@@ -2941,6 +3159,7 @@ static void f21_station_tx(struct work_struct *work)
 					f21_stop(c);
 			}
 		}
+done:
 		if (!ret) {
 			dev->stats.tx_packets++;
 			dev->stats.tx_bytes += skb->len;

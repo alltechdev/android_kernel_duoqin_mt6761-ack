@@ -37,6 +37,9 @@ int mt6761_wifi_sap_tx(struct mt6761_wifi_pdma *p, u8 pid, u8 peer_wtbl,
 int mt6761_wifi_sap_channel(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel);
 int mt6761_wifi_join_channel(struct mt6761_wifi_pdma *p, u8 *seq, u8 token, u8 channel);
 
+int mt6761_wifi_sap_ccmp(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *addr,
+			  u8 wtbl, u8 index, const u8 *key, size_t len);
+int mt6761_wifi_sap_default(struct mt6761_wifi_pdma *p, u8 *seq, u8 index);
 int mt6761_wifi_station_ccmp(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *ap,
 			      bool pairwise, u8 index, const u8 *key, size_t len);
 /* 2.4 GHz legacy WPA2 Personal SAP on BSS 0. Inputs borrowed for submission. */

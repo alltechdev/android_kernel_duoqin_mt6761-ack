@@ -638,6 +638,71 @@ int mt6761_wifi_sap_info(struct mt6761_wifi_pdma *p, u8 *seq,
 }
 
 /*
+ * gen4m os/linux/gl_p2p_cfg80211.c and common/wlan_oid.c at
+ * 9e222acca6c03c28372ff303dbb2b50cb412dbe5. The AP owns the BMC entry
+ * and installs CCMP as authenticator. Removals leave role flags clear.
+ * All command buffers belong to the caller until PDMA copies the record.
+ */
+int mt6761_wifi_sap_ccmp(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *addr,
+			  u8 wtbl, u8 index, const u8 *key, size_t len)
+{
+	u8 cmd[N9_HEADER + 64] = {};
+	u8 *body = cmd + N9_HEADER;
+	bool pairwise = wtbl != 2;
+	int ret;
+
+	if (!p || !seq || !addr || !mt6761_wifi_unicast(addr) || index > 3 ||
+	    (pairwise && (index || wtbl < 3 || wtbl > 29)) || len != (key ? 16 : 0))
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	if (wtbl >= p->caps.default_wtbl)
+		return -ERANGE;
+
+	n9_header(cmd, sizeof(cmd), 0x07, true, *seq + 1);
+	body[2] = pairwise;
+	if (pairwise || key)
+		memcpy(body + 4, addr, 6);
+	body[12] = index;
+	body[14] = wtbl;
+	if (key) {
+		body[0] = 1;
+		body[1] = pairwise;
+		body[3] = 1; /* authenticator */
+		body[11] = 4; /* CIPHER_SUITE_CCMP */
+		body[13] = len;
+		memcpy(body + 16, key, len);
+	}
+	ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
+	if (!ret)
+		*seq = cmd[39];
+	memzero_explicit(cmd, sizeof(cmd));
+	return ret;
+}
+
+/* gen4m include/nic_cmd_event.h CMD_DEFAULT_KEY, BSS 0 and BMC WTBL 2. */
+int mt6761_wifi_sap_default(struct mt6761_wifi_pdma *p, u8 *seq, u8 index)
+{
+	u8 cmd[N9_HEADER + 4] = {};
+	int ret;
+
+	if (!p || !seq || index > 3)
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	if (p->caps.default_wtbl <= 2)
+		return -ERANGE;
+	n9_header(cmd, sizeof(cmd), 0x08, true, *seq + 1);
+	cmd[N9_HEADER + 1] = index;
+	cmd[N9_HEADER + 2] = 2;
+	cmd[N9_HEADER + 3] = 1;
+	ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
+	if (!ret)
+		*seq = cmd[39];
+	return ret;
+}
+
+/*
  * gen4m common/wlan_oid.c wlanoidSetAddKey and wlanoidSetRemoveKey,
  * include/wsys_cmd_handler_fw.h CMD_802_11_KEY. Use the existing AIS
  * station and broadcast entries. A NULL key requests removal.

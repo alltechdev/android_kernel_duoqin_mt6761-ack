@@ -37,6 +37,20 @@ static int f21_fast_armed(struct f21_camera *cam)
 	return f21_sv_irq_isolated(cam) ? 0 : -EIO;
 }
 
+static u32 f21_fast_complete(const struct f21_frame_stream *s)
+{
+	/* TG_FRMSIZE_ST measured on F21, including the extra line at DONE. */
+	return s->rear ? 0x0a200799 : 0x064004b1;
+}
+
+/* Bracket the read-to-clear INT observation without consuming it twice. */
+static bool f21_fast_same_start(struct f21_camera *cam, u32 state)
+{
+	return state == cam->frames.edge &&
+	       readl(cam->sv + 0x448) == f21_fast_complete(&cam->frames) &&
+	       readl(cam->sv + 0x44c) == state;
+}
+
 /*
  * Each half observes VS + SOF, a live TG bit-2 transition, then a new
  * PASS1_DONE with the measured sensor frame size. Do not synthesize a
@@ -50,27 +64,42 @@ static int f21_fast_window(struct f21_camera *cam, unsigned int n)
 	struct regmap *map = dev_get_regmap(cam->dest_larb, NULL);
 	unsigned int port = MTK_M4U_TO_PORT(M4U_PORT_CAM_IMGO_S);
 	u64 begin = ktime_get_ns(), now = begin;
-	/* TG_FRMSIZE_ST measured on F21, including the extra line at DONE. */
+	u64 last_clear = 0;
 	const u32 partial = s->rear ? 0x0a200000 : 0x06400000;
-	const u32 complete = s->rear ? 0x0a200799 : 0x064004b1;
+	const u32 complete = f21_fast_complete(s);
 	const u64 total = 222000000, budget = 74000000;
 	const unsigned int limit = budget / 500000;
 	u32 seen = 0, state = 0, size = 0, status = 0;
 	unsigned int polls = 0;
+	bool single_done = false;
 	int ret = -ETIMEDOUT;
 
 	if (!map || n < 2 || n > 7 || !s->active || !s->fast || s->latched ||
 	    !cam->capture || !cam->dest.streaming || !f21_sv_irq_isolated(cam))
 		return -EIO;
-	if (n == 2)
+	if (n == 2) {
+		s->next_sof = 0;
 		s->acquire = begin;
+	}
 	while (polls < limit && now - begin < budget && now - s->acquire < total) {
 		u32 outstanding;
-		bool event;
+		bool event, following;
+		u64 sampled = 0;
 
 		state = readl(cam->sv + 0x44c);
 		size = readl(cam->sv + 0x448);
+		/* Bound the age of the next event from before this clear. */
+		if (n == 4)
+			sampled = ktime_get_ns();
 		status = readl(cam->sv + 0xc);
+		/*
+		 * Size can settle at the next SOF. Only a distinct status read
+		 * after one isolated DONE can supply the next start. Mixed
+		 * 0x481 reads do not establish order, so keep waiting normally.
+		 */
+		following = n == 4 && single_done && status == 0x81;
+		if (n == 4 && status)
+			single_done = !seen && status == 0x400;
 		seen |= status;
 		polls++;
 		if (state == U32_MAX || (seen & ~F21_SV_FRAME_EVENTS) ||
@@ -80,6 +109,19 @@ static int f21_fast_window(struct f21_camera *cam, unsigned int n)
 		    regmap_read(map, 0x280 + port * 4, &outstanding) || outstanding == U32_MAX) {
 			ret = -EIO;
 			break;
+		}
+		/*
+		 * Consume that observed VS + SOF once, only on a fresh,
+		 * empty latch with the same complete size and live TG.
+		 * Discard it after two polling periods, even if preempted.
+		 * The next TG transition and DONE still require new reads.
+		 */
+		if (n == 5 && polls == 1 && s->next_sof) {
+			if (!status && s->next_sof == 0x81 && size == complete &&
+			    f21_fast_same_start(cam, state) &&
+			    ktime_get_ns() - s->next_sof_ns < 1000000)
+				seen = s->next_sof;
+			s->next_sof = 0;
 		}
 		if (n == 2 || n == 5)
 			event = (seen & 0x81) == 0x81 && size;
@@ -92,11 +134,16 @@ static int f21_fast_window(struct f21_camera *cam, unsigned int n)
 			now = ktime_get_ns();
 			if (now - begin >= budget || now - s->acquire >= total)
 				break;
-			if (n == 2 || n == 5)
+			if (n == 2 || n == 5 || following)
 				s->edge = state;
+			if (following && f21_fast_same_start(cam, state)) {
+				s->next_sof_ns = last_clear;
+				s->next_sof = status;
+			}
 			ret = f21_sv_irq_isolated(cam) ? 0 : -EIO;
 			break;
 		}
+		last_clear = sampled;
 		now = ktime_get_ns();
 		if (now - begin >= budget || now - s->acquire >= total)
 			break;

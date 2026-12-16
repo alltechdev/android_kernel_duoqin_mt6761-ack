@@ -76,6 +76,8 @@ struct f21_frame_stream {
 	u64 completed;
 	u64 sequence;
 	u64 acquire;
+	u64 next_sof_ns;
+	u32 next_sof;
 	u32 latched;
 	u32 edge;
 	bool active;
@@ -581,6 +583,10 @@ static int f21_rx_sample(struct f21_camera *cam, void __iomem *base, unsigned in
 
 		if (cam->capture) {
 			if (cam->frames.fast && n >= 2 && n <= 7) {
+				/* A newer event or TG transition cancels the handoff. */
+				if (n == 4 && cam->frames.next_sof &&
+				    (status || !f21_fast_same_start(cam, state)))
+					cam->frames.next_sof = 0;
 				status |= cam->frames.latched;
 				cam->frames.latched = 0;
 				if ((status & ~F21_SV_FRAME_EVENTS) || state == U32_MAX)

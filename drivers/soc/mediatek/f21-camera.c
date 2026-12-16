@@ -1636,8 +1636,10 @@ static bool f21_stopped_slot(struct f21_camera *cam)
 
 
 /*
- * Reserve room for the largest F21 frame even with unpacked samples.
- * Leave one mapped canary page on each side of the usable region.
+ * Both packed RAW10 routes reuse the same two slots. Size the cold
+ * control mapping and both slots for the larger padded frame, including
+ * when switching lenses. Keep one full guard page at each end.
+ * Unreserved mappings still allow unpacked samples.
  */
 static int f21_camera_mapping(struct device *dev, struct device *larb, int timing_port)
 {
@@ -1645,7 +1647,8 @@ static int f21_camera_mapping(struct device *dev, struct device *larb, int timin
 	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
 	u32 mode, vf, fmt, grab_w, grab_h, state;
 	dma_addr_t handle;
-	const size_t size = PAGE_ALIGN(2592U * 2 * 1944) + 2 * PAGE_SIZE;
+	const size_t span = cam->frames.reserved ? F21_REAR_SPAN : 2592U * 2 * 1944;
+	const size_t size = PAGE_ALIGN(span) + 2 * PAGE_SIZE;
 	struct f21_frame_slot *slot = NULL, *other = NULL;
 	bool reused = false;
 	u32 *page;

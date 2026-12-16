@@ -164,3 +164,15 @@
 &{/chosen} {
 	bootargs = "rdinit=/init";
 };
+
+/* Build 35 verified FLED1 only. Limit the validation LED to selector zero. */
+&mt6371 {
+	flashlight {
+		status = "okay";
+		/delete-node/ led@1;
+		led@0 {
+			label = "white:torch";
+			led-max-microamp = <25000>;
+		};
+	};
+};

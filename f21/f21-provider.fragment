@@ -59,7 +59,9 @@ CONFIG_KEYBOARD_MTK_PMIC=y
 CONFIG_KEYBOARD_GPIO=y
 
 # Compile native BLED current/classes/OCP/PM. The PMU and BLED nodes stay disabled.
-# Torch/strobe framework remains staged source and is not selected here.
+# Only the FLED1 torch is registered on F21.
+CONFIG_LEDS_CLASS_FLASH=y
+CONFIG_LEDS_MT6370_FLASH=y
 CONFIG_BACKLIGHT_CLASS_DEVICE=y
 CONFIG_BACKLIGHT_MT6370=y
 CONFIG_LEDS_CLASS=y

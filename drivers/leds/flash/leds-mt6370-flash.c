@@ -15,6 +15,7 @@
 #include <linux/led-class-flash.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
@@ -71,6 +72,7 @@ struct mt6370_led {
 	struct led_classdev_flash flash;
 	struct v4l2_flash *v4l2_flash;
 	struct mt6370_priv *priv;
+	struct f21_torch *torch;
 	u8 led_no;
 };
 
@@ -400,12 +402,263 @@ static void mt6370_v4l2_flash_release(void *v4l2_flash)
 	v4l2_flash_release(v4l2_flash);
 }
 
+/* F21 qualification. The strobe timeout does not cover torch mode. */
+#define F21_FLED_ON		(MT6370_TORCHEN_MASK | MT6370_FLCSEN_MASK(0))
+#define F21_FLED_MASK		GENMASK(3, 0)
+/* Reserve 50 ms of the 3.5 s budget for scheduling and PMIC I/O. */
+#define F21_TORCH_MS		3450
+#define F21_COOLDOWN_MS		60000
+
+struct f21_torch {
+	struct mt6370_led *led;
+	struct mutex lock;
+	struct delayed_work check;
+	unsigned long deadline;
+	unsigned long ready;
+	bool pending;
+	bool blocked;
+	bool fault;
+};
+
+static int f21_health(struct f21_torch *t, bool on, bool check_current)
+{
+	struct regmap *map = t->led->priv->regmap;
+	unsigned int val;
+	u32 fault;
+	int ret;
+
+	ret = mt6370_fault_get(&t->led->flash, &fault);
+	if (ret || fault)
+		return ret ?: -EIO;
+	/* Status bank 0xd0, stock OTPI (31) and core OTP (93). */
+	ret = regmap_read(map, 0x1d3, &val);
+	if (ret || (val & BIT(7)))
+		return ret ?: -EIO;
+	ret = regmap_read(map, 0x1db, &val);
+	if (ret || (val & BIT(5)))
+		return ret ?: -EIO;
+	if (check_current) {
+		ret = regmap_read(map, MT6370_REG_FLEDITOR(0), &val);
+		if (ret || (val & MT6370_ITORCH_MASK))
+			return ret ?: -EIO;
+	}
+	ret = regmap_read(map, MT6370_REG_FLEDEN, &val);
+	if (ret || (val & F21_FLED_MASK) != (on ? F21_FLED_ON : 0))
+		return ret ?: -EIO;
+	return 0;
+}
+
+static int f21_off(struct f21_torch *t)
+{
+	unsigned int val;
+	int i, ret;
+
+	if (!t->pending)
+		return 0;
+	for (i = 0; i < 3; i++) {
+		ret = mt6370_torch_brightness_set(&t->led->flash.led_cdev, LED_OFF);
+		if (!ret)
+			ret = regmap_read(t->led->priv->regmap, MT6370_REG_FLEDEN, &val);
+		if (!ret && !(val & F21_FLED_MASK)) {
+			t->pending = false;
+			t->ready = jiffies + msecs_to_jiffies(F21_COOLDOWN_MS);
+			pr_info("f21-torch: verified 0x00 at %llu ns\n", ktime_get_ns());
+			return 0;
+		}
+		usleep_range(1000, 2000);
+	}
+	t->fault = true;
+	pr_err_ratelimited("f21-torch: OFF unverified\n");
+	return -EIO;
+}
+
+/* Retry only OFF on faults. A repeated on request cannot move the deadline. */
+static void f21_schedule(struct f21_torch *t)
+{
+	unsigned long now = jiffies;
+	unsigned long ticks = msecs_to_jiffies(100);
+
+	if (!t->fault)
+		ticks = time_before(now, t->deadline) ? min(ticks, t->deadline - now) : 0;
+	mod_delayed_work(system_wq, &t->check, ticks);
+}
+
+static void f21_check(struct work_struct *work)
+{
+	struct f21_torch *t = container_of(to_delayed_work(work), struct f21_torch, check);
+
+	guard(mutex)(&t->lock);
+	if (!t->pending)
+		return;
+	if (!t->fault && time_before(jiffies, t->deadline) && f21_health(t, true, true)) {
+		t->fault = true;
+		pr_err("f21-torch: status check failed\n");
+	}
+	if (t->blocked || t->fault || time_after_eq(jiffies, t->deadline))
+		f21_off(t);
+	if (t->pending)
+		f21_schedule(t);
+}
+
+static struct f21_torch *f21_from_led(struct led_classdev *cdev)
+{
+	struct mt6370_led *led = to_mt6370_led(cdev, flash.led_cdev);
+
+	return led->torch;
+}
+
+static int f21_set(struct led_classdev *cdev, enum led_brightness level)
+{
+	struct f21_torch *t = f21_from_led(cdev);
+	struct regmap *map = t->led->priv->regmap;
+	unsigned int val;
+	int ret;
+
+	guard(mutex)(&t->lock);
+	if (!level)
+		return f21_off(t);
+	if (level != 1 || t->blocked || t->pending || t->fault || time_before(jiffies, t->ready))
+		return -EBUSY;
+	ret = regmap_read(map, MT6370_REG_FLEDEN, &val);
+	if (ret || (val & F21_FLED_MASK))
+		return ret ?: -EBUSY;
+	/* Program and verify selector zero before the upstream enable. */
+	ret = regmap_update_bits(map, MT6370_REG_FLEDITOR(0), MT6370_ITORCH_MASK, 0);
+	if (!ret)
+		ret = f21_health(t, false, true);
+	if (ret)
+		return ret;
+	t->pending = true;
+	t->deadline = jiffies + msecs_to_jiffies(F21_TORCH_MS);
+	ret = mt6370_torch_brightness_set(cdev, 1);
+	if (!ret)
+		ret = f21_health(t, true, true);
+	if (ret) {
+		t->fault = true;
+		f21_off(t);
+	} else {
+		pr_info("f21-torch: verified 0x0a selector 0 at %llu ns\n", ktime_get_ns());
+	}
+	if (t->pending)
+		f21_schedule(t);
+	return ret;
+}
+
+static enum led_brightness f21_get(struct led_classdev *cdev)
+{
+	struct f21_torch *t = f21_from_led(cdev);
+	unsigned int val;
+	int ret;
+
+	guard(mutex)(&t->lock);
+	ret = regmap_read(t->led->priv->regmap, MT6370_REG_FLEDEN, &val);
+	if (ret || ((val & F21_FLED_MASK) && (val & F21_FLED_MASK) != F21_FLED_ON)) {
+		pr_err_ratelimited("f21-torch: brightness unverified\n");
+		return -EIO;
+	}
+	return (val & F21_FLED_MASK) == F21_FLED_ON;
+}
+
+static ssize_t f21_state_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct led_classdev *cdev = dev_get_drvdata(dev);
+	struct f21_torch *t = f21_from_led(cdev);
+
+	/* brightness_store queues work. Wait for prior requests before sampling. */
+	guard(mutex)(&cdev->led_access);
+	flush_work(&cdev->set_brightness_work);
+	guard(mutex)(&t->lock);
+	if (t->fault || t->blocked || f21_health(t, t->pending, t->pending))
+		return sysfs_emit(buf, "fault\n");
+	if (t->pending)
+		return sysfs_emit(buf, "on\n");
+	return sysfs_emit(buf, "%s\n", time_before(jiffies, t->ready) ? "cooling" : "off");
+}
+static DEVICE_ATTR_RO(f21_state);
+static struct attribute *f21_attrs[] = { &dev_attr_f21_state.attr, NULL };
+ATTRIBUTE_GROUPS(f21);
+
+static int f21_suspend(struct device *dev)
+{
+	struct f21_torch *t = dev_get_drvdata(dev);
+
+	if (!t)
+		return 0;
+	guard(mutex)(&t->lock);
+	t->blocked = true;
+	return f21_off(t);
+}
+
+static int f21_resume(struct device *dev)
+{
+	struct f21_torch *t = dev_get_drvdata(dev);
+
+	if (t) {
+		guard(mutex)(&t->lock);
+		t->blocked = false;
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(f21_pm, f21_suspend, f21_resume);
+
+static void f21_shutdown(struct platform_device *pdev)
+{
+	if (f21_suspend(&pdev->dev))
+		dev_err(&pdev->dev, "Torch OFF unverified\n");
+}
+
+static void f21_release(void *data)
+{
+	struct f21_torch *t = data;
+
+	mutex_lock(&t->lock);
+	t->blocked = true;
+	f21_off(t);
+	mutex_unlock(&t->lock);
+	cancel_delayed_work_sync(&t->check);
+}
+
+static int f21_register(struct device *dev, struct mt6370_led *led, struct fwnode_handle *child)
+{
+	struct led_classdev *cdev = &led->flash.led_cdev;
+	struct led_init_data init = { .fwnode = child };
+	struct f21_torch *t;
+	u32 val;
+	int ret;
+
+	if (!device_is_compatible(dev->parent, "mediatek,mt6371") ||
+	    led->priv->leds_count != 1 || led->led_no != MT6370_LED_FLASH1 ||
+	    fwnode_property_read_u32(child, "led-max-microamp", &val) ||
+	    val != MT6370_ITORCH_MIN_uA || cdev->max_brightness != 1)
+		return -EINVAL;
+	t = devm_kzalloc(dev, sizeof(*t), GFP_KERNEL);
+	if (!t)
+		return -ENOMEM;
+	t->led = led;
+	t->ready = jiffies;
+	led->torch = t;
+	mutex_init(&t->lock);
+	INIT_DELAYED_WORK(&t->check, f21_check);
+	dev_set_drvdata(dev, t);
+	cdev->brightness_set_blocking = f21_set;
+	cdev->brightness_get = f21_get;
+	cdev->groups = f21_groups;
+	ret = devm_add_action_or_reset(dev, f21_release, t);
+	if (ret)
+		return ret;
+	return devm_led_classdev_register_ext(dev, cdev, &init);
+}
+
 static int mt6370_led_register(struct device *parent, struct mt6370_led *led,
 			       struct fwnode_handle *fwnode)
 {
 	struct led_init_data init_data = { .fwnode = fwnode };
 	struct v4l2_flash_config v4l2_config = {};
 	int ret;
+
+	if (of_machine_is_compatible("qin,f21-pro"))
+		return f21_register(parent, led, fwnode);
 
 	ret = devm_led_classdev_flash_register_ext(parent, &led->flash, &init_data);
 	if (ret)
@@ -471,6 +724,8 @@ static int mt6370_init_flash_properties(struct device *dev, struct mt6370_led *l
 
 	lcdev->max_brightness = (val - MT6370_ITORCH_MIN_uA) / MT6370_ITORCH_STEP_uA + 1;
 	lcdev->brightness_set_blocking = mt6370_torch_brightness_set;
+	if (of_machine_is_compatible("qin,f21-pro"))
+		return 0;
 	lcdev->flags |= LED_DEV_CAP_FLASH;
 
 	max_ua = num == 2 ? MT6370_ISTRB_DOUBLE_MAX_uA : MT6370_ISTRB_MAX_uA;
@@ -557,8 +812,10 @@ static struct platform_driver mt6370_led_driver = {
 	.driver = {
 		.name = "mt6370-flashlight",
 		.of_match_table = mt6370_led_of_id,
+		.pm = pm_sleep_ptr(&f21_pm),
 	},
 	.probe = mt6370_led_probe,
+	.shutdown = f21_shutdown,
 };
 module_platform_driver(mt6370_led_driver);
 

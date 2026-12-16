@@ -21,6 +21,10 @@ static __attribute__((__noinline__)) bool f21_canary_changed(const void *buffer,
 	while (bytes >= sizeof(words)) {
 		unsigned long diff;
 
+		/* Keep the prefetch inside the remaining guard range. */
+		if (bytes > 2048)
+			__builtin_prefetch(p + 2048, 0, 0);
+
 		__builtin_memcpy(words, __builtin_assume_aligned(p, sizeof(*words)),
 				 sizeof(words));
 		diff = (words[0] ^ pattern) | (words[1] ^ pattern) |

@@ -1924,7 +1924,30 @@ static int f21_disconnect(struct wiphy *wiphy, struct net_device *dev, u16 reaso
 	return 0;
 }
 
-/* Only a previously observed open infrastructure BSS is eligible. */
+/*
+ * Android can submit the connection before stopping the scheduled scan
+ * that found the network. Disable it on the same command queue before
+ * requesting the channel. The existing stop worker and explicit stop
+ * callback arbitrate the notification under the wiphy lock.
+ */
+static int f21_pno_yield_to_join(struct f21_conn *c)
+{
+	int ret;
+
+	lockdep_assert_held(&c->lock);
+	if (!c->pno_active)
+		return 0;
+
+	ret = mt6761_wifi_pno_enable(&c->pdma, &c->sequence, false);
+	if (ret)
+		return ret;
+
+	c->pno_active = false;
+	c->pno_pending = true;
+	wiphy_work_queue(c->wiphy, &c->pno_stopped);
+	return 0;
+}
+
 static int f21_connect(struct wiphy *wiphy, struct net_device *dev,
 		       struct cfg80211_connect_params *sme)
 {
@@ -1980,7 +2003,7 @@ static int f21_connect(struct wiphy *wiphy, struct net_device *dev,
 	if (c->shutdown || !c->station_up || !c->servicing || c->netdev != dev)
 		goto out;
 	ret = -EBUSY;
-	if (j->state != F21_IDLE || c->pno_active || c->scan_channels ||
+	if (j->state != F21_IDLE || c->scan_channels ||
 	    c->roc_channel || c->join_fault)
 		goto out;
 	ret = -EINVAL;
@@ -2027,8 +2050,12 @@ static int f21_connect(struct wiphy *wiphy, struct net_device *dev,
 	ret = f21_own(c, true);
 	if (ret)
 		goto clear;
-	j->token = ++c->roc_cookie;
-	ret = mt6761_wifi_join_channel(&c->pdma, &c->sequence, j->token, j->link.channel);
+	ret = f21_pno_yield_to_join(c);
+	if (!ret) {
+		j->token = ++c->roc_cookie;
+		ret = mt6761_wifi_join_channel(&c->pdma, &c->sequence, j->token,
+					       j->link.channel);
+	}
 	if (ret) {
 		if (f21_own(c, false)) {
 			f21_stop(c);

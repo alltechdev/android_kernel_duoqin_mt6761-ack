@@ -9,7 +9,7 @@
  * controller at VB2 start with a pending request. During the cold control
  * pass the reservation remains held while IMGO and frames.active stay off.
  * Every operation runs under cam->lock and returns with the receiver stopped.
- * The front sensor alone can remain in standby until the next request.
+ * Only the selected sensor can remain in standby until the next request.
  */
 static bool f21_boot_owner(const struct f21_video_route *route)
 {
@@ -28,10 +28,10 @@ static int f21_boot_idle(struct f21_camera *cam)
 	    cam->frames.fast ||
 	    cam->dest.attempted || !f21_sv_irq_isolated(cam))
 		return -EIO;
-	if (cam->front_parent) {
-		if (cam->front_deadline && ktime_get_ns() >= cam->front_deadline)
-			return f21_front_release(cam);
-		return f21_front_ready(cam);
+	if (cam->standby_parent) {
+		if (cam->standby_deadline && ktime_get_ns() >= cam->standby_deadline)
+			return f21_standby_release(cam);
+		return f21_standby_ready(cam);
 	}
 	for (i = 0; i < ARRAY_SIZE(cam->rails); ++i) {
 		int ret = regulator_is_enabled(cam->rails[i].consumer);
@@ -129,8 +129,12 @@ static int f21_boot_prepare(void *ctx)
 	ret = f21_boot_idle(cam);
 	if (ret)
 		goto fail;
-	if (route->qualified)
-		return s->active && cam->baseline[!route->rear] ? 0 : -EIO;
+	if (route->qualified) {
+		if (s->active && cam->baseline[!route->rear])
+			return 0;
+		ret = -EIO;
+		goto fail;
+	}
 	if (!s->active) {
 		ret = f21_boot_control(route);
 		if (ret)
@@ -153,7 +157,7 @@ static int f21_boot_prepare(void *ctx)
 		return 1;
 	ret = -EIO;
 fail:
-	f21_front_release(cam);
+	f21_standby_release(cam);
 	cam->fault = true;
 	return ret;
 }
@@ -181,13 +185,13 @@ static int f21_boot_frame(void *ctx, void *dst, size_t capacity, u64 *stamp)
 	/* Recheck at admission even if the timer is queued behind this mutex. */
 	if (cam->sleeping)
 		return -EBUSY;
-	if (cam->front_parent) {
-		if (ktime_get_ns() >= cam->front_deadline) {
-			ret = f21_front_release(cam);
+	if (cam->standby_parent) {
+		if (ktime_get_ns() >= cam->standby_deadline) {
+			ret = f21_standby_release(cam);
 			if (ret)
 				goto fail;
 		} else {
-			cancel_delayed_work(&cam->front_expiry);
+			cancel_delayed_work(&cam->standby_expiry);
 		}
 	}
 	/* Only the three completed captures on this route qualify it. */
@@ -208,12 +212,12 @@ static int f21_boot_frame(void *ctx, void *dst, size_t capacity, u64 *stamp)
 	kvfree_sensitive(image, span);
 	if (ret < 0 || (unsigned int)ret != bytes)
 		goto fail;
-	if (cam->front_parent)
-		f21_front_arm(cam);
+	if (cam->standby_parent)
+		f21_standby_arm(cam);
 	route->qualified = true;
 	return ret;
 fail:
-	f21_front_release(cam);
+	f21_standby_release(cam);
 	cam->fault = true;
 	*stamp = 0;
 	return ret < 0 ? ret : -EIO;

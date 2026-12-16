@@ -190,7 +190,17 @@ static int mt6357_gauge_get(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_TEMP:
 		return mt6357_temperature(gauge, &val->intval);
 	case POWER_SUPPLY_PROP_CAPACITY:
-		return mt6357_gauge_capacity(gauge, &val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_NOW:
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		/* Refresh all three estimates under the same lock. CAR stays relative. */
+		ret = mt6357_gauge_capacity(gauge, &val->intval);
+		if (ret)
+			return ret;
+		if (prop == POWER_SUPPLY_PROP_CHARGE_NOW)
+			val->intval = gauge->charge.remaining_uah;
+		else if (prop == POWER_SUPPLY_PROP_CHARGE_FULL)
+			val->intval = gauge->charge.full_uah;
+		return 0;
 	default:
 		return -EINVAL;
 	}
@@ -292,6 +302,8 @@ static const enum power_supply_property mt6357_gauge_props[] = {
 	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_INTERNAL_RESISTANCE,
 	POWER_SUPPLY_PROP_CHARGE_COUNTER,
+	POWER_SUPPLY_PROP_CHARGE_NOW,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_TEMP,

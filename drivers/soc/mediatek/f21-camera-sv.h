@@ -13,6 +13,7 @@ struct f21_sv {
 	bool power_on_pattern;
 	bool set_packing;
 	bool capture_raw10;
+	bool warm;
 	bool rear;
 	bool packing_attempted;
 	bool early_module;
@@ -276,6 +277,15 @@ static inline int f21_sv_reset_pulse(void __iomem *ctl, u32 *ack)
 	return ret;
 }
 
+/* Only shorten repeat samples of an already idle timing generator.
+ * A cold session still qualifies both slots with the full dwell time.
+ * Streaming, VF drain and sensor standby keep their frame-length waits.
+ */
+static inline void f21_sv_idle_dwell(const struct f21_sv *sv)
+{
+	fsleep(sv->warm ? 5000 : 50000);
+}
+
 static inline int f21_sv_reset_checked(struct f21_sv *sv, u32 expected, u32 *ack)
 {
 	void __iomem *ctl = sv->regs + 0x10;
@@ -297,7 +307,7 @@ static inline int f21_sv_reset_checked(struct f21_sv *sv, u32 expected, u32 *ack
 		if (before[i] == U32_MAX)
 			return -EIO;
 	}
-	fsleep(50000);
+	f21_sv_idle_dwell(sv);
 	if (!f21_sv_clock_idle(sv) || readl(sv->regs + 0x44c) != expected ||
 	    readl(sv->regs + F21_SV_CLK_EN) != F21_SV_CLK_STOCK)
 		return -EBUSY;
@@ -326,7 +336,7 @@ static inline int f21_sv_clock_stop(struct f21_sv *sv)
 	state = readl(sv->regs + 0x44c);
 	if ((state & ~0xff0000U) != 0x102)
 		return -EBUSY;
-	fsleep(50000);
+	f21_sv_idle_dwell(sv);
 	if (readl(sv->regs + 0x44c) != state || !f21_sv_clock_idle(sv))
 		return -EBUSY;
 	current_clk = readl(sv->regs + F21_SV_CLK_EN);
@@ -649,7 +659,7 @@ static inline int f21_sv_capture_reset(struct f21_sv *sv,
 	dst->drain_fbc = 0;
 	if (!f21_sv_capture_state(sv, dst, F21_SV_RESET))
 		return -EIO;
-	fsleep(50000);
+	f21_sv_idle_dwell(sv);
 	return f21_sv_capture_state(sv, dst, F21_SV_RESET) ? 0 : -EIO;
 }
 

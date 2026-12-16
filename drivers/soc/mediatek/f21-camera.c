@@ -772,6 +772,7 @@ static int f21_receive_id(void *ctx)
 		.early_module = cam->early_module,
 		.set_packing = cam->set_packing,
 		.capture_raw10 = cam->capture,
+		.warm = cam->frames.active && cam->frames.fast,
 	};
 	const struct f21_csi_io bus = {
 		.ctx = cam, .update = f21_rx_update, .read = f21_rx_read, .wait = f21_rx_delay,
@@ -1496,6 +1497,7 @@ static int f21_camera_mapping(struct device *dev, struct device *larb, int timin
 	dma_addr_t handle;
 	const size_t size = PAGE_ALIGN(2592U * 2 * 1944) + 2 * PAGE_SIZE;
 	struct f21_frame_slot *slot = NULL, *other = NULL;
+	bool reused = false;
 	u32 *page;
 	size_t off;
 	int ret = -EIO;
@@ -1520,7 +1522,8 @@ static int f21_camera_mapping(struct device *dev, struct device *larb, int timin
 		other = &cam->frames.slot[n ^ 1];
 	}
 	if (slot) {
-		if (!slot->page) {
+		reused = !!slot->page;
+		if (!reused) {
 			int status = f21_cache_alloc(dev, slot, size);
 
 			if (status)
@@ -1608,8 +1611,20 @@ static int f21_camera_mapping(struct device *dev, struct device *larb, int timin
 	if (timing_port >= 0) {
 		int changed;
 
-		/* Packed timing uses this destination with IMGO disabled. */
-		memset(page, 0xa5, size);
+		/* A reused slot passed a full canary scan before the alias test.
+		 * Restore only the two overwritten words per page, then check
+		 * every byte again after transferring cache ownership.
+		 */
+		if (reused) {
+			for (off = 0; off < size; off += PAGE_SIZE) {
+				u32 *words = page + off / sizeof(*page);
+
+				WRITE_ONCE(words[0], 0xa5a5a5a5);
+				WRITE_ONCE(words[PAGE_SIZE / sizeof(*words) - 1], 0xa5a5a5a5);
+			}
+		} else {
+			memset(page, 0xa5, size);
+		}
 		/* Finish the fill before validating its initial contents. */
 		mb();
 		if (slot && (!f21_cache_release(slot) || !f21_cache_acquire(slot))) {

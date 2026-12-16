@@ -64,6 +64,9 @@ struct f21_video_route {
 };
 
 struct f21_frame_stream {
+	/* Cleared private storage, owned only while the same sensor is retained. */
+	void *snapshot;
+	size_t snapshot_size;
 	struct f21_video_route route[2];
 	struct f21_capture *peer;
 	int settings_error;
@@ -789,6 +792,9 @@ static int f21_standby_release(struct f21_camera *cam)
 	unsigned int i;
 	int ret, err;
 
+	kvfree(cam->frames.snapshot);
+	cam->frames.snapshot = NULL;
+	cam->frames.snapshot_size = 0;
 	if (!parent)
 		return cam->standby_release_error;
 	cam->standby_parent = NULL;
@@ -2223,7 +2229,19 @@ static int f21_frame_step(struct f21_camera *cam, void **copy, u64 *timestamp)
 
 	mb();
 	off = ktime_get_ns();
-	image = kvmemdup(slot->page + PAGE_SIZE, span, GFP_KERNEL);
+	/* Detach before copying so failure paths always own the live pixels. */
+	image = s->snapshot;
+	if (image) {
+		if (s->snapshot_size != span || !s->fast || !cam->standby_parent) {
+			cam->fault = true;
+			return -EIO;
+		}
+		s->snapshot = NULL;
+		s->snapshot_size = 0;
+		memcpy(image, slot->page + PAGE_SIZE, span);
+	} else {
+		image = kvmemdup(slot->page + PAGE_SIZE, span, GFP_KERNEL);
+	}
 	if (!image) {
 		cam->fault = true;
 		return -ENOMEM;

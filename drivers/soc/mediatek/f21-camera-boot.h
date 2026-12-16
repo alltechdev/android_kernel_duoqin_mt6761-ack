@@ -213,11 +213,18 @@ static int f21_boot_frame(void *ctx, void *dst, size_t capacity, u64 *stamp)
 	ret = f21_pack_raw10(route->rear,
 			     route->rear ? F21_REAR_PACKING : F21_FRONT_PACKING,
 			     image, span, dst, capacity);
-	kvfree_sensitive(image, span);
-	if (ret < 0 || (unsigned int)ret != bytes)
+	if (ret < 0 || (unsigned int)ret != bytes) {
+		kvfree_sensitive(image, span);
 		goto fail;
-	if (cam->standby_parent)
+	}
+	if (cam->standby_parent) {
+		memzero_explicit(image, span);
+		s->snapshot = image;
+		s->snapshot_size = span;
 		f21_standby_arm(cam);
+	} else {
+		kvfree_sensitive(image, span);
+	}
 	route->qualified = true;
 	return ret;
 fail:

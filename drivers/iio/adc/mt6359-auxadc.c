@@ -30,6 +30,7 @@
 #define AUXADC_AVG_TIME_US		10
 #define AUXADC_POLL_DELAY_US		100
 #define AUXADC_TIMEOUT_US		32000
+#define MT6357_BAT_EXTRA_US		280
 #define IMP_STOP_DELAY_US		150
 #define IMP_POLL_DELAY_US		1000
 
@@ -650,6 +651,8 @@ static int mt6359_auxadc_sample_adc_val(struct mt6359_auxadc *adc_dev,
 {
 	const struct mtk_pmic_auxadc_info *cinfo = adc_dev->chip_info;
 	const struct mtk_pmic_auxadc_chan *desc = &cinfo->desc[chan->scan_index];
+	unsigned int avg_us = desc->num_samples * AUXADC_AVG_TIME_US;
+	unsigned int timeout_us = AUXADC_TIMEOUT_US;
 	struct regmap *regmap = adc_dev->regmap;
 	u32 reg, rdy_mask, val, lval;
 	int ret;
@@ -659,8 +662,21 @@ static int mt6359_auxadc_sample_adc_val(struct mt6359_auxadc *adc_dev,
 	if (ret)
 		return ret;
 
-	/* Wait until all samples are averaged */
-	fsleep(desc->num_samples * AUXADC_AVG_TIME_US);
+	/*
+	 * MT6357 BAT_TEMP and VBIF still reported busy on the first two
+	 * reads. Those two retry intervals took about 270 us including
+	 * PWRAP. Move 280 us into the initial sleep, keeping its slack
+	 * and the combined timeout budget. Always check the ready bit.
+	 */
+	if (cinfo == &mt6357_chip_info &&
+	    (chan->scan_index == PMIC_AUXADC_CHAN_BAT_TEMP ||
+	     chan->scan_index == PMIC_AUXADC_CHAN_VBIF)) {
+		usleep_range(avg_us + MT6357_BAT_EXTRA_US,
+			     avg_us + MT6357_BAT_EXTRA_US + avg_us / 4);
+		timeout_us -= MT6357_BAT_EXTRA_US;
+	} else {
+		fsleep(avg_us);
+	}
 
 	reg = cinfo->regs[PMIC_AUXADC_ADC0] + (chan->address << 1);
 	rdy_mask = PMIC_AUXADC_RDY_BIT;
@@ -678,7 +694,7 @@ static int mt6359_auxadc_sample_adc_val(struct mt6359_auxadc *adc_dev,
 	}
 
 	ret = regmap_read_poll_timeout(regmap, reg, val, val & rdy_mask,
-				       AUXADC_POLL_DELAY_US, AUXADC_TIMEOUT_US);
+				       AUXADC_POLL_DELAY_US, timeout_us);
 	if (ret) {
 		dev_dbg(adc_dev->dev, "ADC read timeout for chan %lu\n", chan->address);
 		return ret;

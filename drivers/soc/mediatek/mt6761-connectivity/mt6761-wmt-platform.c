@@ -2262,6 +2262,22 @@ static int f21_get_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 			       BIT_ULL(NL80211_STA_INFO_SIGNAL) |
 			       BIT_ULL(NL80211_STA_INFO_RX_BYTES64) |
 			       BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
+
+		/* Only an activated peer reaches F21_CONNECTED. Authorization
+		 * is a separate controlled-port decision on a secured link.
+		 * Both f21_connect() and rsn_psk_ccmp() exclude PMF, so no
+		 * accepted association uses it. Report the negotiated state
+		 * instead when protected associations are supported.
+		 */
+		info->sta_flags.mask = BIT(NL80211_STA_FLAG_AUTHENTICATED) |
+				       BIT(NL80211_STA_FLAG_ASSOCIATED) |
+				       BIT(NL80211_STA_FLAG_AUTHORIZED) |
+				       BIT(NL80211_STA_FLAG_MFP);
+		info->sta_flags.set = BIT(NL80211_STA_FLAG_AUTHENTICATED) |
+				      BIT(NL80211_STA_FLAG_ASSOCIATED);
+		if (!j->link.akm || j->port.authorized)
+			info->sta_flags.set |= BIT(NL80211_STA_FLAG_AUTHORIZED);
+		info->filled |= BIT_ULL(NL80211_STA_INFO_STA_FLAGS);
 		if (j->rx_rate) {
 			info->rxrate = (struct rate_info){ .legacy = j->rx_rate };
 			info->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);

@@ -11,10 +11,13 @@
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/pm_wakeup.h>
+#include <linux/timekeeping.h>
 #include <linux/regulator/consumer.h>
 #include <linux/workqueue.h>
 
 #include "f21-gsl-chip.h"
+#include "f21-gsl-taps.h"
 #include "f21-gsl-control.h"
 #include "f21-gsl-debug.h"
 #include "f21-gsl-proc.h"
@@ -42,6 +45,9 @@ struct f21_touch {
 	struct gpio_desc *reset;
 	const struct firmware *program, *config;
 	struct input_dev *input;
+	struct input_dev *wake_key;
+	struct f21_taps taps;
+	bool listening, suspended, deferred;
 	struct f21_gsl_chip chip;
 	struct f21_gsl_history history;
 	struct f21_control control;
@@ -155,6 +161,59 @@ static void f21_release_contacts(struct f21_touch *t)
 	memset(&t->history, 0, sizeof(t->history));
 }
 
+static u64 f21_tap_now(void)
+{
+	return ktime_to_ms(ktime_get_boottime());
+}
+
+/* Only a successful pair is visible to Android. Never forward touch
+ * coordinates or service the I2C adapter before its PM callback returns.
+ * Called under io, either by the IRQ thread or on deferred resume.
+ */
+static void f21_listen(struct f21_touch *t)
+{
+	struct gsl_touch_info frame;
+	enum f21_tap_action action;
+	unsigned int count;
+	u64 now = f21_tap_now();
+
+	if (!device_may_wakeup(t->dev))
+		return;
+	if (t->suspended) {
+		if (!t->deferred)
+			pm_wakeup_event(t->dev, 250);
+		t->deferred = true;
+		return;
+	}
+	if (f21_gsl_read_frame(&t->chip.io, &frame))
+		goto reject;
+
+	count = (u8)frame.finger_num;
+	gsl_alg_id_main(&frame);
+	if (count > 1 || frame.finger_num > 1)
+		goto reject;
+	/* Wait for a calibrated sample before accepting a new contact. */
+	if (count && !frame.finger_num)
+		return;
+	if (count && (frame.id[0] < 1 || frame.id[0] > F21_GSL_POINTS))
+		goto reject;
+	action = f21_taps_sample(&t->taps, now, count, frame.x[0], frame.y[0]);
+	if (action == F21_TAP_HOLD) {
+		/* One bounded hold for the two contacts and the release gap. */
+		pm_wakeup_event(t->dev, 750);
+	} else if (action == F21_TAP_WAKE) {
+		pm_wakeup_event(t->dev, 1000);
+		input_report_key(t->wake_key, KEY_WAKEUP, 1);
+		input_sync(t->wake_key);
+		input_report_key(t->wake_key, KEY_WAKEUP, 0);
+		input_sync(t->wake_key);
+	}
+	return;
+reject:
+	/* Discard the sequence, including any remaining down samples. */
+	f21_taps_sample(&t->taps, now, 2, 0, 0);
+}
+
 static irqreturn_t f21_interrupt(int irq, void *data)
 {
 	struct f21_touch *t = data;
@@ -164,6 +223,10 @@ static irqreturn_t f21_interrupt(int irq, void *data)
 	/* Stock samples IRQ service time before monitor/proc busy checks. */
 	tpd_debug_set_time();
 	mutex_lock(&t->io);
+	if (t->listening) {
+		f21_listen(t);
+		goto out;
+	}
 	if (!t->ready)
 		goto out;
 	ret = f21_gsl_read_frame(&t->chip.io, &frame);
@@ -232,10 +295,50 @@ static int f21_pause(struct f21_touch *t, unsigned int reason, bool stop)
 		disable_irq(t->irq);
 		cancel_delayed_work_sync(&t->monitor);
 		mutex_lock(&t->io);
-		t->ready = false;
 		f21_release_contacts(t);
-		ret = f21_reset(t, false);
+		if (t->paused == F21_SCREEN_OFF && t->ready && t->wake_key &&
+		    device_may_wakeup(t->dev)) {
+			ret = enable_irq_wake(t->irq);
+			if (!ret) {
+				f21_ids(t);
+				f21_taps_arm(&t->taps, f21_tap_now());
+				t->listening = true;
+			} else {
+				dev_warn_ratelimited(t->dev, "touch wake unavailable (%d)\n", ret);
+			}
+		}
+		t->ready = false;
+		if (!t->listening)
+			ret = f21_reset(t, false);
 		mutex_unlock(&t->io);
+		if (t->listening)
+			enable_irq(t->irq);
+	} else if (t->listening) {
+		if ((t->paused & ~F21_SYSTEM_SLEEP) == F21_SCREEN_OFF &&
+		    device_may_wakeup(t->dev)) {
+			mutex_lock(&t->io);
+			t->suspended = !!(t->paused & F21_SYSTEM_SLEEP);
+			if (!t->suspended && t->deferred) {
+				t->deferred = false;
+				f21_listen(t);
+			}
+			mutex_unlock(&t->io);
+		} else {
+			disable_irq(t->irq);
+			ret = disable_irq_wake(t->irq);
+			if (ret)
+				dev_warn_ratelimited(t->dev, "touch wake disarm failed (%d)\n", ret);
+			mutex_lock(&t->io);
+			t->listening = false;
+			t->suspended = false;
+			t->deferred = false;
+			/* Unblank uses the normal soft restart on the powered chip.
+			 * An immediate hard reset pulse would be too short.
+			 */
+			if (t->paused)
+				ret = f21_reset(t, false);
+			mutex_unlock(&t->io);
+		}
 	} else if ((t->paused & ~F21_PROC_STOP) && !(was & ~F21_PROC_STOP)) {
 		/* Diagnostic stop already disabled producers, but display/system
 		 * sleep still requires the electrical reset-low policy.
@@ -243,7 +346,8 @@ static int f21_pause(struct f21_touch *t, unsigned int reason, bool stop)
 		mutex_lock(&t->io);
 		ret = f21_reset(t, false);
 		mutex_unlock(&t->io);
-	} else if (was && !t->paused) {
+	}
+	if (was && !t->paused) {
 		mutex_lock(&t->io);
 		ret = f21_gsl_boot(&t->chip, true);
 		t->monitor_errors = 0;
@@ -334,6 +438,30 @@ static int f21_register_input(struct f21_touch *t)
 	else
 		t->input = input;
 	return ret;
+}
+
+/* Keep the original mtk-tpd classes and a working touchscreen even if
+ * optional wake input registration fails.
+ */
+static int f21_register_wake(struct f21_touch *t)
+{
+	struct input_dev *key = devm_input_allocate_device(t->dev);
+	int ret;
+
+	if (!key)
+		return -ENOMEM;
+	key->name = "F21 double tap";
+	key->id.bustype = BUS_HOST;
+	input_set_capability(key, EV_KEY, KEY_WAKEUP);
+	ret = input_register_device(key);
+	if (ret)
+		return ret;
+	mutex_lock(&t->lifecycle);
+	t->wake_key = key;
+	mutex_unlock(&t->lifecycle);
+	/* Expose power/wakeup, initially disabled. The Power HAL opts in. */
+	device_set_wakeup_capable(t->dev, true);
+	return 0;
 }
 
 static void f21_free(struct f21_touch *t)
@@ -465,6 +593,9 @@ static int f21_probe(struct i2c_client *client)
 	if (ret)
 		goto unregister_proc;
 	t->debug_registered = true;
+	ret = f21_register_wake(t);
+	if (ret)
+		dev_warn(dev, "touch wake registration failed (%d)\n", ret);
 	f21_touch_bound(true);
 	dev_info(dev, "GSL3680 at 0x40, algorithm %08x, page read errors %u\n",
 		 gsl_version_id(), t->chip.page_read_errors);
@@ -497,6 +628,7 @@ static void f21_remove(struct i2c_client *client)
 	f21_touch_bound(false);
 	misc_deregister(&t->control.misc);
 	f21_pause(t, F21_REMOVING, true);
+	device_init_wakeup(t->dev, false);
 	drm_panel_remove_follower(&t->display);
 	free_irq(t->irq, t);
 	regulator_disable(t->supply);

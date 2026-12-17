@@ -99,6 +99,9 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #else
 #define CACHEOP_THREAD_WAIT_TIMEOUT			500000ULL	/* Wait 500ms between wait unless woken-up on demand */
 #endif
+/* Allow a longer finite watchdog only after a full, empty wait.
+ * Leave margin below the 1 s Android timeline deadline. */
+#define CACHEOP_THREAD_IDLE_TIMEOUT			750000ULL
 #define CACHEOP_FENCE_WAIT_TIMEOUT			1000ULL		/* Wait 1ms between wait events unless woken-up */
 #define CACHEOP_FENCE_RETRY_ABORT			1000ULL		/* Fence retries that aborts fence operation */
 #define CACHEOP_SEQ_MIDPOINT (IMG_UINT32)	0x7FFFFFFF	/* Where seqNum(s) are rebase, compared at */
@@ -280,6 +283,7 @@ typedef struct _CACHEOP_WORK_QUEUE_
 	CACHEOP_CONFIG	eConfig;
 	IMG_UINT32		ui32Config;
 	IMG_HANDLE		hWorkerThread;
+	IMG_HANDLE		hWorkerEvent;
 	IMG_HANDLE		hDeferredLock;
 	IMG_HANDLE		hThreadWakeUpEvtObj;
 	IMG_HANDLE		hClientWakeUpEvtObj;
@@ -1717,21 +1721,25 @@ static INLINE PVRSRV_ERROR CacheOpQListExec(void)
 static void CacheOpThread(void *pvData)
 {
 	PVRSRV_DATA *psPVRSRVData = pvData;
-	IMG_HANDLE hOSEvent;
+	IMG_UINT64 ui64Timeout = CACHEOP_THREAD_WAIT_TIMEOUT;
 	PVRSRV_ERROR eError;
-
-	/* Open CacheOp thread event object, abort driver if event object open fails */
-	eError = OSEventObjectOpen(gsCwq.hThreadWakeUpEvtObj, &hOSEvent);
-	PVR_LOG_IF_ERROR(eError, "OSEventObjectOpen");
 
 	/* While driver is in good state & loaded, perform pending cache maintenance */
 	while ((psPVRSRVData->eServicesState == PVRSRV_SERVICES_STATE_OK) && gsCwq.bInit)
 	{
 		/* Sleep-wait here until when signalled for new queued CacheOp work items;
 		   when woken-up, drain deferred queue completely before next event-wait */
-		(void) OSEventObjectWaitKernel(hOSEvent, CACHEOP_THREAD_WAIT_TIMEOUT);
+		eError = OSEventObjectWaitKernel(gsCwq.hWorkerEvent, ui64Timeout);
+		ui64Timeout = CACHEOP_THREAD_WAIT_TIMEOUT;
+#if !defined(PVRSRV_SERVER_THREADS_INDEFINITE_SLEEP)
+		if (eError == PVRSRV_ERROR_TIMEOUT)
+		{
+			ui64Timeout = CACHEOP_THREAD_IDLE_TIMEOUT;
+		}
+#endif
 		while (CacheOpIdxSpan(&gsCwq.hWriteCounter, &gsCwq.hReadCounter))
 		{
+			ui64Timeout = CACHEOP_THREAD_WAIT_TIMEOUT;
 			eError = CacheOpQListExec();
 			PVR_LOG_IF_ERROR(eError, "CacheOpQListExec");
 		}
@@ -1739,9 +1747,6 @@ static void CacheOpThread(void *pvData)
 
 	eError = CacheOpQListExec();
 	PVR_LOG_IF_ERROR(eError, "CacheOpQListExec");
-
-	eError = OSEventObjectClose(hOSEvent);
-	PVR_LOG_IF_ERROR(eError, "OSEventObjectClose");
 }
 
 static PVRSRV_ERROR CacheOpBatchExecTimeline(PVRSRV_DEVICE_NODE *psDevNode,
@@ -2013,11 +2018,11 @@ static PVRSRV_ERROR CacheOpBatchExecRangeBased(PVRSRV_DEVICE_NODE *psDevNode,
 
 		OSLockRelease(gsCwq.hDeferredLock);
 		psCacheOpWorkItem = NULL;
-	}
 
-	/* Signal the CacheOp thread to ensure these items get processed */
-	eError = OSEventObjectSignal(gsCwq.hThreadWakeUpEvtObj);
-	PVR_LOG_IF_ERROR(eError, "OSEventObjectSignal");
+		/* A later item may block or fail before the end of the batch. */
+		eError = OSEventObjectSignal(gsCwq.hThreadWakeUpEvtObj);
+		PVR_LOG_IF_ERROR(eError, "OSEventObjectSignal");
+	}
 
 e1:
 	if (psCacheOpWorkItem)
@@ -2399,6 +2404,11 @@ PVRSRV_ERROR CacheOpInit2 (void)
 	gsCwq.pui32InfoPage[CACHEOP_INFO_PGSIZE]   = (IMG_UINT32)gsCwq.uiPageSize;
 	gsCwq.pui32InfoPage[CACHEOP_INFO_LINESIZE] = (IMG_UINT32)gsCwq.uiLineSize;
 
+	/* Subscribe before accepting work. Opening after a signal would
+	 * snapshot the new event count and lose that first notification. */
+	eError = OSEventObjectOpen(gsCwq.hThreadWakeUpEvtObj, &gsCwq.hWorkerEvent);
+	PVR_LOG_GOTO_IF_ERROR(eError, "OSEventObjectOpen", e0);
+
 	/* Set before spawning thread */
 	gsCwq.bInit = IMG_TRUE;
 
@@ -2475,6 +2485,13 @@ void CacheOpDeInit2 (void)
 		} END_LOOP_UNTIL_TIMEOUT();
 		PVR_LOG_IF_ERROR(eError, "OSThreadDestroy");
 		gsCwq.hWorkerThread = NULL;
+	}
+
+	if (gsCwq.hWorkerEvent)
+	{
+		eError = OSEventObjectClose(gsCwq.hWorkerEvent);
+		PVR_LOG_IF_ERROR(eError, "OSEventObjectClose");
+		gsCwq.hWorkerEvent = NULL;
 	}
 
 	if (gsCwq.hClientWakeUpEvtObj)

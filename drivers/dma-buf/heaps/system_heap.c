@@ -19,8 +19,10 @@
 #include <linux/iommu.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/printk.h>
 #include <linux/scatterlist.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/swiotlb.h>
 #include <linux/vmalloc.h>
@@ -59,7 +61,9 @@ struct dma_heap_attachment {
 #define HIGH_ORDER_GFP  (((GFP_HIGHUSER | __GFP_ZERO | __GFP_NOWARN \
 				| __GFP_NORETRY) & ~__GFP_RECLAIM) \
 				| __GFP_COMP)
-static gfp_t order_flags[] = {HIGH_ORDER_GFP, HIGH_ORDER_GFP, LOW_ORDER_GFP};
+static gfp_t order_flags[] __ro_after_init = {
+	HIGH_ORDER_GFP, HIGH_ORDER_GFP, LOW_ORDER_GFP
+};
 /*
  * The selection of the orders used for allocation (1MB, 64K, 4K) is designed
  * to match with the sizes often found in IOMMUs. Using order 4 pages instead
@@ -735,11 +739,40 @@ static struct dma_heap_ops_ext system_uncached_heap_ops = {
 	.recycle = system_heap_recycle,
 };
 
+/*
+ * The F21 Pro GPU imports both cached metadata and uncached pixels via
+ * 32-bit direct DMA. Uncached mappings cannot bounce, and a bounce buffer
+ * can leave the CPU and GPU looking at different copies of the metadata.
+ * Keep normal allocation policy when all memory is already in range.
+ */
+static bool __init system_heap_needs_dma32(void)
+{
+	int node;
+
+	if (!of_machine_is_compatible("qin,f21-pro") || zone_dma32_are_empty())
+		return false;
+
+	for_each_online_node(node) {
+		if (node_end_pfn(node) > PHYS_PFN(SZ_4G))
+			return true;
+	}
+
+	return false;
+}
+
 static int __init system_heap_create(void)
 {
 	struct dma_heap_export_info_ext exp_info;
 	struct dma_heap *sys_uncached_heap;
 	struct dma_heap *sys_heap;
+
+	/* Apply to fresh allocations and recycle top-ups before registering either heap. */
+	if (system_heap_needs_dma32()) {
+		int i;
+
+		for (i = 0; i < NUM_ORDERS; i++)
+			order_flags[i] = (order_flags[i] & ~__GFP_HIGHMEM) | GFP_DMA32;
+	}
 
 	exp_info.name = "system";
 	exp_info.ops = &system_heap_ops;

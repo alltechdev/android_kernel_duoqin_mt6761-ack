@@ -137,6 +137,22 @@ int mt6761_consys_power_init(struct platform_device *pdev, struct mt6761_consys_
 }
 #endif
 
+/* The 4.19 CONSYS power-on parks the GPS LNA pin in its init state before
+ * GPS is first used. Without this the pin keeps the LK output setting until
+ * the first GPS session ends. A failed GPS pin must not stop Wi-Fi or
+ * Bluetooth.
+ */
+static void consys_gps_idle(struct mt6761_consys_power *p)
+{
+	int ret;
+
+	if (!p->gps_pins || (p->held & CONN_GPS_LNA))
+		return;
+	ret = pinctrl_select_state(p->gps_pins, p->gps_init);
+	if (ret)
+		dev_warn(p->res.dev, "GPS LNA idle state failed: %d\n", ret);
+}
+
 static u32 consys_mpu_read(unsigned int field, unsigned int group)
 {
 	struct arm_smccc_res res;
@@ -487,6 +503,7 @@ int mt6761_consys_power_on(struct mt6761_consys_power *p)
 	ret = pinctrl_select_state(p->pins, p->on);
 	if (ret)
 		goto fail;
+	consys_gps_idle(p);
 	udelay(150);
 	/* F21 WMT_SOC.cfg selects co-clock. Hardware drives XO_WCN through
 	 * PWRAP; BSP clk_buf_ctrl tracks the vote for BBLPM only.

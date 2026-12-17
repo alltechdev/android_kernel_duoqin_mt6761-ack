@@ -153,6 +153,48 @@ static void md1_clear_cache(void *base, u32 len)
 }
 
 /*
+ * The F21 MD6293 firmware expects CCB dimensions before HS2. The BSP
+ * preserves this block because ccci_mdinit sets it up via the CCB ports.
+ * Without those ports the AP must supply the same geometry before reset
+ * release. Adapted from MediaTek's 2016 eccci/port/port_smem.c and
+ * port_smem.h at the revision above. Only the 20 assigned 64-byte slots
+ * are ours. Leave the remainder of the 4 KiB control region untouched.
+ */
+static void md1_ccb_init(void __iomem *control)
+{
+	static const struct {
+		u32 dl_page, dl_count;
+		u32 ul_page, ul_count;
+	} slots[] = {
+		{ 1024, 32, 1024, 32 },		/* DHL control */
+		{ 20 * 1024, 6, 128, 1 },	/* exceptions */
+		{ 512, 72, 1024, 32 },		/* protocol */
+		{ 512, 64, 128, 1 },		/* hardware loggers */
+		{ 512, 64, 128, 1 },
+		{ 512, 256, 128, 1 },
+		[6 ... 16] = { 128, 1, 128, 1 },
+		[17] = { 128, 5, 128, 1 },	/* padding */
+		[18] = { 512, 32, 1024, 16 },	/* monitor */
+		[19] = { 65 * 1024, 8, 63 * 1024, 8 }, /* META */
+	};
+	u8 header[64] = {};
+	unsigned int i;
+
+	/* Each half starts with an empty guard and four empty indices.
+	 * The modem fills in the leading guard when it opens the buffer.
+	 */
+	put_unaligned_le32(0xeeff0011, header + 28);
+	put_unaligned_le32(0xeeff0011, header + 60);
+	for (i = 0; i < ARRAY_SIZE(slots); i++) {
+		put_unaligned_le32(slots[i].dl_page, header + 20);
+		put_unaligned_le32(slots[i].dl_page * slots[i].dl_count, header + 24);
+		put_unaligned_le32(slots[i].ul_page, header + 52);
+		put_unaligned_le32(slots[i].ul_page * slots[i].ul_count, header + 56);
+		memcpy_toio(control + i * sizeof(header), header, sizeof(header));
+	}
+}
+
+/*
  * First boot only, under the controller owner's lock. Caller verified each LK
  * reservation against the live DT before mapping sm. Limit writes to the
  * measured F21 MD6293 layout. The NC rings have their own initializer.
@@ -195,10 +237,11 @@ int mt6761_md1_features_clear(struct mt6761_md1_features *f, struct mt6761_md1_p
 	ret = mt6761_md1_check_domain(p, false);
 	if (ret)
 		goto out;
-	/* Exclude the force-assert/DBM gap, CCB control, audio and both rings. */
+	/* Exclude the force-assert/DBM gap, audio and both rings. */
 	nc = sm->nc;
 	memset_io(nc, 0, 63 * 1024);
 	memset_io(nc + 64 * 1024 - 176, 0, 176 + 32 * 1024);
+	md1_ccb_init(nc + 96 * 1024);
 	memset_io(nc + 100 * 1024, 0, 8 * 1024);
 	memset_io(nc + MT6761_CCIF_DFD_OFFSET, 0, f->bank.dfd);
 	md1_clear_cache(map, MT6761_CCIF_CCB_USED);

@@ -447,6 +447,15 @@ static int mt6357_set_amic(struct mt6357_priv *priv, bool enable, unsigned int m
 				   MT6357_AUD_MICBIAS1_DCSW1P_EN_MASK,
 				   MT6357_AUD_MICBIAS1_DCSW1P_DISABLE);
 		if (IS_DCC_BASE(mic_type)) {
+			/* A single-ADC capture can leave the other PGA without a
+			 * PRE_PMD event. Undo the shared DCC setup for both sides.
+			 */
+			regmap_update_bits(priv->regmap, MT6357_AUDENC_ANA_CON0,
+					   MT6357_AUDPREAMPLDCPRECHARGE_MASK |
+					   MT6357_AUDPREAMPLDCCEN_MASK, 0);
+			regmap_update_bits(priv->regmap, MT6357_AUDENC_ANA_CON1,
+					   MT6357_AUDPREAMPRDCPRECHARGE_MASK |
+					   MT6357_AUDPREAMPRDCCEN_MASK, 0);
 			regmap_update_bits(priv->regmap, MT6357_AFE_DCCLK_CFG0,
 					   MT6357_DCCLK_GEN_ON_MASK, MT6357_DCCLK_GEN_OFF);
 			regmap_update_bits(priv->regmap, MT6357_AFE_DCCLK_CFG0,

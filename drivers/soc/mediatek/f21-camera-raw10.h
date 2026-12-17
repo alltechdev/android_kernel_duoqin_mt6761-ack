@@ -46,14 +46,21 @@ static inline int f21_pack_raw10(bool rear, enum f21_raw10 packing, const u8 *sr
 			if (packing == F21_RAW10_LE) {
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 				/* Five-byte groups are unaligned. Never read beyond p[4]. */
-				unsigned int v, high;
+				unsigned int v, high, low;
 
 				memcpy(&v, p, 4);
 				high = ((v >> 2) & 0xff) | ((v >> 4) & 0xff00) |
 				       ((v >> 6) & 0xff0000) | (unsigned int)p[4] << 24;
 				memcpy(d, &high, 4);
-				d[4] = (v & 3) | ((v >> 8) & 12) |
-				       ((v >> 16) & 48) | ((v >> 24) & 192);
+
+				/*
+				 * The low pairs start at bits 0, 10, 20 and 30.
+				 * Their positions within a byte are disjoint, so
+				 * fold the four masked bytes into the last octet.
+				 */
+				low = v & 0xc0300c03U;
+				low |= low >> 16;
+				d[4] = low | (low >> 8);
 #else
 				d[0] = p[0] >> 2 | p[1] << 6;
 				d[1] = p[1] >> 4 | p[2] << 4;

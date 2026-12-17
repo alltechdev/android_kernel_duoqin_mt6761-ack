@@ -6,6 +6,7 @@
  */
 #include <linux/devm-helpers.h>
 #include <linux/iio/consumer.h>
+#include <linux/math64.h>
 #include <linux/mfd/mt6357/registers.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/module.h>
@@ -14,6 +15,7 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
+#include <linux/timekeeping.h>
 #include <linux/unaligned.h>
 
 #include "mt6357-capacity.h"
@@ -27,6 +29,11 @@ struct mt6357_gauge {
 	struct regmap *map;
 	struct mutex lock;
 	struct mt6357_charge charge;
+	s64 avg_stamp_ms;
+	int avg_start_code;
+	int avg_ua;
+	bool avg_started;
+	bool avg_valid;
 	struct delayed_work poll;
 	struct power_supply *psy;
 	int last_capacity;
@@ -41,6 +48,51 @@ struct mt6357_gauge {
 
 static int mt6357_temperature(struct mt6357_gauge *gauge, int *temp);
 static int mt6357_gauge_capacity(struct mt6357_gauge *gauge, int *percent);
+
+/*
+ * Like the F21 4.19 fg_update_sw_iavg() in mtk_battery_daemon.c, use
+ * elapsed boot time and signed CAR, including time spent asleep. Reuse
+ * accepted samples under gauge->lock. Never start a timer for this property.
+ */
+#define MT6357_AVG_MIN_MS	60000
+#define MT6357_AVG_MAX_MS	90000
+
+static void mt6357_update_average(struct mt6357_gauge *gauge, int code, s64 now_ms)
+{
+	s64 elapsed = now_ms - gauge->avg_stamp_ms;
+	int limit = mt6357_current_ua(0x7fff);
+	s64 delta, ua;
+
+	/* The two wrap codes are ambiguous zeros in the 4.19 counter ABI. */
+	if (code == INT_MIN) {
+		gauge->avg_valid = false;
+		gauge->avg_started = false;
+		return;
+	}
+
+	if (gauge->avg_started && elapsed >= 0 && elapsed < MT6357_AVG_MIN_MS)
+		return;
+
+	gauge->avg_valid = false;
+	if (gauge->avg_started && elapsed >= MT6357_AVG_MIN_MS &&
+	    elapsed <= MT6357_AVG_MAX_MS) {
+		/*
+		 * One signed CAR step is 11176 nAh before the F21 95% trim.
+		 * Multiply before dividing to avoid rounding both endpoints
+		 * to the charge_counter ABI's 100 uAh units.
+		 */
+		delta = (s64)code - gauge->avg_start_code;
+		ua = div_s64(delta * 11176 * 95 * 36, elapsed);
+		/* Drop intervals spanning a counter discontinuity or wrap. */
+		if (ua >= -limit && ua <= limit) {
+			gauge->avg_ua = ua;
+			gauge->avg_valid = true;
+		}
+	}
+	gauge->avg_stamp_ms = now_ms;
+	gauge->avg_start_code = code;
+	gauge->avg_started = true;
+}
 
 /* The F21 MT6371 uses the MT6370 charger driver, including its online check. */
 static int mt6357_status(union power_supply_propval *val)
@@ -117,7 +169,8 @@ static int mt6357_release(struct regmap *map)
 	return ret ?: err;
 }
 
-static int mt6357_snapshot(struct regmap *map, bool counter, int *value)
+static int mt6357_snapshot(struct regmap *map, bool counter, int *value,
+			   int *signed_car)
 {
 	unsigned int status, raw, high = 0;
 	int ret, release;
@@ -149,13 +202,20 @@ static int mt6357_snapshot(struct regmap *map, bool counter, int *value)
 	if (ret || release)
 		return ret ?: release;
 
+	if (signed_car) {
+		int code = ((high & 0x7fff) << 5) | (raw >> 11);
+
+		if (high & BIT(15))
+			code -= 0xfffff;
+		*signed_car = code == 0xfffff || code == -0xfffff ? INT_MIN : code;
+	}
 	*value = counter ? mt6357_counter_uah(raw, high) : mt6357_current_ua(raw);
 	return 0;
 }
 
 static int mt6357_read_current(struct regmap *map, int *ua)
 {
-	return mt6357_snapshot(map, false, ua);
+	return mt6357_snapshot(map, false, ua, NULL);
 }
 
 static int mt6357_gauge_get(struct power_supply *psy,
@@ -176,9 +236,15 @@ static int mt6357_gauge_get(struct power_supply *psy,
 		val->intval = gauge->resistance_uohm;
 		return 0;
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
-		return mt6357_snapshot(gauge->map, true, &val->intval);
+		return mt6357_snapshot(gauge->map, true, &val->intval, NULL);
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		return mt6357_read_current(gauge->map, &val->intval);
+	case POWER_SUPPLY_PROP_CURRENT_AVG:
+		if (!gauge->avg_valid ||
+		    ktime_to_ms(ktime_get_boottime()) - gauge->avg_stamp_ms > MT6357_AVG_MAX_MS)
+			return -ENODATA;
+		val->intval = gauge->avg_ua;
+		return 0;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		ret = iio_read_channel_processed(gauge->isense, &mv);
 		if (ret < 0)
@@ -194,6 +260,15 @@ static int mt6357_gauge_get(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		/* Refresh all three estimates under the same lock. CAR stays relative. */
 		ret = mt6357_gauge_capacity(gauge, &val->intval);
+		/*
+		 * At startup Android has no cached level. A transient I/O
+		 * failure can be reported as 0% even if the next read works.
+		 * Try one fresh acquisition. Never retry a valid zero, a busy
+		 * latch or invalid sensor data, and propagate a second error.
+		 */
+		if (prop == POWER_SUPPLY_PROP_CAPACITY &&
+		    (ret == -EIO || ret == -ETIMEDOUT))
+			ret = mt6357_gauge_capacity(gauge, &val->intval);
 		if (ret)
 			return ret;
 		if (prop == POWER_SUPPLY_PROP_CHARGE_NOW)
@@ -254,13 +329,13 @@ static int mt6357_initial_percent(struct mt6357_gauge *gauge, int temp)
 static int mt6357_gauge_capacity(struct mt6357_gauge *gauge, int *percent)
 {
 	union power_supply_propval status;
-	int temp, counter, ret, seed;
+	int temp, counter, code, ret, seed;
 	bool full;
 
 	ret = mt6357_temperature(gauge, &temp);
 	if (ret)
 		return ret;
-	ret = mt6357_snapshot(gauge->map, true, &counter);
+	ret = mt6357_snapshot(gauge->map, true, &counter, &code);
 	if (ret)
 		return ret;
 	full = !mt6357_status(&status) && status.intval == POWER_SUPPLY_STATUS_FULL;
@@ -271,6 +346,7 @@ static int mt6357_gauge_capacity(struct mt6357_gauge *gauge, int *percent)
 			       gauge->resistance_uohm / 1000, full);
 	if (ret < 0)
 		return ret;
+	mt6357_update_average(gauge, code, ktime_to_ms(ktime_get_boottime()));
 	*percent = ret;
 	return 0;
 }
@@ -305,6 +381,7 @@ static const enum power_supply_property mt6357_gauge_props[] = {
 	POWER_SUPPLY_PROP_CHARGE_NOW,
 	POWER_SUPPLY_PROP_CHARGE_FULL,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_CURRENT_AVG,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_TEMP,
 };

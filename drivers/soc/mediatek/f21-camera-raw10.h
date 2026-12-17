@@ -39,6 +39,39 @@ static inline int f21_pack_raw10(bool rear, enum f21_raw10 packing, const u8 *sr
 			memcpy(dst, src, bytes);
 			continue;
 		}
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && __SIZEOF_LONG__ == 8
+		/* Both native widths give an even number of five-byte groups.
+		 * Pack two at once, using one 32-bit lane per group. The high
+		 * octet of pixel four is already in the fifth input byte.
+		 */
+		if (packing == F21_RAW10_LE && !(bytes % 10)) {
+			for (x = 0; x < bytes; x += 10) {
+				const u8 *p = src + x;
+				u8 *d = dst + x;
+				unsigned long v, high, low;
+				unsigned int a, b;
+
+				memcpy(&a, p, 4);
+				memcpy(&b, p + 5, 4);
+				v = a | (unsigned long)b << 32;
+				high = ((v >> 2) & 0x000000ff000000ffUL) |
+				       ((v >> 4) & 0x0000ff000000ff00UL) |
+				       ((v >> 6) & 0x00ff000000ff0000UL) |
+				       (unsigned long)p[4] << 24 | (unsigned long)p[9] << 56;
+				/* Only the bottom byte of each folded lane is used. */
+				low = v & 0xc0300c03c0300c03UL;
+				low |= low >> 16;
+				low |= low >> 8;
+				a = high;
+				b = high >> 32;
+				memcpy(d, &a, 4);
+				d[4] = low;
+				memcpy(d + 5, &b, 4);
+				d[9] = low >> 32;
+			}
+			continue;
+		}
+#endif
 		for (x = 0; x < bytes; x += 5) {
 			const u8 *p = src + x;
 			u8 *d = dst + x;

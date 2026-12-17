@@ -16,6 +16,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <sound/soc.h>
+#include "mt6761-f21-capture.h"
 
 enum f21_link {
 	F21_DL1,
@@ -27,6 +28,7 @@ enum f21_link {
 };
 
 struct f21_card {
+	struct f21_mic mic;
 	struct snd_soc_card card;
 	struct snd_soc_dai_link links[F21_LINKS];
 	struct snd_soc_dai_link_component cpus[F21_LINKS];
@@ -115,6 +117,7 @@ static void f21_init_links(struct f21_card *priv)
 		if (i == F21_ADDA) {
 			link->codecs = &priv->codec;
 			link->no_pcm = 1;
+			link->init = f21_mic_init;
 			continue;
 		}
 
@@ -161,6 +164,8 @@ static int f21_probe(struct platform_device *pdev)
 
 	f21_init_links(priv);
 	card = &priv->card;
+	snd_soc_card_set_drvdata(card, &priv->mic);
+	card->fixup_controls = f21_mic_fixup;
 	card->dev = dev;
 	card->name = "mt-snd-card";
 	card->owner = THIS_MODULE;

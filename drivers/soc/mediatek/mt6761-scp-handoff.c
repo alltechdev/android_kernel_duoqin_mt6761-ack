@@ -40,7 +40,7 @@
 #include "mt6761-scp-sensor.h"
 
 static bool __init scp_image_matches(const void __iomem *src, size_t len,
-				     const char *hex)
+				     const char *hex, const char *alternate)
 {
 	u8 expected[SHA256_DIGEST_SIZE], digest[SHA256_DIGEST_SIZE], buf[256];
 	struct sha256_ctx ctx;
@@ -58,7 +58,11 @@ static bool __init scp_image_matches(const void __iomem *src, size_t len,
 		len -= n;
 	}
 	sha256_final(&ctx, digest);
-	return !memcmp(digest, expected, sizeof(digest));
+	if (!memcmp(digest, expected, sizeof(digest)))
+		return true;
+
+	return alternate && !hex2bin(expected, alternate, sizeof(expected)) &&
+	       !memcmp(digest, expected, sizeof(digest));
 }
 
 #define CM4_HOST_IRQ	0x1c
@@ -1032,9 +1036,11 @@ static int __init scp_check_preload(struct platform_device *pdev)
 	if (!image)
 		return -ENOMEM;
 	loader = scp_image_matches(image, 0x438,
-			"f975f95addbe5aabab87874fbd1718dd470848e68445481c188345937b457d42");
+			"f975f95addbe5aabab87874fbd1718dd470848e68445481c188345937b457d42", NULL);
+	/* The 2021 and 2024 F21 RTOS images differ only in the build timestamp. */
 	rtos = scp_image_matches(image + 0x800, 0x84410,
-			"8ab9d251aeadc89577cfc5e5f1b4d589f1080ecb4e60f0883fe13105d581a93f");
+			"8ab9d251aeadc89577cfc5e5f1b4d589f1080ecb4e60f0883fe13105d581a93f",
+			"59c650844dab8e07415f7ad33ab74bf30979700a21ef675d557ec5a8c6dfcc04");
 	if (loader && rtos && res.end <= U32_MAX)
 		ret = scp_check_tcm(pdev, image, fw->base, shared->base);
 	else

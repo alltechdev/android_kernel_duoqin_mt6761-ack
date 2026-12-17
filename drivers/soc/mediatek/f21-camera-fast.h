@@ -26,7 +26,7 @@ static int f21_fast_armed(struct f21_camera *cam)
 	for (i = 0; i < 4; ++i) {
 		u32 busy, pending;
 
-		fsleep(1000);
+		usleep_range(1000, 1050);
 		if (regmap_read(map, 0, &busy) ||
 		    regmap_read(map, 0x280 + port * 4, &pending) || busy || pending ||
 		    readl(cam->sv + 0x44c) != 0x102 || readl(cam->sv + 0x448) ||

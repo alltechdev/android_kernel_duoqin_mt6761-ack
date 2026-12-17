@@ -411,7 +411,13 @@ static int f21_sv_quiet(struct f21_camera *cam)
 	if (!map)
 		return -ENODEV;
 	for (i = 0; i < 40; i++) {
-		fsleep(1000);
+		/* Keep four full 1 ms waits. After any activity retain
+		 * the original retry cadence for the rest of this check.
+		 */
+		if (cam->frames.active && cam->frames.fast && i == consecutive)
+			usleep_range(1000, 1050);
+		else
+			fsleep(1000);
 		ret = regmap_read(map, 0, &active);
 		if (!ret)
 			ret = regmap_read(map, 0x280 + 4 * port, &pending);

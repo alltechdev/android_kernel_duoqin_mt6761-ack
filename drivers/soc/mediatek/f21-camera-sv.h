@@ -283,7 +283,11 @@ static inline int f21_sv_reset_pulse(void __iomem *ctl, u32 *ack)
  */
 static inline void f21_sv_idle_dwell(const struct f21_sv *sv)
 {
-	fsleep(sv->warm ? 5000 : 50000);
+	/* Bound timer slack on repeats without reducing the idle dwell. */
+	if (sv->warm)
+		usleep_range(5000, 5050);
+	else
+		fsleep(50000);
 }
 
 static inline int f21_sv_reset_checked(struct f21_sv *sv, u32 expected, u32 *ack)

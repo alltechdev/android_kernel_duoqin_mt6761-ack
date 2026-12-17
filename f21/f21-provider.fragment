@@ -2,6 +2,7 @@
 # Merge with the pinned GKI base only after platform-core.patch/source review.
 # The board still gates unqualified MMC; every omitted subsystem remains debt.
 CONFIG_ARCH_MEDIATEK=y
+CONFIG_NO_HZ_IDLE_EARLY_FALLBACK=y
 CONFIG_RD_XZ=y
 CONFIG_COMMON_CLK_MT6761=y
 CONFIG_COMMON_CLK_MT6765_MIPI0ASYS=y

@@ -193,6 +193,9 @@ static void cpuidle_idle_call(bool stop_tick)
 	}
 
 	if (cpuidle_not_available(drv, dev)) {
+		/* Let NO_HZ check pending work before the first idle tick. */
+		if (IS_ENABLED(CONFIG_NO_HZ_IDLE_EARLY_FALLBACK) && !drv)
+			stop_tick = true;
 		idle_call_stop_or_retain_tick(stop_tick);
 
 		default_idle_call();

@@ -146,6 +146,17 @@ config NO_HZ_FULL
 
 endchoice
 
+config NO_HZ_IDLE_EARLY_FALLBACK
+	bool "Check for tickless idle immediately without a CPU idle driver"
+	depends on NO_HZ_IDLE
+	help
+	  When no CPU idle driver is available, ask the timer core whether
+	  the tick can stop on entry to the idle loop. This avoids waiting
+	  for the first scheduler tick during long idle intervals. Short
+	  intervals may incur additional clock event programming overhead.
+
+	  If unsure, say N.
+
 config CONTEXT_TRACKING_USER
 	bool
 	depends on HAVE_CONTEXT_TRACKING_USER

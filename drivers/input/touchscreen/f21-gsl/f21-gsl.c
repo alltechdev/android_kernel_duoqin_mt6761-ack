@@ -451,6 +451,8 @@ static int f21_register_wake(struct f21_touch *t)
 	if (!key)
 		return -ENOMEM;
 	key->name = "F21 double tap";
+	/* Keep InputReader from grouping this wake key with mtk-kpd. */
+	key->phys = "f21-double-tap/input0";
 	key->id.bustype = BUS_HOST;
 	input_set_capability(key, EV_KEY, KEY_WAKEUP);
 	ret = input_register_device(key);

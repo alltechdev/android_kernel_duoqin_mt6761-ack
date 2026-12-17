@@ -18,6 +18,7 @@ struct mt6761_hci {
 	struct sk_buff *partial;
 	struct sk_buff_head queue;
 	struct work_struct tx;
+	bool tx_pending; /* Protected by queue.lock */
 	unsigned int sniff_handle; /* handle + 1 while awaiting a response */
 	const struct mt6761_bt_port *port;
 	enum {
@@ -140,9 +141,25 @@ static void mt6761_writable(void *context)
 	unsigned long flags;
 
 	spin_lock_irqsave(&bt->queue.lock, flags);
-	if (bt->state == MT6761_RUNNING)
+	if (bt->state == MT6761_RUNNING && bt->tx_pending)
 		schedule_work(&bt->tx);
 	spin_unlock_irqrestore(&bt->queue.lock, flags);
+}
+
+/*
+ * A shared STP ACK may belong to another client. Only wake an active
+ * transfer or retry. A new enqueue always schedules its own work.
+ * Keep tx_pending set from dequeue through any -EAGAIN requeue, since
+ * the only ACK freeing a slot can arrive while the skb is off the list.
+ */
+static struct sk_buff *mt6761_dequeue(struct mt6761_hci *bt)
+{
+	struct sk_buff *skb;
+
+	guard(spinlock_irqsave)(&bt->queue.lock);
+	skb = __skb_dequeue(&bt->queue);
+	bt->tx_pending = !!skb;
+	return skb;
 }
 
 static void mt6761_tx(struct work_struct *work)
@@ -152,7 +169,7 @@ static void mt6761_tx(struct work_struct *work)
 	struct sk_buff *skb;
 	int ret;
 
-	while (READ_ONCE(bt->state) == MT6761_RUNNING && (skb = skb_dequeue(&bt->queue))) {
+	while (READ_ONCE(bt->state) == MT6761_RUNNING && (skb = mt6761_dequeue(bt))) {
 		bool sniff = skb->len == 4 + sizeof(struct hci_cp_sniff_subrate) &&
 			     skb->data[0] == HCI_COMMAND_PKT &&
 			     get_unaligned_le16(skb->data + 1) == HCI_OP_SNIFF_SUBRATE &&
@@ -254,6 +271,7 @@ static int mt6761_flush(struct hci_dev *hdev)
 	cancel_work_sync(&bt->tx);
 	skb_queue_purge(&bt->queue);
 	spin_lock_irq(&bt->queue.lock);
+	bt->tx_pending = false;
 	if (bt->state == MT6761_FLUSHING)
 		WRITE_ONCE(bt->state, MT6761_RUNNING);
 	spin_unlock_irq(&bt->queue.lock);

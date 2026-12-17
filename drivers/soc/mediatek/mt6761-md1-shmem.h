@@ -24,6 +24,7 @@
 struct mt6761_md1_shmem {
 	struct mt6761_ccif_bank4 bank;
 	void __iomem *nc;
+	u32 audio_phys;
 	u8 *scratch;
 	enum {
 		MD1_SM_UNMAPPED,
@@ -89,6 +90,10 @@ static inline int mt6761_md1_shmem_map(struct device *dev, struct mt6761_md1_shm
 	sm->bank = checked;
 	sm->scratch = scratch;
 	sm->nc = nc;
+	/* Translation checked the entire AP range fits the 32-bit SMEM ABI.
+	 * The modem's bank.view.nc_base is in a different address space.
+	 */
+	sm->audio_phys = layout->nc.base + MT6761_CCIF_AUDIO_OFFSET;
 	sm->state = MD1_SM_MAPPED;
 	return 0;
 }

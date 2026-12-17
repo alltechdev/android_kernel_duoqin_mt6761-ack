@@ -75,6 +75,8 @@ struct mt6761_ccif_inputs {
 };
 
 #define MT6761_CCIF_BANK4_BASE		0x40000000U
+#define MT6761_CCIF_AUDIO_OFFSET	(108U * 1024)
+#define MT6761_CCIF_AUDIO_BYTES		(52U * 1024)
 #define MT6761_CCIF_DFD_OFFSET		0x100000U
 #define MT6761_CCIF_RAW_OFFSET		0x200000U
 /* port_smem.c sizes after rounding each DHL, monitor and META user to 4 KiB. */
@@ -288,8 +290,8 @@ static inline int mt6761_ccif_payload(u8 id, const struct mt6761_ccif_bank4 *b,
 		words[0] = phy;
 		return 8;
 	case MT6761_RT_AUDIO:
-		words[0] = nc + 108 * 1024;
-		words[1] = 52 * 1024;
+		words[0] = nc + MT6761_CCIF_AUDIO_OFFSET;
+		words[1] = MT6761_CCIF_AUDIO_BYTES;
 		return 8;
 	case MT6761_RT_MULTI_MPU:
 		return 0;

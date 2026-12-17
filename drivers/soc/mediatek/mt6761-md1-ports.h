@@ -19,6 +19,7 @@
 #define MD1_PORT_MTU	3456U
 #define MD1_PORT_HDR	16U
 #define MD1_PORT_MAX	3584U
+#define MD1_PORT_AUDIO	4
 #define MD1_PORT_FS	14
 #define MD1_PORT_RPC	32
 
@@ -78,7 +79,7 @@ struct mt6761_md1_route {
 
 /* Order follows the MD1 character minors 1..27. Zero RX is ioctl-only. */
 static const struct mt6761_md1_route md1_routes[] = {
-	{ "ccci_aud",          4,   5, 0, 0xff, true, 0 },
+	{ "ccci_aud", MD1_PORT_AUDIO, 5, 0, 0xff, true, 0 },
 	{ "ccci_md_log_ctrl",  6,   8, 1, 6, false, 0 },
 	{ "ttyC0",            10,  12, 5, 0xff, false, 0 },
 	{ "ccci_fs",          14,  15, 4, 1, true, 0 },

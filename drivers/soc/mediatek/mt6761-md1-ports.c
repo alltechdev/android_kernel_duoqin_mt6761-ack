@@ -3,12 +3,14 @@
  * Copyright (C) 2016-2019 MediaTek Inc.
  * MD6293 userspace ABI adapted from F21 Pro 4.19
  * 032680ae0e12609682d8338738559392d79cbb1b, drivers/misc/mediatek/eccci/
- * port/{port_char,port_rpc,port_proxy}.c and fsm/{ccci_fsm,ccci_fsm_ioctl}.c.
+ * port/{port_char,port_rpc,port_proxy,port_smem}.c, inc/ccci_core.h
+ * and fsm/{ccci_fsm,ccci_fsm_ioctl}.c.
  */
 #include <linux/compat.h>
 #include <linux/delay.h>
 #include <linux/kref.h>
 #include <linux/miscdevice.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/poll.h>
 #include <linux/skbuff.h>
@@ -45,6 +47,9 @@ struct mt6761_md1_ports {
 	struct device *dev;
 	struct md1_port port[MD1_PORT_COUNT];
 	struct md1_port monitor;
+	struct md1_port raw_audio;
+	u32 audio_phys;
+	bool audio_registered;
 	struct mutex config_lock;
 	u32 user_boot_mode;
 	u32 sim_type;
@@ -350,7 +355,7 @@ int mt6761_md1_ports_frame(void *data, u32 queue, const u8 *frame, u32 bytes)
 		return index;
 	port = &p->port[index];
 	rx = port->route->rx;
-	if (!atomic_read(&port->opened) && rx != 4 && rx != 10 &&
+	if (!atomic_read(&port->opened) && rx != MD1_PORT_AUDIO && rx != 10 &&
 	    rx != MD1_PORT_IPC && !md1_boot_port(port->route))
 		return 0;
 	if (rx == MD1_PORT_IPC && skb_queue_empty(&port->rx))
@@ -793,6 +798,10 @@ static long md1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	if (READ_ONCE(p->dead))
 		return -ENODEV;
+	/* The audio HAL needs modem state, never monitor or SIM controls. */
+	if (port->route && port->route->rx == MD1_PORT_AUDIO &&
+	    cmd != _IOR('C', 1, unsigned int))
+		return -ENOTTY;
 	if (port->route && port->route->rx == MD1_PORT_IPC) {
 		int ret;
 
@@ -933,6 +942,62 @@ static long md1_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	}
 }
 
+/* SMEM_USER_RAW_AUDIO has no message queue. The shared VMA holds the
+ * file open, including its exclusive claim, until the last unmap.
+ */
+static int md1_audio_release(struct inode *inode, struct file *file)
+{
+	struct md1_port *port = file->private_data;
+
+	atomic_set_release(&port->opened, MD1_FREE);
+	md1_put(port->ports);
+	return 0;
+}
+
+static long md1_audio_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct md1_port *port = file->private_data;
+	struct mt6761_md1_ports *p = port->ports;
+
+	if (READ_ONCE(p->dead))
+		return -ENODEV;
+	switch (cmd) {
+	case _IOR('C', 48, unsigned int):
+		return put_user(p->audio_phys, (u32 __user *)arg);
+	case _IOR('C', 49, unsigned int):
+		return put_user(MT6761_CCIF_AUDIO_BYTES, (u32 __user *)arg);
+	default:
+		return -ENOTTY;
+	}
+}
+
+static int md1_audio_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct md1_port *port = file->private_data;
+	struct mt6761_md1_ports *p = port->ports;
+
+	if (READ_ONCE(p->dead))
+		return -ENODEV;
+	if (vma->vm_pgoff || !(vma->vm_flags & VM_SHARED) || (vma->vm_flags & VM_EXEC))
+		return -EINVAL;
+	/* Never round into RAW_USB or the normal CCIF ring on larger pages. */
+	if (!PAGE_ALIGNED(p->audio_phys) || !PAGE_ALIGNED(MT6761_CCIF_AUDIO_BYTES))
+		return -EOPNOTSUPP;
+	vm_flags_clear(vma, VM_MAYEXEC);
+	/* Match the devm_ioremap_wc() alias of this permanent LK reservation. */
+	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+	return vm_iomap_memory(vma, p->audio_phys, MT6761_CCIF_AUDIO_BYTES);
+}
+
+static const struct file_operations md1_audio_ops = {
+	.owner = THIS_MODULE,
+	.open = md1_open,
+	.release = md1_audio_release,
+	.unlocked_ioctl = md1_audio_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+	.mmap = md1_audio_mmap,
+};
+
 static const struct file_operations md1_monitor_ops = {
 	.owner = THIS_MODULE,
 	.open = md1_open,
@@ -964,6 +1029,8 @@ static void md1_unregister(void *data)
 	WRITE_ONCE(p->dead, true);
 	up_write(&p->access);
 	wake_up_interruptible(&p->events_wait);
+	if (p->audio_registered)
+		misc_deregister(&p->raw_audio.misc);
 	while (p->status_registered)
 		misc_deregister(&p->status[--p->status_registered].misc);
 	if (p->monitor_registered) {
@@ -1007,6 +1074,11 @@ struct mt6761_md1_ports *mt6761_md1_ports_alloc(struct device *dev,
 		node->misc.minor = MISC_DYNAMIC_MINOR;
 		node->misc.fops = &md1_status_ops;
 	}
+	p->raw_audio.ports = p;
+	p->raw_audio.misc.parent = dev;
+	p->raw_audio.misc.name = "ccci_raw_audio";
+	p->raw_audio.misc.minor = MISC_DYNAMIC_MINOR;
+	p->raw_audio.misc.fops = &md1_audio_ops;
 	p->monitor.ports = p;
 	p->monitor.misc.parent = dev;
 	p->monitor.misc.name = "ccci_monitor";
@@ -1060,6 +1132,13 @@ int mt6761_md1_ports_register(struct mt6761_md1_ports *p, int (*control)(void *,
 		}
 		p->status_registered++;
 	}
+	p->audio_phys = p->ctrl->power.shmem->audio_phys;
+	ret = misc_register(&p->raw_audio.misc);
+	if (ret) {
+		md1_unregister(p);
+		return ret;
+	}
+	p->audio_registered = true;
 	ret = misc_register(&p->monitor.misc);
 	if (ret) {
 		md1_unregister(p);

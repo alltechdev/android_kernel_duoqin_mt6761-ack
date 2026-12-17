@@ -5,9 +5,12 @@
  */
 /* MT6761 register data: Copyright (c) 2019 MediaTek Inc. */
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
+#include <linux/mfd/mt6357/registers.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -1495,8 +1498,33 @@ static bool pwrap_is_fsm_idle_and_sync_idle(struct pmic_wrapper *wrp)
 		(val & PWRAP_STATE_SYNC_IDLE0);
 }
 
+/*
+ * MT6761 thermal sampling repeatedly reads the MT6357 FG latch control.
+ * On its first busy response, retry the controller status once after
+ * the usual minimum sleep. Skip this if already delayed. Keep the
+ * original timeout and sleeping fallback. Do not resubmit the PMIC
+ * command or bypass WFVLDCLR.
+ */
+static bool pwrap_read16_ready(struct pmic_wrapper *wrp, ktime_t *retry_until)
+{
+	ktime_t deadline = *retry_until;
+
+	if (pwrap_is_fsm_vldclr(wrp))
+		return true;
+	if (!deadline)
+		return false;
+
+	*retry_until = 0;
+	if (ktime_after(ktime_get(), deadline))
+		return false;
+
+	udelay((PWRAP_POLL_DELAY_US >> 2) + 1);
+	return pwrap_is_fsm_vldclr(wrp);
+}
+
 static int pwrap_read16(struct pmic_wrapper *wrp, u32 adr, u32 *rdata)
 {
+	ktime_t retry_until = 0;
 	bool tmp;
 	int ret;
 	u32 val;
@@ -1512,10 +1540,15 @@ static int pwrap_read16(struct pmic_wrapper *wrp, u32 adr, u32 *rdata)
 		val = adr;
 	else
 		val = (adr >> 1) << 16;
-	pwrap_writel(wrp, val, PWRAP_WACS2_CMD);
 
-	ret = readx_poll_timeout(pwrap_is_fsm_vldclr, wrp, tmp, tmp,
-				 PWRAP_POLL_DELAY_US, PWRAP_POLL_TIMEOUT_US);
+	if (wrp->master->type == PWRAP_MT6761 &&
+	    wrp->slave->type == PMIC_MT6357 && adr == MT6357_FGADC_CON1)
+		retry_until = ktime_add_us(ktime_get(), PWRAP_POLL_DELAY_US);
+
+	pwrap_writel(wrp, val, PWRAP_WACS2_CMD);
+	ret = read_poll_timeout(pwrap_read16_ready, tmp, tmp,
+				PWRAP_POLL_DELAY_US, PWRAP_POLL_TIMEOUT_US,
+				false, wrp, &retry_until);
 	if (ret)
 		return ret;
 

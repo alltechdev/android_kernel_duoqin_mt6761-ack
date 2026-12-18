@@ -17,6 +17,9 @@ struct mt6761_voice {
 	unsigned int saved;
 };
 
+struct mt6761_afe_pcm;
+
+int mt6761_voice_recover(struct mt6761_afe_pcm *pcm);
 extern const struct snd_soc_dai_ops mt6761_voice_ops;
 
 #endif

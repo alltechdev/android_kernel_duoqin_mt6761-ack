@@ -9,6 +9,7 @@
  * Author: Michael Hsiao <michael.hsiao@mediatek.com>
  * Original voice driver by Chipeng Chang.
  */
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/regmap.h>
 #include <sound/pcm_params.h>
@@ -95,6 +96,22 @@ static int md1_disable(struct mt6761_afe_pcm *pcm)
 	return err;
 }
 
+/*
+ * ASoC holds runtime PM across DAI startup and shutdown. Retry only the
+ * retained masks, before giving another stream access to the idle AFE.
+ */
+int mt6761_voice_recover(struct mt6761_afe_pcm *pcm)
+{
+	lockdep_assert_held(&pcm->open_lock);
+	if (pcm->voice.open || pcm->open_count)
+		return -EBUSY;
+
+	guard(spinlock_irqsave)(&pcm->lock);
+	if (pcm->voice.configured || pcm->voice.started)
+		return -EBUSY;
+	return md1_disable(pcm);
+}
+
 static int md1_enable(struct mt6761_afe_pcm *pcm)
 {
 	struct regmap *map = pcm->afe->regmap;
@@ -170,8 +187,11 @@ static int md1_startup(struct snd_pcm_substream *s, struct snd_soc_dai *dai)
 	if (pcm->open_count || (voice->open & bit))
 		return -EBUSY;
 	if (!voice->open) {
-		if (voice->owned)
-			return -EBUSY;
+		if (voice->owned) {
+			ret = mt6761_voice_recover(pcm);
+			if (ret)
+				return ret;
+		}
 		ret = md1_idle(pcm->afe->regmap, &voice->saved);
 		if (ret)
 			return ret;
@@ -259,11 +279,26 @@ static int md1_hw_free(struct snd_pcm_substream *s, struct snd_soc_dai *dai)
 static void md1_shutdown(struct snd_pcm_substream *s, struct snd_soc_dai *dai)
 {
 	struct mt6761_afe_pcm *pcm = mt6761_pcm(snd_soc_dai_get_drvdata(dai));
+	int ret;
 
 	guard(mutex)(&pcm->open_lock);
-	if (md1_hw_free(s, dai))
-		dev_err(pcm->afe->dev, "Failed to release MD1 speech route\n");
+	ret = md1_hw_free(s, dai);
 	pcm->voice.open &= ~BIT(s->stream);
+	if (!ret)
+		return;
+
+	dev_err(pcm->afe->dev, "Failed to release MD1 speech route: %d\n", ret);
+	if (pcm->voice.open)
+		return;
+
+	/* Last close. Sleep outside the IRQ lock, before dropping runtime PM. */
+	for (int i = 0; i < 2; i++) {
+		usleep_range(1000, 1250);
+		ret = mt6761_voice_recover(pcm);
+		if (!ret)
+			return;
+	}
+	dev_err(pcm->afe->dev, "MD1 speech cleanup pending: %d\n", ret);
 }
 
 const struct snd_soc_dai_ops mt6761_voice_ops = {

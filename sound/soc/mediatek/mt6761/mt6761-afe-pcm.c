@@ -49,8 +49,13 @@ static int mt6761_startup(struct snd_pcm_substream *s, struct snd_soc_dai *dai)
 	int ret;
 
 	guard(mutex)(&pcm->open_lock);
-	if (pcm->voice.open || pcm->voice.owned)
+	if (pcm->voice.open)
 		return -EBUSY;
+	if (pcm->voice.owned) {
+		ret = mt6761_voice_recover(pcm);
+		if (ret)
+			return ret;
+	}
 
 	/* PCM 0 and PCM 7 share DL1. The common helper sets the IRQ owner. */
 	if (dai->id == MT6761_MEMIF_DL1 && afe->memif[dai->id].substream)

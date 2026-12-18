@@ -833,6 +833,7 @@ static void f21_rx_ethernet(struct f21_conn *c, const u8 *frame, size_t bytes)
 {
 	struct net_device *dev = c->netdev;
 	struct f21_join *j = &c->join;
+	struct mt6761_ap_peer *peer = NULL;
 	struct mt6761_wifi_msdu msdu;
 	struct sk_buff *skb;
 	int ret;
@@ -842,6 +843,8 @@ static void f21_rx_ethernet(struct f21_conn *c, const u8 *frame, size_t bytes)
 	if (c->sap_up && c->sap.running && !c->sap.peer_fault) {
 		ret = mt6761_ap_data_rx(&c->sap.clients, &c->sap.data, dev->dev_addr,
 					c->sap.settings.channel, frame, bytes, &msdu);
+		if (!ret)
+			peer = &c->sap.clients.slots[msdu.sap_index];
 	} else if (c->station_up && j->state == F21_CONNECTED) {
 		ret = mt6761_wifi_rx_msdu(frame, bytes, dev->dev_addr, j->ap.bssid,
 					   j->link.channel, j->link.akm ? &j->port : NULL,
@@ -865,7 +868,11 @@ static void f21_rx_ethernet(struct f21_conn *c, const u8 *frame, size_t bytes)
 		dev->stats.rx_dropped++;
 		return;
 	}
-	if (c->station_up) {
+	/* The transport mutex keeps the validated peer alive through delivery. */
+	if (peer) {
+		peer->rx_packets++;
+		peer->rx_bytes += msdu.length;
+	} else {
 		j->rx_packets++;
 		j->rx_bytes += msdu.length;
 		j->rx_rate = msdu.legacy_rate;
@@ -987,6 +994,7 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 	f21_sap_event(c, &msg);
 	f21_sap_tx_done(c, &msg);
 	if (c->sap.running && !mt6761_ap_peer_activate(&c->sap.clients, &msg)) {
+		c->sap.clients.slots[msg.payload[6]].connected_at = ktime_get_boottime_seconds();
 		if (f21_sap_active(&c->sap) == 1 && f21_sap_info(c, &c->sap.settings))
 			c->sap.peer_fault = true;
 		else if (c->sap.early_eapol[msg.payload[6]])
@@ -2222,9 +2230,13 @@ static int f21_sap_station_info(struct f21_sap *ap, struct mt6761_ap_peer *p,
 	if (!ap->running || !p || !p->aid || p->phase == MT6761_PEER_REMOVING)
 		return -ENOENT;
 	info->generation = ap->generation;
+	/* f21_change_station rejects MFP. Report it off for this AP until
+	 * the driver negotiates protection and tracks it per association.
+	 */
 	info->sta_flags.mask = BIT(NL80211_STA_FLAG_AUTHENTICATED) |
 			       BIT(NL80211_STA_FLAG_ASSOCIATED) |
 			       BIT(NL80211_STA_FLAG_AUTHORIZED) |
+			       BIT(NL80211_STA_FLAG_MFP) |
 			       BIT(NL80211_STA_FLAG_SHORT_PREAMBLE) |
 			       BIT(NL80211_STA_FLAG_WME);
 	info->sta_flags.set = BIT(NL80211_STA_FLAG_AUTHENTICATED);
@@ -2238,6 +2250,14 @@ static int f21_sap_station_info(struct f21_sap *ap, struct mt6761_ap_peer *p,
 		info->sta_flags.set |= BIT(NL80211_STA_FLAG_WME);
 	info->signal = mt6761_wifi_rcpi_mbm(p->rcpi) / 100;
 	info->filled = BIT_ULL(NL80211_STA_INFO_STA_FLAGS) | BIT_ULL(NL80211_STA_INFO_SIGNAL);
+	if (p->phase == MT6761_PEER_ACTIVE) {
+		info->connected_time = ktime_get_boottime_seconds() - p->connected_at;
+		info->rx_bytes = p->rx_bytes;
+		info->rx_packets = p->rx_packets;
+		info->filled |= BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME) |
+				BIT_ULL(NL80211_STA_INFO_RX_BYTES64) |
+				BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
+	}
 	return 0;
 }
 

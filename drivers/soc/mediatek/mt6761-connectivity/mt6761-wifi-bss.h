@@ -34,10 +34,19 @@ struct mt6761_wifi_rates {
  * Values on air are half-Mbps units. Firmware uses a sparse bitmap
  * with two unused DSSS slots before OFDM and separate fixed-rate codes.
  */
-static inline int mt6761_wifi_rates_parse(const u8 *ies, size_t len,
-					  struct mt6761_wifi_rates *out)
+#ifdef __KERNEL__
+static noinline int
+#else
+static inline int
+#endif
+mt6761_wifi_rates_parse(const u8 *ies, size_t len, struct mt6761_wifi_rates *out)
 {
-	static const u8 rates[] = { 2, 4, 11, 22, 0, 0, 12, 18, 24, 36, 48, 72, 96, 108 };
+	/* Index by the seven-bit rate. Zero marks an unsupported value. */
+	static const u16 mask[128] = {
+		[2] = 1U << 0, [4] = 1U << 1, [11] = 1U << 2, [22] = 1U << 3,
+		[12] = 1U << 6, [18] = 1U << 7, [24] = 1U << 8, [36] = 1U << 9,
+		[48] = 1U << 10, [72] = 1U << 11, [96] = 1U << 12, [108] = 1U << 13,
+	};
 	static const u8 codes[] = { 0, 1, 2, 3, 0, 0, 0x4b, 0x4f, 0x4a, 0x4e,
 				    0x49, 0x4d, 0x48, 0x4c };
 	struct mt6761_wifi_rates r = {};
@@ -61,20 +70,14 @@ static inline int mt6761_wifi_rates_parse(const u8 *ies, size_t len,
 				return -EBADMSG;
 			seen |= flag;
 			for (unsigned int j = 0; j < n; j++) {
-				unsigned int i;
-				u8 rate = ies[j] & 0x7f;
+				u16 bit = mask[ies[j] & 0x7f];
 
-				for (i = 0; i < sizeof(rates); i++)
-					if (rate && rates[i] == rate)
-						break;
-				if (i == sizeof(rates)) {
-					if (ies[j] & 0x80)
+				if (ies[j] & 0x80) {
+					if (!bit)
 						return -EOPNOTSUPP;
-					continue;
+					r.basic |= bit;
 				}
-				r.supported |= 1U << i;
-				if (ies[j] & 0x80)
-					r.basic |= 1U << i;
+				r.supported |= bit;
 			}
 		}
 		ies += n;
@@ -85,12 +88,8 @@ static inline int mt6761_wifi_rates_parse(const u8 *ies, size_t len,
 		r.phy |= 1;
 	if (r.supported & 0x3fc0)
 		r.phy |= 2;
-	for (unsigned int i = 0; i < sizeof(rates); i++) {
-		if ((r.basic ? r.basic : r.supported) & (1U << i)) {
-			r.fixed = codes[i];
-			break;
-		}
-	}
+	/* The supported set is nonempty and both sets contain only mask bits. */
+	r.fixed = codes[__builtin_ctz(r.basic ? r.basic : r.supported)];
 	*out = r;
 	return 0;
 }
@@ -116,6 +115,7 @@ struct mt6761_wifi_msdu {
 	const u8 *ethernet;
 	u16 length;
 	u16 legacy_rate;
+	u8 sap_index; /* Only valid on a successful AP receive. */
 };
 
 /* gen4m nic/nic_rate.c nicHwRateOfdmStr and include/nic/nic_rx.h.

@@ -26,6 +26,9 @@ enum mt6761_ap_peer_phase {
 };
 
 struct mt6761_ap_peer {
+	u64 connected_at;
+	u64 rx_bytes;
+	u32 rx_packets;
 	struct mt6761_wifi_rates rates;
 	u16 listen, aid;
 	u8 addr[6], index, rcpi, seq, phase;

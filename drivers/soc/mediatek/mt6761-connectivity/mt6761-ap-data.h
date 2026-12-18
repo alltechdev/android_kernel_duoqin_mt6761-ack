@@ -168,6 +168,7 @@ mt6761_ap_data_rx(const struct mt6761_ap_clients *clients, struct mt6761_ap_data
 			return ret;
 		memcpy(pn, check.pn[0], 6);
 	}
+	out->sap_index = index;
 	out->ethernet = eth;
 	out->length = count - off;
 	out->legacy_rate = type & 0x800 ? mt6761_wifi_rx_rate(get_unaligned_le16(buf + vector)) : 0;

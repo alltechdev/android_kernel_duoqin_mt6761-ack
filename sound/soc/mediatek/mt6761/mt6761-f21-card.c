@@ -274,10 +274,63 @@ static int f21_line_volume_put(struct snd_kcontrol *ctl, struct snd_ctl_elem_val
 	return ret;
 }
 
+/*
+ * The stock HAL requests the MT6357 audio oscillator separately from its
+ * analog routes. Give it one dedicated DAPM consumer. Releasing this vote
+ * must never disable CLK_BUF under capture or analog playback.
+ */
+#define F21_CLK_REQUEST	"F21 Audio Clock Request"
+
+static int f21_clock_get(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *v)
+{
+	struct snd_soc_card *card = snd_soc_kcontrol_component(ctl)->card;
+	struct snd_soc_dapm_context *dapm = snd_soc_card_to_dapm(card);
+
+	snd_soc_dapm_mutex_lock(card);
+	v->value.enumerated.item[0] = snd_soc_dapm_get_pin_status(dapm, F21_CLK_REQUEST);
+	snd_soc_dapm_mutex_unlock(card);
+	return 0;
+}
+
+static int f21_clock_vote(struct snd_soc_dapm_context *dapm, bool on)
+{
+	if (on)
+		return snd_soc_dapm_force_enable_pin_unlocked(dapm, F21_CLK_REQUEST);
+	return snd_soc_dapm_disable_pin_unlocked(dapm, F21_CLK_REQUEST);
+}
+
+static int f21_clock_put(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *v)
+{
+	struct snd_soc_card *card = snd_soc_kcontrol_component(ctl)->card;
+	struct snd_soc_dapm_context *dapm = snd_soc_card_to_dapm(card);
+	unsigned int on = v->value.enumerated.item[0];
+	int ret = 0;
+
+	if (on > 1)
+		return -EINVAL;
+	snd_soc_dapm_mutex_lock(card);
+	if (snd_soc_dapm_get_pin_status(dapm, F21_CLK_REQUEST) == !!on)
+		goto out;
+	ret = f21_clock_vote(dapm, on);
+	if (ret)
+		goto out;
+	ret = snd_soc_dapm_sync_unlocked(dapm);
+	if (ret < 0) {
+		if (f21_clock_vote(dapm, !on) || snd_soc_dapm_sync_unlocked(dapm) < 0)
+			dev_err(card->dev, "Failed to restore audio clock request\n");
+	} else {
+		ret = 1;
+	}
+out:
+	snd_soc_dapm_mutex_unlock(card);
+	return ret;
+}
+
 static const struct snd_kcontrol_new f21_speaker_controls[] = {
 	SOC_ENUM_EXT("Speaker_Amp_Switch", f21_speaker_switch, f21_speaker_get, f21_speaker_put),
 	SOC_ENUM_EXT("Lineout_PGAL_GAIN", f21_line_left, f21_mic_gain_get, f21_line_gain_put),
 	SOC_ENUM_EXT("Lineout_PGAR_GAIN", f21_line_right, f21_mic_gain_get, f21_line_gain_put),
+	SOC_ENUM_EXT("AUD_CLK_BUF_Switch", f21_speaker_switch, f21_clock_get, f21_clock_put),
 };
 
 /* Late probe runs after the speech controls and before snd_card_register(). */
@@ -287,6 +340,8 @@ static int f21_speaker_probe(struct snd_soc_card *card)
 	struct snd_kcontrol *vol = snd_soc_card_get_kcontrol(card, "Lineout Volume");
 	const struct soc_mixer_control *mc;
 
+	if (snd_soc_dapm_disable_pin(snd_soc_card_to_dapm(card), F21_CLK_REQUEST))
+		return -ENODEV;
 	if (!mic || !mic->codec)
 		return -ENODEV;
 	if (!vol || vol->count != 1 || vol->info != snd_soc_info_volsw ||
@@ -329,6 +384,7 @@ invalid:
 }
 
 static const struct snd_soc_dapm_widget f21_widgets[] = {
+	SND_SOC_DAPM_SUPPLY(F21_CLK_REQUEST, SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIC("Main Mic", NULL),
 	SND_SOC_DAPM_MIC("Headset Mic", NULL),
 	SND_SOC_DAPM_HP("Headset", NULL),
@@ -336,6 +392,7 @@ static const struct snd_soc_dapm_widget f21_widgets[] = {
 };
 
 static const struct snd_soc_dapm_route f21_routes[] = {
+	{ F21_CLK_REQUEST, NULL, "CLK_BUF" },
 	{ "AIN0", NULL, "Main Mic" },
 	{ "AIN1", NULL, "Headset Mic" },
 	{ "Headset", NULL, "Headphones" },

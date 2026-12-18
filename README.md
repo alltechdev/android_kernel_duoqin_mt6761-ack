@@ -4,15 +4,15 @@ Android Common Kernel 6.18.39 for the MediaTek MT6761, based on
 [AOSP android17-6.18](https://android.googlesource.com/kernel/common/+/58e1a36bc54cdd07a88ad6196c92340ba2797a9f).
 
 [LineageOS 24](https://github.com/alltechdev/android_device_duoqin_f21pro)
-boots to the launcher. USB, eMMC, display, touch and battery reporting
-have been exercised on the F21 Pro.
+runs on both the 3/32 and 4/64.
 
-The modem starts automatically. IMS registers, outgoing calls connect
-and LTE data passes traffic. Open and WPA2 Personal networks on 2.4 GHz
-support DHCP and local pings. WPA2 requires CCMP and a network that
-allows connections without protected management frames.
+- Display, touch, keypad, USB, eMMC and battery reporting
+- 2.4 GHz Wi-Fi on both models
+- LTE data, IMS registration and local hotspot on the 3/32
 
-Bluetooth, two-way audio and suspend remain under test.
+The modem voice path is still in development.
+See the [device tree](https://github.com/alltechdev/android_device_duoqin_f21pro#works)
+for hardware status by model.
 
 ## Build
 

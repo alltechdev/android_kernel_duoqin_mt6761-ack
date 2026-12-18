@@ -12,6 +12,7 @@
 
 #include "mt6761-afe-clk.h"
 #include "mt6761-afe-pm.h"
+#include "mt6761-afe-voice.h"
 
 #define AFE_DAC_CON0		0x0010
 #define AFE_ON			BIT(0)
@@ -66,6 +67,9 @@ static int check_idle(struct regmap *map)
 
 	ret = regmap_read(map, AFE_DAC_CON0, &val);
 	if (ret || (val & AFE_MEMIF_ENABLE))
+		return ret ?: -EBUSY;
+	ret = regmap_read(map, MT6761_PCM2_INTF_CON, &val);
+	if (ret || (val & BIT(0)))
 		return ret ?: -EBUSY;
 	ret = regmap_read(map, AFE_IRQ_MCU_CON0, &val);
 	if (ret || (val & AFE_PCM_IRQS))

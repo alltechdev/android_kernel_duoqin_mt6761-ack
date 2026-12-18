@@ -4,6 +4,7 @@
 
 #include <linux/interrupt.h>
 #include "mt6761-afe-memif.h"
+#include "mt6761-afe-voice.h"
 
 #define MT6761_IRQ_DL	1
 #define MT6761_IRQ_UL	2
@@ -15,8 +16,9 @@ struct mt6761_afe_pcm {
 	struct mtk_base_afe_dai dai;
 	struct mutex open_lock;
 	unsigned int open_count;
+	struct mt6761_voice voice;
 	int irq;
-	spinlock_t lock; /* Protect timer changes and the IRQ handler snapshot. */
+	spinlock_t lock; /* Serialize stream triggers and the IRQ handler snapshot. */
 	unsigned long running;
 	unsigned int rate[MT6761_IRQ_UL + 1];
 	unsigned int count[MT6761_IRQ_UL + 1];

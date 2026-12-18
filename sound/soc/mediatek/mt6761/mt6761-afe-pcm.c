@@ -47,6 +47,14 @@ static int mt6761_startup(struct snd_pcm_substream *s, struct snd_soc_dai *dai)
 	struct mt6761_afe_pcm *pcm = mt6761_pcm(afe);
 	int ret;
 
+	guard(mutex)(&pcm->open_lock);
+	if (pcm->voice.open || pcm->voice.owned)
+		return -EBUSY;
+
+	/* PCM 0 and PCM 7 share DL1. The common helper sets the IRQ owner. */
+	if (dai->id == MT6761_MEMIF_DL1 && afe->memif[dai->id].substream)
+		return -EBUSY;
+
 	ret = mtk_afe_fe_startup(s, dai);
 	if (ret < 0)
 		goto clear;
@@ -55,19 +63,15 @@ static int mt6761_startup(struct snd_pcm_substream *s, struct snd_soc_dai *dai)
 	if (ret < 0)
 		goto shutdown;
 
-	mutex_lock(&pcm->open_lock);
 	if (!pcm->open_count) {
 		ret = regmap_update_bits(afe->regmap, MT6761_AFE_MEMIF_MSB, BIT(28), 0);
 		if (!ret)
 			ret = mt6761_irq_reset(pcm);
-		if (ret) {
-			mutex_unlock(&pcm->open_lock);
+		if (ret)
 			goto shutdown;
-		}
 		enable_irq(pcm->irq);
 	}
 	pcm->open_count++;
-	mutex_unlock(&pcm->open_lock);
 	return 0;
 
 shutdown:
@@ -84,12 +88,11 @@ static void mt6761_shutdown(struct snd_pcm_substream *s, struct snd_soc_dai *dai
 
 	if (mt6761_irq_set_stream(pcm, dai->id, false))
 		dev_err(afe->dev, "Failed to stop %s\n", dai->name);
-	mutex_lock(&pcm->open_lock);
+	guard(mutex)(&pcm->open_lock);
 	if (!--pcm->open_count)
 		disable_irq(pcm->irq);
 	else
 		synchronize_irq(pcm->irq);
-	mutex_unlock(&pcm->open_lock);
 	mtk_afe_fe_shutdown(s, dai);
 	/* The common helper leaves const_irq substreams attached. */
 	afe->memif[dai->id].substream = NULL;
@@ -150,6 +153,24 @@ static struct snd_soc_dai_driver mt6761_dais[] = {
 	PCM_DAI(MOD_DAI, capture, VOICE_RATES),
 	PCM_DAI(VUL2, capture, PCM_RATES),
 	PCM_DAI(AWB2, capture, PCM_RATES),
+	{
+		.name = "MD1",
+		.id = MT6761_MEMIF_NUM + 1,
+		.playback = {
+			.stream_name = "MD1 Playback",
+			.channels_min = 2, .channels_max = 2,
+			.rates = VOICE_RATES | SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		},
+		.capture = {
+			.stream_name = "MD1 Capture",
+			.channels_min = 2, .channels_max = 2,
+			.rates = VOICE_RATES | SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		},
+		.symmetric_rate = 1,
+		.ops = &mt6761_voice_ops,
+	},
 };
 
 static const struct snd_soc_component_driver mt6761_component = {

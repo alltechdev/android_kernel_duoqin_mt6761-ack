@@ -254,6 +254,8 @@ static const struct snd_soc_dapm_route mtkaif_routes[] = {
 	{ "DL2 to DAC", NULL, "DL2" },
 	{ "MTKAIF TX", NULL, "DL1 to DAC" },
 	{ "MTKAIF TX", NULL, "DL2 to DAC" },
+	{ "MTKAIF TX", NULL, "MD1 Playback" },
+	{ "MD1 Capture", NULL, "MTKAIF RX" },
 	{ "ADDA Playback", NULL, "MTKAIF TX" },
 	{ "MTKAIF TX", NULL, "MTKAIF Enable" },
 	{ "MTKAIF RX", NULL, "ADDA Capture" },

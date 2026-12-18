@@ -39,20 +39,29 @@ static struct mt6357_point mt6357_row(const struct mt6357_curve *curve, int inde
 
 static int mt6357_crossing(const struct mt6357_curve *curve, int target)
 {
-	struct mt6357_point prev = mt6357_row(curve, 0);
-	int i;
+	struct mt6357_point prev, row;
+	int left = 0, right = MT6357_POINTS;
 
-	if (prev.v < target)
-		return -ENODATA;
-	for (i = 1; i < MT6357_POINTS; i++) {
-		struct mt6357_point row = mt6357_row(curve, i);
+	/*
+	 * F21 open-circuit voltages are non-increasing at every integer
+	 * temperature, including after interpolation. Find the first row
+	 * strictly below target. Do not apply this to loaded voltages.
+	 */
+	while (left < right) {
+		int mid = left + (right - left) / 2;
 
-		if (row.v < target)
-			return mt6357_interpolate(row.q, prev.q, target - row.v,
-						  prev.v - row.v);
-		prev = row;
+		if (mt6357_row(curve, mid).v < target)
+			right = mid;
+		else
+			left = mid + 1;
 	}
-	return -ENODATA;
+	if (!left || left == MT6357_POINTS)
+		return -ENODATA;
+
+	prev = mt6357_row(curve, left - 1);
+	row = mt6357_row(curve, left);
+	return mt6357_interpolate(row.q, prev.q, target - row.v,
+				  prev.v - row.v);
 }
 
 static int mt6357_loaded_voltage(int v, int r)

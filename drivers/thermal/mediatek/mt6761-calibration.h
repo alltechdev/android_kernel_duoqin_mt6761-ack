@@ -51,14 +51,24 @@ static inline void mt6761_calibrate(struct mt6761_calibration *cal,
 }
 
 /* The caller checks for a valid nonzero 12-bit sample and sensor index. */
-static inline int mt6761_millicelsius(const struct mt6761_calibration *cal,
+static inline int mt6761_point_delta(const struct mt6761_calibration *cal,
 				     unsigned int sensor, int raw)
 {
 	int code = ((raw - cal->offset) * 10000) >> 12;
-	int delta = code * 10000 / cal->gain - cal->room[sensor];
 
+	return code * 10000 / cal->gain - cal->room[sensor];
+}
+
+static inline int mt6761_delta_mc(const struct mt6761_calibration *cal, int delta)
+{
 	delta = delta * 15 / 18;
 	return (cal->base - delta * 1000 / cal->slope) * 100;
+}
+
+static inline int mt6761_millicelsius(const struct mt6761_calibration *cal,
+				     unsigned int sensor, int raw)
+{
+	return mt6761_delta_mc(cal, mt6761_point_delta(cal, sensor, raw));
 }
 
 /* Caller validates the trip and the resulting 12-bit code before programming. */

@@ -44,34 +44,36 @@ struct mt6761_tc {
 	bool irq_enabled;
 };
 
-static int mt6761_read_point(struct mt6761_tc *tc, int i, int *mc)
+static int mt6761_read_raw(struct mt6761_tc *tc, int i)
 {
-	u32 raw = readl(tc->base + TEMP_MSR0 + 4 * i) & 0xfff;
-
-	if (!raw)
-		return -EAGAIN;
-
-	*mc = mt6761_millicelsius(&tc->cal, i, raw);
-	return 0;
+	return readl(tc->base + TEMP_MSR0 + 4 * i) & 0xfff;
 }
 
 static int mt6761_get_temp(struct thermal_zone_device *zone, int *temp)
 {
 	struct mt6761_tc *tc = thermal_zone_device_priv(zone);
-	int i, mc, hottest = INT_MIN;
+	int i, lowest = INT_MAX;
 
 	guard(mutex)(&tc->lock);
 	if (!tc->running)
 		return -EAGAIN;
 
-	for (i = 0; i < 3; i++)
-		if (!mt6761_read_point(tc, i, &mc))
-			hottest = max(hottest, mc);
+	/*
+	 * The positive slope is shared by all three points. Temperature
+	 * decreases monotonically with calibrated delta, even with integer
+	 * rounding. Convert only the smallest delta to millidegrees.
+	 */
+	for (i = 0; i < 3; i++) {
+		int raw = mt6761_read_raw(tc, i);
 
-	if (hottest == INT_MIN)
+		if (raw)
+			lowest = min(lowest, mt6761_point_delta(&tc->cal, i, raw));
+	}
+
+	if (lowest == INT_MAX)
 		return -EAGAIN;
 
-	*temp = hottest;
+	*temp = mt6761_delta_mc(&tc->cal, lowest);
 	return 0;
 }
 
@@ -89,15 +91,17 @@ static int mt6761_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 			     u32 attr, int channel, long *val)
 {
 	struct mt6761_tc *tc = dev_get_drvdata(dev);
-	int ret, temp;
+	int raw;
 
 	guard(mutex)(&tc->lock);
 	if (!tc->running)
 		return -EAGAIN;
-	ret = mt6761_read_point(tc, channel, &temp);
-	if (!ret)
-		*val = temp;
-	return ret;
+	raw = mt6761_read_raw(tc, channel);
+	if (!raw)
+		return -EAGAIN;
+
+	*val = mt6761_millicelsius(&tc->cal, channel, raw);
+	return 0;
 }
 
 static int mt6761_label(struct device *dev, enum hwmon_sensor_types type,

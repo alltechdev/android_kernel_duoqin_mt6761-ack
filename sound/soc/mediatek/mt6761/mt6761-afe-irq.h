@@ -23,6 +23,7 @@ struct mt6761_afe_pcm {
 	unsigned int rate[MT6761_IRQ_UL + 1];
 	unsigned int count[MT6761_IRQ_UL + 1];
 	unsigned int last_period[MT6761_MEMIF_NUM];
+	unsigned int deep_frames;
 };
 
 static inline struct mt6761_afe_pcm *mt6761_pcm(struct mtk_base_afe *afe)
@@ -30,6 +31,9 @@ static inline struct mt6761_afe_pcm *mt6761_pcm(struct mtk_base_afe *afe)
 	return container_of(afe->memif, struct mt6761_afe_pcm, memif[0]);
 }
 
+extern const struct snd_kcontrol_new mt6761_dl_controls[1];
+
+void mt6761_irq_release(struct mt6761_afe_pcm *pcm, int id, struct snd_pcm_substream *s);
 void mt6761_irq_bind(struct mt6761_afe_pcm *pcm);
 int mt6761_irq_reset(struct mt6761_afe_pcm *pcm);
 int mt6761_irq_set_stream(struct mt6761_afe_pcm *pcm, int id, bool start);

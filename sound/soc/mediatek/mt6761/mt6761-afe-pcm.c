@@ -93,6 +93,7 @@ static void mt6761_shutdown(struct snd_pcm_substream *s, struct snd_soc_dai *dai
 		disable_irq(pcm->irq);
 	else
 		synchronize_irq(pcm->irq);
+	mt6761_irq_release(pcm, dai->id, s);
 	mtk_afe_fe_shutdown(s, dai);
 	/* The common helper leaves const_irq substreams attached. */
 	afe->memif[dai->id].substream = NULL;
@@ -174,6 +175,8 @@ static struct snd_soc_dai_driver mt6761_dais[] = {
 };
 
 static const struct snd_soc_component_driver mt6761_component = {
+	.controls = mt6761_dl_controls,
+	.num_controls = ARRAY_SIZE(mt6761_dl_controls),
 	.name = "mt6761-afe-pcm-dai",
 #ifdef CONFIG_DEBUG_FS
 	.debugfs_prefix = "dai",

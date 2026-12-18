@@ -69,6 +69,34 @@ int mt6761_irq_reset(struct mt6761_afe_pcm *pcm)
 }
 
 /*
+ * F21 4.19 mixer ABI: MediaTek common_int/mtk-soc-pcm-deep-buffer-dl.c
+ * and mtk-soc-digital-type.h, kernel-f21 077741887033de89347507738c22b8a73689d437.
+ * Only PCM 8 may use or release this request.
+ */
+#define MT6761_DL_MAX_FRAMES	260000
+
+static bool dl_client(int id, struct snd_pcm_substream *s)
+{
+	return id == MT6761_MEMIF_DL2 && s->pcm->device == 8;
+}
+
+static int dma_period(struct mt6761_afe_pcm *pcm, int id, unsigned int *period)
+{
+	struct mtk_base_afe_memif *m = &pcm->memif[id];
+	unsigned int addr, offset;
+	int ret;
+
+	ret = regmap_read(pcm->afe->regmap, m->data->reg_ofs_cur, &addr);
+	if (ret)
+		return ret;
+	offset = addr - lower_32_bits(m->dma_addr);
+	if (offset >= m->dma_bytes)
+		return -ERANGE;
+	*period = offset / snd_pcm_lib_period_bytes(m->substream);
+	return 0;
+}
+
+/*
  * Keep the first user's timebase until the last user leaves. Convert the
  * shortest period into ticks without rounding past its deadline.
  */
@@ -85,6 +113,7 @@ static int set_period(struct mt6761_afe_pcm *pcm, int irq, unsigned long active)
 	for_each_set_bit(i, &active, MT6761_MEMIF_NUM) {
 		struct mtk_base_afe_memif *m = &pcm->memif[i];
 		struct snd_pcm_runtime *rt;
+		snd_pcm_uframes_t frames;
 		u64 ticks;
 
 		if (m->irq_usage != irq)
@@ -93,7 +122,23 @@ static int set_period(struct mt6761_afe_pcm *pcm, int irq, unsigned long active)
 		rt = first->runtime;
 		if (!rate)
 			rate = rt->rate;
-		ticks = div_u64((u64)rt->period_size * rate, rt->rate);
+		frames = rt->period_size;
+		if (dl_client(i, first) && pcm->deep_frames) {
+			snd_pcm_uframes_t requested = pcm->deep_frames;
+
+			/*
+			 * The F21 screen-off HAL requests the ring minus 1024
+			 * frames. Bound coalescing to half a period of extra
+			 * delay and require that entire refill margin. Other
+			 * clients still constrain the earliest IRQ below.
+			 */
+			if (requested > frames &&
+			    (requested - frames > frames / 2 ||
+			     requested + 1024 > rt->buffer_size))
+				return -EINVAL;
+			frames = requested;
+		}
+		ticks = div_u64((u64)frames * rate, rt->rate);
 		if (ticks < 2)
 			return -EINVAL;
 		if (ticks < count)
@@ -116,6 +161,29 @@ static int set_period(struct mt6761_afe_pcm *pcm, int irq, unsigned long active)
 		if (ret)
 			return ret;
 	}
+	/*
+	 * A formerly unfiltered stream can move to sub-period IRQs. Seed
+	 * its DMA position before reprogramming, so the first shorter tick
+	 * cannot report an old ALSA period. Keep the native fast path.
+	 */
+	if (irq == MT6761_IRQ_DL && pcm->rate[irq] && count < pcm->count[irq] &&
+	    pcm->deep_frames) {
+		unsigned long peers = active & pcm->running;
+
+		for_each_set_bit(i, &peers, MT6761_MEMIF_NUM) {
+			struct mtk_base_afe_memif *m = &pcm->memif[i];
+			struct snd_pcm_runtime *rt;
+
+			if (m->irq_usage != irq)
+				continue;
+			rt = m->substream->runtime;
+			if (div_u64((u64)rt->period_size * rate, rt->rate) > pcm->count[irq])
+				continue;
+			ret = dma_period(pcm, i, &pcm->last_period[i]);
+			if (ret)
+				return ret;
+		}
+	}
 	ret = regmap_update_bits(map, desc->irq_cnt_reg, desc->irq_cnt_maskbit, count);
 	if (ret)
 		return ret;
@@ -133,6 +201,70 @@ static int set_period(struct mt6761_afe_pcm *pcm, int irq, unsigned long active)
 	}
 	pcm->rate[irq] = rate;
 	return 0;
+}
+
+/*
+ * Read the active IRQ1 count in the first user's timebase.
+ * Do not access the clock-gated counter while stopped.
+ */
+static int dl_count_get(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *v)
+{
+	struct snd_soc_component *c = snd_soc_kcontrol_component(ctl);
+	struct mt6761_afe_pcm *pcm = mt6761_pcm(snd_soc_component_get_drvdata(c));
+	unsigned long flags;
+
+	spin_lock_irqsave(&pcm->lock, flags);
+	v->value.integer.value[0] = pcm->rate[MT6761_IRQ_DL] ? pcm->count[MT6761_IRQ_DL] : 0;
+	spin_unlock_irqrestore(&pcm->lock, flags);
+	return 0;
+}
+
+static int dl_count_put(struct snd_kcontrol *ctl, struct snd_ctl_elem_value *v)
+{
+	struct snd_soc_component *c = snd_soc_kcontrol_component(ctl);
+	struct mt6761_afe_pcm *pcm = mt6761_pcm(snd_soc_component_get_drvdata(c));
+	long frames = v->value.integer.value[0];
+	unsigned int id = MT6761_MEMIF_DL2, old;
+	unsigned long flags;
+	int ret = 0;
+
+	if (frames < 0 || frames == 1 || frames > MT6761_DL_MAX_FRAMES)
+		return -EINVAL;
+
+	spin_lock_irqsave(&pcm->lock, flags);
+	old = pcm->deep_frames;
+	if (old == frames)
+		goto out;
+
+	/* The HAL can program the request before START or while running.
+	 * Zero returns to the negotiated period, including on a later START.
+	 */
+	pcm->deep_frames = frames;
+	if (test_bit(id, &pcm->running) && dl_client(id, pcm->memif[id].substream))
+		ret = set_period(pcm, MT6761_IRQ_DL, pcm->running);
+	if (ret)
+		pcm->deep_frames = old;
+	else
+		ret = 1;
+out:
+	spin_unlock_irqrestore(&pcm->lock, flags);
+	return ret;
+}
+
+const struct snd_kcontrol_new mt6761_dl_controls[] = {
+	SOC_SINGLE_EXT("deep_buffer_irq_cnt", SND_SOC_NOPM, 0,
+		       MT6761_DL_MAX_FRAMES, 0, dl_count_get, dl_count_put),
+};
+
+void mt6761_irq_release(struct mt6761_afe_pcm *pcm, int id, struct snd_pcm_substream *s)
+{
+	unsigned long flags;
+
+	if (!dl_client(id, s))
+		return;
+	spin_lock_irqsave(&pcm->lock, flags);
+	pcm->deep_frames = 0;
+	spin_unlock_irqrestore(&pcm->lock, flags);
 }
 
 int mt6761_irq_set_stream(struct mt6761_afe_pcm *pcm, int id, bool start)
@@ -180,17 +312,13 @@ static bool period_due(struct mt6761_afe_pcm *pcm, int id)
 	struct mtk_base_afe_memif *m = &pcm->memif[id];
 	struct snd_pcm_runtime *rt = m->substream->runtime;
 	int irq = m->irq_usage;
-	unsigned int addr, offset, period;
+	unsigned int period;
 	bool due;
 
 	if (div_u64((u64)rt->period_size * pcm->rate[irq], rt->rate) <= pcm->count[irq])
 		return true;
-	if (regmap_read(pcm->afe->regmap, m->data->reg_ofs_cur, &addr))
+	if (dma_period(pcm, id, &period))
 		return false;
-	offset = addr - lower_32_bits(m->dma_addr);
-	if (offset >= m->dma_bytes)
-		return false;
-	period = offset / snd_pcm_lib_period_bytes(m->substream);
 	due = period != pcm->last_period[id];
 	pcm->last_period[id] = period;
 	return due;

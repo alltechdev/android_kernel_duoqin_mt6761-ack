@@ -5,6 +5,8 @@
 #define MT6761_PCM2_INTF_CON	0x053c
 
 struct mt6761_voice {
+	/* Registered before either DAI can be opened, immutable thereafter. */
+	struct wakeup_source *ws;
 	/* open_lock serializes ADDA ownership against all memory interfaces. */
 	unsigned int open;
 	/* The stream lock protects the remaining fields while open. */

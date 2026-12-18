@@ -6,6 +6,7 @@
  * Copyright (c) 2019 MediaTek Inc.
  * Author: Michael Hsiao <michael.hsiao@mediatek.com>
  */
+#include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
@@ -186,6 +187,11 @@ static const struct snd_soc_component_driver mt6761_component = {
 	.be_pcm_base = 32,
 };
 
+static void mt6761_voice_wakeup_release(void *data)
+{
+	wakeup_source_unregister(data);
+}
+
 int mt6761_afe_pcm_register(struct platform_device *pdev, struct mtk_base_afe *afe)
 {
 	struct device *dev = &pdev->dev;
@@ -205,6 +211,16 @@ int mt6761_afe_pcm_register(struct platform_device *pdev, struct mtk_base_afe *a
 	if (pcm->irq < 0)
 		return pcm->irq;
 	pcm->afe = afe;
+	/* Release the private source after ALSA components and the IRQ. */
+	if (IS_ENABLED(CONFIG_PM_SLEEP)) {
+		pcm->voice.ws = wakeup_source_register(dev, "f21-md1-voice");
+		if (!pcm->voice.ws)
+			return -ENOMEM;
+		ret = devm_add_action_or_reset(dev, mt6761_voice_wakeup_release,
+					       pcm->voice.ws);
+		if (ret)
+			return ret;
+	}
 	mutex_init(&pcm->open_lock);
 	mt6761_afe_memif_init(afe, pcm->memif, pcm->irqs);
 	mt6761_irq_bind(pcm);

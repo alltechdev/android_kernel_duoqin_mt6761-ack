@@ -9,6 +9,7 @@
  * Author: Michael Hsiao <michael.hsiao@mediatek.com>
  * Original voice driver by Chipeng Chang.
  */
+#include <linux/device.h>
 #include <linux/regmap.h>
 #include <sound/pcm_params.h>
 
@@ -74,8 +75,11 @@ static int md1_disable(struct mt6761_afe_pcm *pcm)
 
 	if (voice->owned & MD1_INTERFACE) {
 		err = md1_update(map, MT6761_PCM2_INTF_CON, PCM2_ENABLE, 0);
-		if (!err)
+		if (!err) {
+			/* A failed config restore keeps ownership, but PCM2 is off. */
+			__pm_relax(voice->ws);
 			err = md1_update(map, MT6761_PCM2_INTF_CON, PCM2_CONFIG, voice->saved);
+		}
 		if (!err)
 			voice->owned &= ~MD1_INTERFACE;
 	}
@@ -113,8 +117,11 @@ static int md1_enable(struct mt6761_afe_pcm *pcm)
 	}
 	voice->owned |= MD1_INTERFACE;
 	ret = md1_update(map, MT6761_PCM2_INTF_CON, PCM2_CONFIG, voice->mode);
-	if (!ret)
+	if (!ret) {
+		/* A write may reach hardware even if the readback fails. */
+		__pm_stay_awake(voice->ws);
 		ret = md1_update(map, MT6761_PCM2_INTF_CON, PCM2_ENABLE, PCM2_ENABLE);
+	}
 	if (!ret)
 		return 0;
 

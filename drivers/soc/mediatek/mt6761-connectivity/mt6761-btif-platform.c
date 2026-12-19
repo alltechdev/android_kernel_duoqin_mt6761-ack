@@ -13,12 +13,16 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeirq.h>
 #include <linux/slab.h>
 #endif
 
 #include "mt6761-btif-platform.h"
 #include "mt6761-btif.h"
 #include "mt6761-btif-dma.h"
+
+/* The F21 Pro BSP holds the phone awake this long for a Bluetooth event. */
+#define BTIF_AWAKE_MS	100
 
 enum btif_window {
 	BTIF_CORE,
@@ -75,9 +79,11 @@ static irqreturn_t btif_irq_thread(int irq, void *data)
 out:
 	mutex_unlock(&port->io);
 	/* IRQF_ONESHOT protects the RX buffer. Close waits for both callbacks. */
-	if (ret > 0)
+	if (ret > 0) {
+		pm_wakeup_event(port->dev, BTIF_AWAKE_MS);
 		port->client.receive(port->client.context, bytes, ret);
-	else if (ret < 0)
+	}
+	if (ret < 0)
 		port->client.fault(port->client.context, ret);
 	return IRQ_HANDLED;
 }
@@ -295,6 +301,15 @@ static int btif_probe(struct platform_device *pdev)
 		if (ret)
 			return dev_err_probe(dev, ret, "Cannot request %s IRQ\n", names[i]);
 	}
+	/*
+	 * Firmware data ends system sleep, as with the F21 Pro BSP. The link
+	 * layer expects an acknowledgement and gives up without one.
+	 */
+	ret = devm_device_init_wakeup(dev);
+	if (!ret)
+		ret = devm_pm_set_wake_irq(dev, port->irq[BTIF_RX]);
+	if (ret)
+		return dev_err_probe(dev, ret, "Cannot wake on received data\n");
 	platform_set_drvdata(pdev, port);
 	return 0;
 }

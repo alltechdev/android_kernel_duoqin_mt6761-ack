@@ -6,9 +6,19 @@
  * port/port_net.c. Original CLDMA author Xiao Wang <xiao.wang@mediatek.com>.
  */
 #ifdef __KERNEL__
+#include <linux/device.h>
+#include <linux/interrupt.h>
 #include <linux/slab.h>
 #endif
 #include "mt6761-md1-hif.h"
+
+/*
+ * A call, a message or data has to end system sleep. Stay awake as long as the
+ * F21 Pro BSP does, so that the radio service can read the event and take its
+ * own wakelock.
+ */
+#define MD1_PORT_AWAKE_MS	500
+#define MD1_DATA_AWAKE_MS	1000
 
 struct md1_slot {
 	u8 *buf;
@@ -173,6 +183,8 @@ static int md1_receive(struct mt6761_md1_hif *h)
 		if (ret)
 			return ret;
 	}
+	if (i)
+		pm_wakeup_event(dev, MD1_DATA_AWAKE_MS);
 	ret = mt6761_cldma_kick(&h->res->cldma, true, 0);
 	return ret ?: mt6761_cldma_rearm(&h->res->cldma, true, 0);
 }
@@ -254,8 +266,10 @@ static irqreturn_t md1_hif_irq(int irq, void *data)
 		ret = -ETIMEDOUT;
 	} else {
 		ret = mt6761_ccif_irq_ack(h->res->ccif.ap, i - MD1_IRQ_CCIF0, &pending);
-		if (!ret && pending)
+		if (!ret && pending) {
+			pm_wakeup_event(h->res->dev, MD1_PORT_AWAKE_MS);
 			h->ops->ccif(h->data, pending);
+		}
 	}
 	if (ret < 0)
 		md1_hif_fault(h, i, ret);
@@ -370,6 +384,34 @@ bool mt6761_md1_hif_ready(struct mt6761_md1_hif *h)
 	return ready;
 }
 
+static void md1_disarm_wake(void *data)
+{
+	struct mt6761_md1_resources *res = data;
+	int i;
+
+	for (i = 0; i < MD1_IRQ_COUNT; i++)
+		disable_irq_wake(res->irq[i]);
+}
+
+/* The lines are disabled while the modem is off, so it cannot wake anything then. */
+static int md1_arm_wake(struct mt6761_md1_resources *res)
+{
+	int i, ret;
+
+	ret = devm_device_init_wakeup(res->dev);
+	if (ret)
+		return ret;
+	for (i = 0; i < MD1_IRQ_COUNT; i++) {
+		ret = enable_irq_wake(res->irq[i]);
+		if (ret) {
+			while (i--)
+				disable_irq_wake(res->irq[i]);
+			return ret;
+		}
+	}
+	return devm_add_action_or_reset(res->dev, md1_disarm_wake, res);
+}
+
 int mt6761_md1_hif_bind(struct mt6761_md1_hif *h, struct mt6761_md1_resources *res,
 			const struct mt6761_md1_hif_ops *ops, void *data)
 {
@@ -386,6 +428,8 @@ int mt6761_md1_hif_bind(struct mt6761_md1_hif *h, struct mt6761_md1_resources *r
 		return -EINVAL;
 	mutex_init(&h->lock);
 	ret = mt6761_md1_request_irqs(res, handlers, h);
+	if (!ret)
+		ret = md1_arm_wake(res);
 	if (ret)
 		return ret;
 	h->res = res;

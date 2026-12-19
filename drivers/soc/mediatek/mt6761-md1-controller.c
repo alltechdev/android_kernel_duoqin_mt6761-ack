@@ -7,6 +7,7 @@
  * fsm/mdee_dumper_v3.[ch]}.
  */
 #ifdef __KERNEL__
+#include <linux/device.h>
 #include <linux/random.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
@@ -30,12 +31,29 @@ static void md1_status(struct mt6761_md1_controller *c, int type)
 #define MD1_EE		(GENMASK(19, 16) | BIT(21))
 #define MD1_HIF_ERROR	BIT(31)
 
+/*
+ * Stay awake as long as the F21 Pro BSP does: for a delivered message, and
+ * while the modem starts, reports an exception or recovers.
+ */
+#define MD1_FRAME_AWAKE_MS	500
+#define MD1_STATE_AWAKE_MS	10000
+
+static void md1_stay_awake(struct mt6761_md1_controller *c, unsigned int ms)
+{
+	pm_wakeup_event(c->power.res->dev, ms);
+}
+
 static void md1_control_notify(void *data, u32 bits)
 {
 	struct mt6761_md1_controller *c = data;
 
 	atomic_or(bits, &c->pending);
-	mod_delayed_work(system_wq, &c->work, 0);
+	/*
+	 * The work can power the modem down. Runtime PM cannot do that during
+	 * system sleep, and a failed power-down is final. So wait for the thaw,
+	 * which comes before user space can read a message anyway.
+	 */
+	mod_delayed_work(system_freezable_wq, &c->work, 0);
 }
 
 static void md1_control_fault(void *data, int line, int error)
@@ -43,6 +61,7 @@ static void md1_control_fault(void *data, int line, int error)
 	struct mt6761_md1_controller *c = data;
 
 	dev_err(c->power.res->dev, "MD1 IRQ %d failed (%d)\n", line, error);
+	md1_stay_awake(c, MD1_STATE_AWAKE_MS);
 	md1_control_notify(c, MD1_HIF_ERROR);
 }
 
@@ -167,6 +186,7 @@ static int md1_control_drain(struct mt6761_md1_controller *c, u32 q)
 					q, get_unaligned_le16(c->frame + 8), len, ret);
 				return ret;
 			}
+			md1_stay_awake(c, MD1_FRAME_AWAKE_MS);
 		}
 		ret = mt6761_md1_shmem_accept(sm);
 		if (ret)
@@ -177,6 +197,7 @@ static int md1_control_drain(struct mt6761_md1_controller *c, u32 q)
 			ret = mt6761_md1_power_ready(&c->power);
 			if (ret)
 				return ret;
+			md1_stay_awake(c, MD1_STATE_AWAKE_MS);
 			md1_status(c, MD1_EVENT_READY);
 			if (c->ops && c->ops->ready)
 				c->ops->ready(c->data);
@@ -221,6 +242,7 @@ static int md1_exception(struct mt6761_md1_controller *c, u32 bits)
 	struct mt6761_md1_shmem *sm = c->power.shmem;
 	int ret;
 
+	md1_stay_awake(c, MD1_STATE_AWAKE_MS);
 	c->ee_bits |= bits & MD1_EE;
 	if (c->ee == MD1_EE_IDLE) {
 		if (!(bits & BIT(16)))
@@ -330,6 +352,7 @@ static int md1_control_events(struct mt6761_md1_controller *c, u32 bits)
 
 static void md1_control_fail(struct mt6761_md1_controller *c, int error)
 {
+	md1_stay_awake(c, MD1_STATE_AWAKE_MS);
 	c->active = false;
 	c->error = error;
 	dev_err(c->power.res->dev,
@@ -366,14 +389,14 @@ static void md1_control_work(struct work_struct *work)
 	}
 	now = jiffies;
 	if (atomic_read(&c->pending))
-		mod_delayed_work(system_wq, &c->work, 0);
+		mod_delayed_work(system_freezable_wq, &c->work, 0);
 	else if (c->ee || c->power.shmem->state != MD1_SM_READY) {
 		unsigned long delay = time_before(now, c->deadline) ? c->deadline - now : 0;
 		unsigned long recheck = msecs_to_jiffies(MD1_HS2_RECHECK_MS);
 
 		if (!c->ee && c->power.shmem->state == MD1_SM_WAIT_HS2 && delay > recheck)
 			delay = recheck;
-		queue_delayed_work(system_wq, &c->work, delay);
+		queue_delayed_work(system_freezable_wq, &c->work, delay);
 	}
 out:
 	mutex_unlock(&c->lock);
@@ -444,7 +467,8 @@ int mt6761_md1_controller_start(struct mt6761_md1_controller *c,
 	}
 	c->active = true;
 	c->deadline = jiffies + msecs_to_jiffies(MD1_BOOT_MS);
-	mod_delayed_work(system_wq, &c->work, 0);
+	md1_stay_awake(c, MD1_BOOT_MS);
+	mod_delayed_work(system_freezable_wq, &c->work, 0);
 out:
 	mutex_unlock(&c->lock);
 	return ret;

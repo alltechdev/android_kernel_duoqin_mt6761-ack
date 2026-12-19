@@ -99,6 +99,19 @@ struct mt6761_wifi_groups {
 
 int mt6761_wifi_station_groups(struct mt6761_wifi_pdma *p, u8 *seq,
 			       const struct mt6761_wifi_groups *groups);
+
+/* gen4m include/config.h, CFG_PF_ARP_NS_MAX_NUM */
+#define MT6761_WIFI_INET_MAX 3
+
+/* Both members are in network order. */
+struct mt6761_wifi_inet {
+	u8 addr[4];
+	u8 mask[4];
+};
+
+int mt6761_wifi_arp_filter(struct mt6761_wifi_pdma *p, u8 *seq,
+			   const struct mt6761_wifi_inet *inet, u8 count);
+int mt6761_wifi_suspend_mode(struct mt6761_wifi_pdma *p, u8 *seq, bool on);
 int mt6761_wifi_pm_link(struct mt6761_wifi_pdma *p, u8 *seq, u16 aid,
 			 u16 beacon_interval, u8 dtim);
 /* gen4m include/wlan_oid.h, ENUM_PARAM_POWER_MODE */

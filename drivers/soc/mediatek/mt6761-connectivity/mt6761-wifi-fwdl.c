@@ -976,6 +976,55 @@ int mt6761_wifi_station_groups(struct mt6761_wifi_pdma *p, u8 *seq,
 }
 
 /*
+ * gen4m common/wlan_oid.c wlanoidSetNetworkAddress. The firmware then passes on
+ * only the ARP requests for these addresses. An empty list ends the filter.
+ */
+int mt6761_wifi_arp_filter(struct mt6761_wifi_pdma *p, u8 *seq,
+			   const struct mt6761_wifi_inet *inet, u8 count)
+{
+	u8 cmd[N9_HEADER + 4 + MT6761_WIFI_INET_MAX * sizeof(*inet)] = {};
+	u16 bytes = N9_HEADER + 4 + (count ?: 1) * sizeof(*inet);
+	u8 *data = cmd + N9_HEADER;
+	int ret;
+
+	if (!p || !seq || count > MT6761_WIFI_INET_MAX || (count && !inet))
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	n9_header(cmd, bytes, 0x10, true, *seq + 1);
+	data[1] = count;
+	data[2] = 1;		/* command version */
+	if (count)
+		memcpy(data + 4, inet, count * sizeof(*inet));
+	ret = mt6761_wifi_pdma_command(p, false, cmd, bytes);
+	if (!ret)
+		*seq = cmd[39];
+	return ret;
+}
+
+/*
+ * gen4m common/wlan_lib.c wlanNotifyFwSuspend. Listen to every third DTIM
+ * beacon while the phone sleeps, its default for a chip without WOW filters.
+ */
+int mt6761_wifi_suspend_mode(struct mt6761_wifi_pdma *p, u8 *seq, bool on)
+{
+	u8 cmd[N9_HEADER + 68] = {};
+	int ret;
+
+	if (!p || !seq)
+		return -EINVAL;
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	n9_header(cmd, sizeof(cmd), 0x58, true, *seq + 1);
+	cmd[N9_HEADER + 1] = on;
+	cmd[N9_HEADER + 2] = 3;
+	ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
+	if (!ret)
+		*seq = cmd[39];
+	return ret;
+}
+
+/*
  * gen4m nic/nic.c nicPmIndicateBssConnected, nicPmIndicateBssAbort
  * and nicConfigPowerSaveProfile. BSS 0 uses legacy infrastructure mode.
  * ATIM and U-APSD are absent. A zero AID with no timing aborts the link.

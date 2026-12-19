@@ -42,6 +42,10 @@ static struct wiphy *f21_phy_register(struct device *dev, const u8 *addr,
 			      BIT(IEEE80211_STYPE_ACTION >> 4),
 		},
 	};
+	/* As gen4m os/linux/gl_init.c. Android asks for the magic packet trigger. */
+	static const struct wiphy_wowlan_support wowlan = {
+		.flags = WIPHY_WOWLAN_MAGIC_PKT | WIPHY_WOWLAN_DISCONNECT | WIPHY_WOWLAN_ANY,
+	};
 	static const u32 ciphers[] = { WLAN_CIPHER_SUITE_CCMP };
 	static const int rates[] = { 10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540 };
 	struct f21_phy *phy;
@@ -82,6 +86,7 @@ static struct wiphy *f21_phy_register(struct device *dev, const u8 *addr,
 	wiphy->cipher_suites = ciphers;
 	wiphy->n_cipher_suites = ARRAY_SIZE(ciphers);
 	wiphy->reg_notifier = f21_reg_notify;
+	wiphy->wowlan = &wowlan;
 	wiphy->bands[NL80211_BAND_2GHZ] = &phy->band;
 	wiphy->flags |= WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL | WIPHY_FLAG_REPORTS_OBSS;
 	wiphy->max_remain_on_channel_duration = 4000;

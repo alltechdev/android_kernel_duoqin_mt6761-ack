@@ -2,6 +2,8 @@
 /* MT6761 fixed SoC transport suppliers and shared WLAN power ownership. */
 #include <linux/delay.h>
 #include <linux/etherdevice.h>
+#include <linux/inetdevice.h>
+#include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -60,6 +62,18 @@ struct f21_sap {
 	bool running;
 };
 
+/* gen4m os/linux/include/gl_os.h, WAKE_LOCK_RX_TIMEOUT */
+#define F21_AWAKE_MS	300
+/* gen4m include/config.h, CFG_BEACON_TIMEOUT_FILTER_DURATION_DEFAULT_VALUE */
+#define F21_BEACON_FILTER_MS	2000
+/* gen4m include/wsys_cmd_handler_fw.h, BEACON_TIMEOUT_REASON_HIGH_PER */
+#define F21_BEACON_HIGH_PER	14
+#define F21_FILTER_TRIES	5
+#define F21_REFUSALS	3
+/* What the chip still holds */
+#define F21_OUT_COMMANDS	BIT(0)
+#define F21_OUT_FRAMES	BIT(1)
+
 enum f21_join_state {
 	F21_IDLE,
 	F21_WAIT_CHANNEL,
@@ -78,6 +92,7 @@ struct f21_join {
 	size_t response_len;
 	bool no_encrypt;
 	u64 connected_at;
+	ktime_t heard;
 	u64 rx_bytes;
 	u32 rx_packets;
 	u16 rx_rate;
@@ -116,6 +131,14 @@ struct f21_conn {
 	struct work_struct tx_work;
 	struct work_struct groups_work;
 	struct f21_join join;
+	/* System sleep: frames wait, and the firmware has filters to take back. */
+	bool asleep;
+	bool filtered;
+	u8 filter_tries;
+	u8 frame_refusals;
+	u8 command_refusals;
+	struct delayed_work filter_work;
+	struct delayed_work beacon_work;
 	struct delayed_work join_timeout;
 	bool join_fault;
 	u8 pid;
@@ -166,6 +189,10 @@ static int f21_wifi_probe(struct platform_device *pdev)
 	ret = mt6761_wifi_hif_get(pdev, h);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "AXI resources unavailable\n");
+	/* The interrupt is armed with the function. Received data holds the phone awake. */
+	ret = devm_device_init_wakeup(&pdev->dev);
+	if (ret)
+		return ret;
 	platform_set_drvdata(pdev, h);
 	dev_info(&pdev->dev, "AXI DMA pool and IRQ %d ready\n", h->irq);
 	return 0;
@@ -672,6 +699,7 @@ static void f21_join_finish(struct f21_conn *c, u16 status, u16 reason, bool loc
 	if (j->state == F21_IDLE)
 		return;
 	cancel_delayed_work(&c->join_timeout);
+	cancel_delayed_work(&c->beacon_work);
 	netif_tx_disable(c->netdev);
 	netif_carrier_off(c->netdev);
 	skb_queue_purge(&c->tx_queue);
@@ -764,6 +792,7 @@ static void f21_join_event(struct f21_conn *c, const struct mt6761_wifi_event *m
 		 */
 		j->state = F21_CONNECTED;
 		j->connected_at = ktime_get_boottime_seconds();
+		j->heard = ktime_get_boottime();
 		c->ap = (struct mt6761_wifi_peer){ .wlan_idx = 3, .own_mac = 1 };
 		cfg80211_connect_result(c->netdev, j->ap.bssid, j->link.extra,
 					j->link.extra_len, j->response, j->response_len,
@@ -791,6 +820,7 @@ static void f21_join_reply(struct f21_conn *c, const struct mt6761_wifi_bss *rx)
 	    ether_addr_equal(rx->frame + 4, addr) &&
 	    ether_addr_equal(rx->frame + 10, j->ap.bssid) &&
 	    ether_addr_equal(rx->frame + 16, j->ap.bssid)) {
+		pm_wakeup_event(c->hif->dev, F21_AWAKE_MS);
 		f21_join_abort(c, 0, get_unaligned_le16(rx->frame + 24), false);
 		return;
 	}
@@ -868,11 +898,14 @@ static void f21_rx_ethernet(struct f21_conn *c, const u8 *frame, size_t bytes)
 		dev->stats.rx_dropped++;
 		return;
 	}
+	/* Only what comes from outside may hold the phone awake, never our own commands. */
+	pm_wakeup_event(c->hif->dev, F21_AWAKE_MS);
 	/* The transport mutex keeps the validated peer alive through delivery. */
 	if (peer) {
 		peer->rx_packets++;
 		peer->rx_bytes += msdu.length;
 	} else {
+		j->heard = ktime_get_boottime();
 		j->rx_packets++;
 		j->rx_bytes += msdu.length;
 		j->rx_rate = msdu.legacy_rate;
@@ -926,6 +959,29 @@ profile:
 		else
 			dev_warn_ratelimited(c->hif->dev, "station power profile: %d\n", ret);
 	}
+}
+
+/*
+ * gen4m nic/nic_cmd_event.c nicEventBeaconTimeout: the firmware has lost the
+ * access point. Data from it within the last two seconds outweighs that.
+ */
+static void f21_beacon_event(struct f21_conn *c, const struct mt6761_wifi_event *msg)
+{
+	struct f21_join *j = &c->join;
+
+	if (msg->id != 0x13 || msg->len < 2 || msg->payload[0] || j->state != F21_CONNECTED)
+		return;
+	if (msg->payload[1] != F21_BEACON_HIGH_PER &&
+	    ktime_ms_delta(ktime_get_boottime(), j->heard) < F21_BEACON_FILTER_MS) {
+		/* The firmware may say it only once. Look again a little later than needed. */
+		pm_wakeup_event(c->hif->dev, F21_BEACON_FILTER_MS + F21_AWAKE_MS);
+		mod_delayed_work(system_freezable_wq, &c->beacon_work,
+				 msecs_to_jiffies(F21_BEACON_FILTER_MS + 100));
+		return;
+	}
+	netdev_info(c->netdev, "access point lost, reason %u\n", msg->payload[1]);
+	pm_wakeup_event(c->hif->dev, F21_AWAKE_MS);
+	f21_join_abort(c, 0, WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY, true);
 }
 
 static void f21_rx(void *data, bool event, const void *frame, size_t len)
@@ -986,9 +1042,11 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 		if (result)
 			return;
 		c->pno_reported = c->reported;
+		pm_wakeup_event(c->hif->dev, F21_AWAKE_MS);
 		cfg80211_sched_scan_results(c->wiphy, c->pno_id);
 		return;
 	}
+	f21_beacon_event(c, &msg);
 	f21_join_event(c, &msg);
 	f21_roc_event(c, &msg);
 	f21_sap_event(c, &msg);
@@ -1188,6 +1246,7 @@ static int f21_stop(struct f21_conn *c)
 		netif_stop_queue(c->netdev);
 	}
 	c->servicing = false;
+	c->filtered = false;
 	/*
 	 * Never cancel work synchronously here: the worker takes this lock.
 	 * A failed transition must leave the link and DMA pool pinned.
@@ -2774,7 +2833,12 @@ static int f21_get_channel(struct wiphy *wiphy, struct wireless_dev *wdev,
 	return 0;
 }
 
+static int f21_suspend(struct wiphy *wiphy, struct cfg80211_wowlan *wow);
+static int f21_resume(struct wiphy *wiphy);
+
 static const struct cfg80211_ops f21_cfg_ops = {
+	.suspend = f21_suspend,
+	.resume = f21_resume,
 	.get_channel = f21_get_channel,
 	.mgmt_tx = f21_mgmt_tx,
 	.start_ap = f21_start_ap,
@@ -3252,6 +3316,11 @@ static void f21_station_tx(struct work_struct *work)
 		int ret = -ENETDOWN;
 
 		mutex_lock(&c->lock);
+		/* Its completion would wake the phone. The resume starts this again. */
+		if (c->asleep) {
+			mutex_unlock(&c->lock);
+			break;
+		}
 		skb = f21_sap_ready_eapol(c);
 		if (!skb)
 			skb = skb_dequeue(&c->tx_queue);
@@ -3304,36 +3373,53 @@ static netdev_tx_t f21_station_xmit(struct sk_buff *skb, struct net_device *dev)
 	return NETDEV_TX_OK;
 }
 
+/*
+ * The caller needs process context. The address list has its own lock. During
+ * sleep only the IPv6 router advertisements may wake the phone and, unlike with
+ * the BSP, the groups through which IPv6 asks for our own addresses.
+ */
+static void f21_group_list(struct net_device *dev, struct mt6761_wifi_groups *groups, bool sleep)
+{
+	static const u8 all_nodes[ETH_ALEN] = { 0x33, 0x33, 0, 0, 0, 1 };
+	static const u8 solicited[3] = { 0x33, 0x33, 0xff };
+	struct netdev_hw_addr *ha;
+
+	memset(groups, 0, sizeof(*groups));
+	netif_addr_lock_bh(dev);
+	groups->broadcast = dev->flags & IFF_BROADCAST;
+	groups->multicast = dev->flags & IFF_MULTICAST;
+	if (groups->multicast) {
+		groups->all = !sleep && ((dev->flags & IFF_ALLMULTI) ||
+					 netdev_mc_count(dev) > MT6761_WIFI_GROUP_MAX);
+		if (sleep)
+			memcpy(groups->addr[groups->count++], all_nodes, ETH_ALEN);
+		if (!groups->all) {
+			netdev_for_each_mc_addr(ha, dev) {
+				if (sleep && memcmp(ha->addr, solicited, sizeof(solicited)))
+					continue;
+				if (groups->count >= ARRAY_SIZE(groups->addr))
+					break;
+				memcpy(groups->addr[groups->count++], ha->addr, ETH_ALEN);
+			}
+		}
+	}
+	netif_addr_unlock_bh(dev);
+}
+
 /* ndo_set_rx_mode runs under the address lock. Snapshot the list in
  * process context and drop the spinlock before acquiring AXI ownership.
  */
 static void f21_station_groups(struct work_struct *work)
 {
 	struct f21_conn *c = container_of(work, struct f21_conn, groups_work);
-	struct mt6761_wifi_groups groups = {};
-	struct netdev_hw_addr *ha;
-	struct net_device *dev;
+	struct mt6761_wifi_groups groups;
 	int ret;
 
 	mutex_lock(&c->lock);
-	if (c->shutdown || !c->station_up || !c->servicing)
+	/* The current list follows when the sleep filters end. */
+	if (c->shutdown || !c->station_up || !c->servicing || c->filtered)
 		goto out;
-	dev = c->netdev;
-	netif_addr_lock_bh(dev);
-	groups.broadcast = dev->flags & IFF_BROADCAST;
-	groups.multicast = dev->flags & IFF_MULTICAST;
-	if (groups.multicast) {
-		groups.all = (dev->flags & IFF_ALLMULTI) ||
-			     netdev_mc_count(dev) > MT6761_WIFI_GROUP_MAX;
-		if (!groups.all) {
-			netdev_for_each_mc_addr(ha, dev) {
-				if (WARN_ON_ONCE(groups.count >= ARRAY_SIZE(groups.addr)))
-					break;
-				memcpy(groups.addr[groups.count++], ha->addr, ETH_ALEN);
-			}
-		}
-	}
-	netif_addr_unlock_bh(dev);
+	f21_group_list(c->netdev, &groups, false);
 	ret = f21_own(c, true);
 	if (!ret) {
 		ret = mt6761_wifi_station_groups(&c->pdma, &c->sequence, &groups);
@@ -3344,6 +3430,210 @@ static void f21_station_groups(struct work_struct *work)
 		dev_warn_ratelimited(c->hif->dev, "station group update failed: %d\n", ret);
 out:
 	mutex_unlock(&c->lock);
+}
+
+static u8 f21_station_inet(struct net_device *dev, struct mt6761_wifi_inet *inet)
+{
+	const struct in_ifaddr *ifa;
+	struct in_device *in_dev;
+	u8 count = 0;
+
+	rcu_read_lock();
+	in_dev = __in_dev_get_rcu(dev);
+	if (in_dev) {
+		in_dev_for_each_ifa_rcu(ifa, in_dev) {
+			if (count == MT6761_WIFI_INET_MAX)
+				break;
+			memcpy(inet[count].addr, &ifa->ifa_local, sizeof(inet->addr));
+			memcpy(inet[count++].mask, &ifa->ifa_mask, sizeof(inet->mask));
+		}
+	}
+	rcu_read_unlock();
+	return count;
+}
+
+/*
+ * gen4m os/linux/gl_init.c wlanSetSuspendMode: while the phone sleeps, of all
+ * ARP requests only those for our own address may wake it.
+ */
+static int f21_sleep_mode(struct f21_conn *c, bool on)
+{
+	struct mt6761_wifi_inet inet[MT6761_WIFI_INET_MAX];
+	struct mt6761_wifi_groups groups;
+	u8 count = on ? f21_station_inet(c->netdev, inet) : 0;
+	int ret;
+
+	lockdep_assert_held(&c->lock);
+	f21_group_list(c->netdev, &groups, on);
+	ret = f21_own(c, true);
+	if (ret)
+		return ret;
+	c->filtered = true;
+	ret = mt6761_wifi_station_groups(&c->pdma, &c->sequence, &groups);
+	if (!ret)
+		ret = mt6761_wifi_arp_filter(&c->pdma, &c->sequence, inet, count);
+	if (!ret)
+		ret = mt6761_wifi_suspend_mode(&c->pdma, &c->sequence, on);
+	if (!ret)
+		c->filtered = on;
+	if (f21_own(c, false)) {
+		f21_stop(c);
+		ret = -EIO;
+	}
+	return ret;
+}
+
+/*
+ * With stale filters the phone looks connected but misses ARP requests for a
+ * new address. A command can fail, so repeat it and at last stop the function.
+ */
+static void f21_filters_off(struct f21_conn *c)
+{
+	int ret;
+
+	lockdep_assert_held(&c->lock);
+	if (c->shutdown || c->asleep || !c->filtered)
+		return;
+	ret = f21_sleep_mode(c, false);
+	if (!ret || !c->servicing)
+		return;
+	if (c->filter_tries++ < F21_FILTER_TRIES) {
+		mod_delayed_work(system_freezable_wq, &c->filter_work, HZ);
+		return;
+	}
+	dev_err(c->hif->dev, "WLAN sleep filters stay on: %d, unwind %d\n", ret, f21_stop(c));
+}
+
+static void f21_filter_work(struct work_struct *work)
+{
+	struct f21_conn *c = container_of(to_delayed_work(work), struct f21_conn, filter_work);
+
+	mutex_lock(&c->lock);
+	f21_filters_off(c);
+	mutex_unlock(&c->lock);
+}
+
+/* Nothing has come from the access point since the firmware reported it lost. */
+static void f21_beacon_work(struct work_struct *work)
+{
+	struct f21_conn *c = container_of(to_delayed_work(work), struct f21_conn, beacon_work);
+
+	mutex_lock(&c->lock);
+	if (!c->shutdown && c->join.state == F21_CONNECTED &&
+	    ktime_ms_delta(ktime_get_boottime(), c->join.heard) >= F21_BEACON_FILTER_MS) {
+		netdev_info(c->netdev, "access point stays silent\n");
+		pm_wakeup_event(c->hif->dev, F21_AWAKE_MS);
+		f21_leave(c, WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY);
+	}
+	mutex_unlock(&c->lock);
+}
+
+static void f21_awake(struct f21_conn *c)
+{
+	mutex_lock(&c->lock);
+	c->asleep = false;
+	c->filter_tries = 0;
+	f21_filters_off(c);
+	mutex_unlock(&c->lock);
+	/* Send what has waited. */
+	schedule_work(&c->tx_work);
+}
+
+static unsigned int f21_outstanding(struct f21_conn *c)
+{
+	unsigned int out = 0;
+
+	mutex_lock(&c->lock);
+	if (c->servicing) {
+		if (memchr_inv(c->pdma.cmd_busy, 0, sizeof(c->pdma.cmd_busy)) ||
+		    atomic_read(&c->pending) || atomic_read(&c->pdma.masked))
+			out |= F21_OUT_COMMANDS;
+		if (memchr_inv(c->pdma.data_busy, 0, sizeof(c->pdma.data_busy)))
+			out |= F21_OUT_FRAMES;
+	}
+	mutex_unlock(&c->lock);
+	return out;
+}
+
+/*
+ * Android asks for a wake-up trigger, so cfg80211 keeps the association if this
+ * returns 0. With 1 it disconnects first and calls again without a trigger.
+ */
+static int f21_suspend(struct wiphy *wiphy, struct cfg80211_wowlan *wow)
+{
+	struct f21_phy *phy = wiphy_priv(wiphy);
+	struct f21_conn *c = phy->conn;
+	unsigned int out, need = F21_OUT_COMMANDS | F21_OUT_FRAMES;
+	bool wait = false;
+	int ret = 0;
+
+	mutex_lock(&c->lock);
+	if (c->shutdown || !c->servicing)
+		goto out;
+	/* These end within seconds. Do not leave the firmware halfway. */
+	if (c->scan_channels || c->roc_channel ||
+	    (c->join.state != F21_IDLE && c->join.state != F21_CONNECTED)) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!wow)
+		goto out;
+	if (c->sap_up) {
+		ret = 1;
+		goto out;
+	}
+	/*
+	 * The channel grant of a new link ends by timer, which would wake the
+	 * phone. Power save needs it until the first beacon.
+	 */
+	if (c->join.granted) {
+		if (!c->join.pm_link) {
+			ret = -EBUSY;
+			goto out;
+		}
+		if (!f21_roc_cmd(c, c->join.token, 0, 0))
+			c->join.granted = false;
+	}
+	if (c->join.state == F21_CONNECTED) {
+		c->asleep = true;
+		if (f21_sleep_mode(c, true))
+			ret = 1;
+		else
+			wait = true;
+	}
+out:
+	mutex_unlock(&c->lock);
+	if (!wait)
+		return ret;
+	/*
+	 * The interrupt for each of them would end the sleep at once. But the
+	 * report for a frame can be lost for good. Refuse a few sleeps, then
+	 * accept that wake-up. A stuck command costs the link, as without trigger.
+	 */
+	if (c->frame_refusals >= F21_REFUSALS)
+		need = F21_OUT_COMMANDS;
+	if (read_poll_timeout(f21_outstanding, out, !(out & need), 500, 100000, false, c)) {
+		u8 *refusals = out & F21_OUT_COMMANDS ? &c->command_refusals : &c->frame_refusals;
+
+		/* No resume follows an error. */
+		f21_awake(c);
+		if (*refusals >= F21_REFUSALS)
+			return 1;
+		(*refusals)++;
+		return -EBUSY;
+	}
+	c->command_refusals = 0;
+	if (!out)
+		c->frame_refusals = 0;
+	return 0;
+}
+
+static int f21_resume(struct wiphy *wiphy)
+{
+	struct f21_phy *phy = wiphy_priv(wiphy);
+
+	f21_awake(phy->conn);
+	return 0;
 }
 
 static void f21_station_rx_mode(struct net_device *dev)
@@ -3623,6 +3913,8 @@ static int f21_conn_probe(struct platform_device *pdev)
 	init_completion(&c->writable);
 	skb_queue_head_init(&c->tx_queue);
 	INIT_WORK(&c->groups_work, f21_station_groups);
+	INIT_DELAYED_WORK(&c->filter_work, f21_filter_work);
+	INIT_DELAYED_WORK(&c->beacon_work, f21_beacon_work);
 	INIT_WORK(&c->tx_work, f21_station_tx);
 	INIT_WORK(&c->service, f21_service);
 	wiphy_work_init(&c->pno_stopped, f21_pno_stopped);
@@ -3700,6 +3992,8 @@ static void f21_conn_shutdown(struct platform_device *pdev)
 	cancel_delayed_work_sync(&c->sap.timeout);
 	cancel_delayed_work_sync(&c->sap.peer_timeout);
 	cancel_delayed_work_sync(&c->scan_timeout);
+	cancel_delayed_work_sync(&c->filter_work);
+	cancel_delayed_work_sync(&c->beacon_work);
 	/* Only successful teardown guarantees that the IRQ producer is gone. */
 	if (!ret)
 		cancel_work_sync(&c->service);

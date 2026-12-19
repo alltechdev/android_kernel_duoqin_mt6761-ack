@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/mediatek/mediatek,mt6761-sspm.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6761 SSPM mailbox interface
+
+maintainers:
+  - alltechdev <github@alltech.dev>
+
+description: |
+  Firmware started by the boot loader uses two request mailboxes, a
+  receive mailbox and a shared mailbox for timer synchronization.
+  Mailbox 3 holds memory shared with firmware and needs no completion IRQ.
+  The platform clock driver keeps the SSPM clock running.
+
+properties:
+  compatible:
+    const: mediatek,mt6761-sspm
+
+  reg:
+    items:
+      - description: First request mailbox
+      - description: First request interrupt registers
+      - description: Second request mailbox
+      - description: Second request interrupt registers
+      - description: Receive mailbox
+      - description: Receive interrupt registers
+      - description: Shared mailbox
+      - description: Shared mailbox interrupt registers
+
+  reg-names:
+    items:
+      - const: mbox0
+      - const: irq0
+      - const: mbox1
+      - const: irq1
+      - const: mbox2
+      - const: irq2
+      - const: mbox3
+      - const: irq3
+
+  interrupts:
+    items:
+      - description: First request completion
+      - description: Second request completion
+      - description: Incoming message
+
+  interrupt-names:
+    items:
+      - const: mbox0
+      - const: mbox1
+      - const: mbox2
+
+  memory-region:
+    maxItems: 1
+    description: |
+      Reserved no-map memory for the firmware handover and log buffer.
+      The initial 0x100400 bytes must fit below 4 GiB.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+  - memory-region
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    sspm@10450000 {
+        compatible = "mediatek,mt6761-sspm";
+        reg = <0x10450000 0x100>, <0x10451000 0x8>,
+              <0x10460000 0x100>, <0x10461000 0x8>,
+              <0x10470000 0x100>, <0x10471000 0x8>,
+              <0x10480000 0x100>, <0x10481000 0x8>;
+        reg-names = "mbox0", "irq0", "mbox1", "irq1",
+                    "mbox2", "irq2", "mbox3", "irq3";
+        interrupts = <GIC_SPI 149 IRQ_TYPE_LEVEL_HIGH>,
+                     <GIC_SPI 150 IRQ_TYPE_LEVEL_HIGH>,
+                     <GIC_SPI 151 IRQ_TYPE_LEVEL_HIGH>;
+        interrupt-names = "mbox0", "mbox1", "mbox2";
+        memory-region = <&sspm_share_mem>;
+    };
+...

@@ -112,6 +112,11 @@ static int consys_attach(struct mt6761_consys_power *p)
 	if (IS_ERR_OR_NULL(p->domain))
 		return dev_err_probe(dev, p->domain ? PTR_ERR(p->domain) : -ENODEV,
 				     "CONSYS deferred domain attach\n");
+	/*
+	 * The Wi-Fi and Bluetooth firmware keeps running while Linux sleeps.
+	 * Otherwise genpd turns its domain off in every system sleep.
+	 */
+	dev_pm_syscore_device(p->domain, true);
 	return devm_add_action_or_reset(dev, consys_detach, p->domain);
 }
 

@@ -66,6 +66,12 @@ static inline int mt6761_md1_attach_domain(struct device *dev, const char *name,
 	*domain = dev_pm_domain_attach_by_name(dev, name);
 	if (IS_ERR_OR_NULL(*domain))
 		return *domain ? PTR_ERR(*domain) : -ENODEV;
+	/*
+	 * The modem keeps running while Linux sleeps, and only runtime PM votes
+	 * of this driver switch it. Otherwise genpd turns the domain off in the
+	 * noirq phase of every system sleep, under live firmware.
+	 */
+	dev_pm_syscore_device(*domain, true);
 	return devm_add_action_or_reset(dev, mt6761_md1_detach, *domain);
 }
 

@@ -1293,6 +1293,15 @@ static int f21_common_acquire(struct f21_conn *c)
 	/* A second function must not reset STP or repeat RF calibration. */
 	if (c->wifi.active || c->wifi.bt_active || c->wifi.gps_active)
 		return c->wifi.calibrated ? 0 : -EHOSTDOWN;
+	/*
+	 * The PM core holds the power domain during a system sleep transition.
+	 * A stop at that time is left halfway. Finish it before the next start.
+	 */
+	if (c->link.port) {
+		ret = f21_common_release(c);
+		if (ret)
+			return ret;
+	}
 	if (c->link.port || c->link.transport ||
 	    c->hif->power || c->hif->cookie || c->pdma.armed)
 		return -EBUSY;

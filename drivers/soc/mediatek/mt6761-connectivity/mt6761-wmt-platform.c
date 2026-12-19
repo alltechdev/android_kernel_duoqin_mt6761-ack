@@ -73,6 +73,7 @@ struct f21_sap {
 /* What the chip still holds */
 #define F21_OUT_COMMANDS	BIT(0)
 #define F21_OUT_FRAMES	BIT(1)
+#define F21_OUT_REPORT	BIT(2)
 
 enum f21_join_state {
 	F21_IDLE,
@@ -137,6 +138,8 @@ struct f21_conn {
 	u8 filter_tries;
 	u8 frame_refusals;
 	u8 command_refusals;
+	u8 report_misses;
+	bool settling;
 	struct delayed_work filter_work;
 	struct delayed_work beacon_work;
 	struct delayed_work join_timeout;
@@ -984,6 +987,16 @@ static void f21_beacon_event(struct f21_conn *c, const struct mt6761_wifi_event 
 	f21_join_abort(c, 0, WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY, true);
 }
 
+/*
+ * gen4m EVENT_ID_SLEEPY_INFO. The firmware sends it once, about 30 ms after the
+ * commands of f21_sleep_mode. Its interrupt would end a sleep that has begun.
+ */
+static void f21_sleepy_event(struct f21_conn *c, const struct mt6761_wifi_event *msg)
+{
+	if (msg->id == 0x07)
+		c->settling = false;
+}
+
 static void f21_rx(void *data, bool event, const void *frame, size_t len)
 {
 	struct f21_conn *c = data;
@@ -1046,6 +1059,7 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 		cfg80211_sched_scan_results(c->wiphy, c->pno_id);
 		return;
 	}
+	f21_sleepy_event(c, &msg);
 	f21_beacon_event(c, &msg);
 	f21_join_event(c, &msg);
 	f21_roc_event(c, &msg);
@@ -3476,6 +3490,8 @@ static int f21_sleep_mode(struct f21_conn *c, bool on)
 		ret = mt6761_wifi_suspend_mode(&c->pdma, &c->sequence, on);
 	if (!ret)
 		c->filtered = on;
+	if (!ret && on)
+		c->settling = true;
 	if (f21_own(c, false)) {
 		f21_stop(c);
 		ret = -EIO;
@@ -3550,6 +3566,8 @@ static unsigned int f21_outstanding(struct f21_conn *c)
 			out |= F21_OUT_COMMANDS;
 		if (memchr_inv(c->pdma.data_busy, 0, sizeof(c->pdma.data_busy)))
 			out |= F21_OUT_FRAMES;
+		if (c->settling)
+			out |= F21_OUT_REPORT;
 	}
 	mutex_unlock(&c->lock);
 	return out;
@@ -3595,6 +3613,9 @@ static int f21_suspend(struct wiphy *wiphy, struct cfg80211_wowlan *wow)
 			c->join.granted = false;
 	}
 	if (c->join.state == F21_CONNECTED) {
+		/* The last report has come, even if late. */
+		if (!c->settling)
+			c->report_misses = 0;
 		c->asleep = true;
 		if (f21_sleep_mode(c, true))
 			ret = 1;
@@ -3612,9 +3633,17 @@ out:
 	 */
 	if (c->frame_refusals >= F21_REFUSALS)
 		need = F21_OUT_COMMANDS;
+	/* Firmware that does not report must not delay every sleep. */
+	if (c->report_misses < F21_REFUSALS)
+		need |= F21_OUT_REPORT;
 	if (read_poll_timeout(f21_outstanding, out, !(out & need), 500, 100000, false, c)) {
 		u8 *refusals = out & F21_OUT_COMMANDS ? &c->command_refusals : &c->frame_refusals;
 
+		/* Only the report is missing: sleep, at the risk of one wake-up. */
+		if ((out & need) == F21_OUT_REPORT) {
+			c->report_misses++;
+			goto settled;
+		}
 		/* No resume follows an error. */
 		f21_awake(c);
 		if (*refusals >= F21_REFUSALS)
@@ -3622,8 +3651,9 @@ out:
 		(*refusals)++;
 		return -EBUSY;
 	}
+settled:
 	c->command_refusals = 0;
-	if (!out)
+	if (!(out & ~F21_OUT_REPORT))
 		c->frame_refusals = 0;
 	return 0;
 }

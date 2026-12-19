@@ -2928,6 +2928,14 @@ static int musb_suspend(struct device *dev)
 	unsigned long	flags;
 	int ret;
 
+	/*
+	 * The MT6761 session owner blocks system sleep with a wakeup source,
+	 * but a plain write to /sys/power/state does not ask for that. Asleep,
+	 * nothing would serve the live bus.
+	 */
+	if (READ_ONCE(musb->f21_irq_live))
+		return -EBUSY;
+
 	ret = pm_runtime_get_sync(dev);
 	if (ret < 0) {
 		pm_runtime_put_noidle(dev);
@@ -2983,7 +2991,17 @@ static int musb_resume(struct device *dev)
 	 * unconditionally.
 	 */
 
+	spin_lock_irqsave(&musb->lock, flags);
+	/*
+	 * A MT6761 session that started since the suspend has programmed the
+	 * controller already. The saved registers are older.
+	 */
+	if (musb->f21_irq_live) {
+		spin_unlock_irqrestore(&musb->lock, flags);
+		goto out;
+	}
 	musb_restore_context(musb);
+	spin_unlock_irqrestore(&musb->lock, flags);
 
 	devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
 	mask = MUSB_DEVCTL_BDEVICE | MUSB_DEVCTL_FSDEV | MUSB_DEVCTL_LSDEV;
@@ -3000,6 +3018,7 @@ static int musb_resume(struct device *dev)
 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
 	}
 
+out:
 	spin_lock_irqsave(&musb->lock, flags);
 	error = musb_run_resume_work(musb);
 	if (error)

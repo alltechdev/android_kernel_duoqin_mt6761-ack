@@ -86,7 +86,7 @@
 			reg = <0x0 0x9ffff000 0x0 0x1000>;
 			no-map;
 		};
-		reserve-memory-sspm_share {
+		sspm_share_mem: reserve-memory-sspm_share {
 			compatible = "mediatek,reserve-memory-sspm_share";
 			no-map;
 			size = <0x0 0x510000>;

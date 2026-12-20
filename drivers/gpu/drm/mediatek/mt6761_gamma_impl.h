@@ -9,6 +9,7 @@
 struct mt6761_gamma_cache {
 	u32 vendor[2][512];
 	u32 drm[512];
+	bool supplied[3];
 	u8 active;
 	bool relay;
 };
@@ -56,6 +57,16 @@ static void mt6761_gamma_identity(u32 words[512])
 	}
 }
 
+/*
+ * Keep the pixel path in relay while the selected table is a software
+ * placeholder. Stock only engages the LUT after receiving a table. Keep
+ * the existing upload and packet layout for every bank, even on reset.
+ */
+static bool mt6761_gamma_relay(const struct mt6761_gamma_cache *cache)
+{
+	return cache->relay || !cache->supplied[cache->active];
+}
+
 static void mt6761_gamma_program(const struct mt6761_gamma_cache *cache,
 				 struct mt6761_color_program *p)
 {
@@ -66,7 +77,7 @@ static void mt6761_gamma_program(const struct mt6761_gamma_cache *cache,
 	p->lut_count = 512;
 	p->lut_offset = 0x700;
 	mt6761_color_tail(p, 0x20, mt6761_gamma_descending(words) ? 4 : 0, 4);
-	mt6761_color_tail(p, 0x20, 2 | cache->relay, 3);
+	mt6761_color_tail(p, 0x20, 2 | mt6761_gamma_relay(cache), 3);
 }
 
 int mtk_gamma_mt6761_check(const struct drm_crtc_state *state)
@@ -148,6 +159,7 @@ int mtk_gamma_mt6761_prepare(struct device *dev, const struct drm_crtc_state *st
 				drm_color_lut_extract(lut[i].green, 10) << 10 |
 				drm_color_lut_extract(lut[i].blue, 10);
 	}
+	(*update)->next.supplied[2] = !!state->gamma_lut;
 	(*update)->next.active = 2;
 	mt6761_gamma_prepare_end(s);
 	return 0;
@@ -170,6 +182,7 @@ int mtk_gamma_mt6761_prepare_vendor(struct device *dev, const struct mtk_gamma_m
 		return error;
 	/* Preserve every supplied32-bit word exactly like the vendor operation. */
 	memcpy((*update)->next.vendor[lut->hw_id], lut->words, sizeof(lut->words));
+	(*update)->next.supplied[lut->hw_id] = true;
 	(*update)->next.active = lut->hw_id;
 	mt6761_gamma_prepare_end(s);
 	return 0;
@@ -206,7 +219,7 @@ int mtk_gamma_mt6761_append(struct mtk_gamma_mt6761_update *update, struct cmdq_
 	io = update->head.io;
 	mutex_lock(&io->lock);
 	if (update->relay_only)
-		mt6761_color_head(&p, 0x20, update->next.relay, 1);
+		mt6761_color_head(&p, 0x20, mt6761_gamma_relay(&update->next), 1);
 	else
 		mt6761_gamma_program(&update->next, &p);
 	error = mt6761_color_append_locked(&update->head, &p, packet);

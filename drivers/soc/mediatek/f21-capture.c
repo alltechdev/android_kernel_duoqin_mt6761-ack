@@ -81,14 +81,24 @@ static void f21_work(struct work_struct *work)
 		vb = &buf->vb.vb2_buf;
 		timestamp = 0;
 		ret = cam->ops.prepare ? cam->ops.prepare(cam->ctx) : 0;
+		/* STREAMOFF may have taken ownership during a successful
+		 * prepare. Check admission before committing to a frame.
+		 * A later stop still joins the bounded capture as usual.
+		 */
+		mutex_lock(&cam->pending_lock);
+		if (cam->state != F21_LIVE) {
+			list_add(&buf->entry, &cam->pending);
+			mutex_unlock(&cam->pending_lock);
+			return;
+		}
 		if (ret > 0) {
 			/* Preserve FIFO. STREAMOFF joins us before flushing this list. */
-			mutex_lock(&cam->pending_lock);
 			list_add(&buf->entry, &cam->pending);
 			mutex_unlock(&cam->pending_lock);
 			cond_resched();
 			continue;
 		}
+		mutex_unlock(&cam->pending_lock);
 		if (!ret)
 			ret = cam->ops.frame(cam->ctx, vb2_plane_vaddr(vb, 0),
 					     cam->bytes, &timestamp);

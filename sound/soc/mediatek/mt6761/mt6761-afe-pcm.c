@@ -131,10 +131,29 @@ static int mt6761_trigger(struct snd_pcm_substream *s, int cmd, struct snd_soc_d
 	}
 }
 
+/*
+ * The F21 audio HAL opens S32_LE and writes AUDIO_FORMAT_PCM_8_24_BIT: the
+ * sample is in bits 23:0. Like SetMemIfFormatReg() in the BSP, fetch the low
+ * 24 bits. The common helper selects bits 31:8, which is 48 dB too quiet.
+ */
+static int mt6761_hw_params(struct snd_pcm_substream *s, struct snd_pcm_hw_params *params,
+			    struct snd_soc_dai *dai)
+{
+	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+	const struct mtk_base_memif_data *data = afe->memif[dai->id].data;
+	int ret;
+
+	ret = mtk_afe_fe_hw_params(s, params, dai);
+	if (ret || params_format(params) != SNDRV_PCM_FORMAT_S32_LE)
+		return ret;
+	return regmap_update_bits(afe->regmap, data->hd_align_reg,
+				  BIT(data->hd_align_mshift), 0);
+}
+
 static const struct snd_soc_dai_ops mt6761_ops = {
 	.startup = mt6761_startup,
 	.shutdown = mt6761_shutdown,
-	.hw_params = mtk_afe_fe_hw_params,
+	.hw_params = mt6761_hw_params,
 	.hw_free = mt6761_hw_free,
 	.prepare = mtk_afe_fe_prepare,
 	.trigger = mt6761_trigger,

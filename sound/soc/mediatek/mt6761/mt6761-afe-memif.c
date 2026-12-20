@@ -134,6 +134,6 @@ void mt6761_afe_memif_init(struct mtk_base_afe *afe,
 	afe->irqs_size = MT6761_AFE_IRQ_NUM;
 	afe->memif_fs = mt6761_memif_fs;
 	afe->irq_fs = mt6761_irq_fs;
-	/* S32_LE uses 24 valid bits left-aligned in a 32-bit word. */
+	/* S32_LE carries 24 valid bits. mt6761_hw_params() sets their place. */
 	afe->memif_32bit_supported = 0;
 }

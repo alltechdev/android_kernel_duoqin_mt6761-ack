@@ -3277,7 +3277,15 @@ static int f21_station_open(struct net_device *dev)
 	if (c->shutdown || c->netdev != dev)
 		ret = -ENODEV;
 	else if (!c->servicing) {
-		ret = f21_start(c);
+		/*
+		 * A failed close retains the WLAN vote and DMA resources.
+		 * Finish that shutdown before reusing the interface. The
+		 * N9 stop path remembers a power command already sent.
+		 */
+		if (c->wifi.active)
+			ret = f21_stop(c);
+		if (!ret)
+			ret = f21_start(c);
 		c->station_power = !ret;
 	}
 	if (!ret && !sap) {

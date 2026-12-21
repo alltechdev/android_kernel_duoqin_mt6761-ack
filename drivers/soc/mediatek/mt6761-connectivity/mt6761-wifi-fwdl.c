@@ -1609,8 +1609,8 @@ int mt6761_wifi_fwdl(struct mt6761_wifi_pdma *p, struct mt6761_wmt_wifi *wifi,
 	struct n9_transfer x = { .pdma = p, .seq = sequence, .owner = p->ops, .ctx = p->ctx };
 	int ret;
 
-	if (!h || !p->running || !sequence || !wifi || !wifi->link || !wifi->calibrated ||
-	    h->power != &wifi->link->power || !h->power->misc_on || h->cookie != p)
+	if (!h || !sequence || !wifi || !wifi->link || !wifi->calibrated ||
+	    h->power != &wifi->link->power || !h->power->misc_on)
 		return -EINVAL;
 	ret = request_firmware(&fw, F21_N9_NAME, h->dev);
 	if (ret)
@@ -1624,7 +1624,10 @@ int mt6761_wifi_fwdl(struct mt6761_wifi_pdma *p, struct mt6761_wmt_wifi *wifi,
 		goto out;
 	}
 
-	disable_irq(h->irq);
+	/* Load and validate the image before taking the shared IRQ offline. */
+	ret = mt6761_wifi_pdma_start_polling(p);
+	if (ret)
+		goto free_packet;
 	if (atomic_read(&p->masked)) {
 		ret = -EBUSY;
 		goto enable;
@@ -1643,6 +1646,7 @@ int mt6761_wifi_fwdl(struct mt6761_wifi_pdma *p, struct mt6761_wmt_wifi *wifi,
 	p->ops = x.owner;
 enable:
 	enable_irq(h->irq);
+free_packet:
 	kfree(x.packet);
 out:
 	release_firmware(fw);

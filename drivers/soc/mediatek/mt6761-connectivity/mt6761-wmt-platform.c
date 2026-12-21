@@ -1339,8 +1339,6 @@ static int f21_download(struct f21_conn *c)
 	if (!ret)
 		ret = mt6761_wifi_scheduler(&c->pdma);
 	if (!ret)
-		ret = mt6761_wifi_pdma_start(&c->pdma);
-	if (!ret)
 		ret = mt6761_wifi_fwdl(&c->pdma, &c->wifi, &c->sequence, false);
 	if (!ret && !is_zero_ether_addr(c->board_addr)) {
 		ret = mt6761_wifi_nvram(&c->pdma, &c->sequence, c->nvram, sizeof(c->nvram));

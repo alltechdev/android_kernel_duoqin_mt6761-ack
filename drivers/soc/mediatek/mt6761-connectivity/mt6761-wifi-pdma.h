@@ -91,7 +91,8 @@ struct mt6761_wifi_pdma {
  */
 int mt6761_wifi_pdma_prepare(struct mt6761_wifi_pdma *p, struct mt6761_wifi_hif *h,
 			      const struct mt6761_wifi_pdma_ops *ops, void *ctx);
-int mt6761_wifi_pdma_start(struct mt6761_wifi_pdma *p);
+/* Success transfers one IRQ disable reference to the firmware loader. */
+int mt6761_wifi_pdma_start_polling(struct mt6761_wifi_pdma *p);
 int mt6761_wifi_pdma_stop(struct mt6761_wifi_pdma *p);
 int mt6761_wifi_pdma_service(struct mt6761_wifi_pdma *p);
 int mt6761_wifi_pdma_command(struct mt6761_wifi_pdma *p, bool download,

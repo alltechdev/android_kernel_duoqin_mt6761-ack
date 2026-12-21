@@ -11,7 +11,7 @@ struct mt6761_wmt_wifi;
 int mt6761_wifi_scheduler(struct mt6761_wifi_pdma *p);
 
 /*
- * Sleepable, serialized WMT transition after PDMA start. The caller passes
+ * Sleepable, serialized WMT transition that starts PDMA. The caller passes
  * its command sequence counter (initially zero) and the negotiated delay-cal
  * capability (false on a cold start). Stop PDMA before unwinding a failure.
  */

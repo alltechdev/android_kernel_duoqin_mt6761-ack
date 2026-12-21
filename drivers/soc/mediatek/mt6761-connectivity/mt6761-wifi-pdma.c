@@ -243,7 +243,7 @@ int mt6761_wifi_pdma_stop(struct mt6761_wifi_pdma *p)
 	return 0;
 }
 
-int mt6761_wifi_pdma_start(struct mt6761_wifi_pdma *p)
+int mt6761_wifi_pdma_start_polling(struct mt6761_wifi_pdma *p)
 {
 	unsigned int i;
 	int ret;
@@ -267,13 +267,20 @@ int mt6761_wifi_pdma_start(struct mt6761_wifi_pdma *p)
 	ret = mt6761_wifi_hif_request_irq(p->hif, pdma_irq, p);
 	if (ret)
 		goto fail;
+	/*
+	 * Firmware download polls the rings. An interrupt before polling
+	 * starts would leave the line masked by work that needs the same
+	 * WMT lock. Synchronize before the handler can accept an event.
+	 */
+	disable_irq(p->hif->irq);
 	WRITE_ONCE(p->accepting, true);
 	ret = configure(p, true);
-	if (ret)
+	if (!ret)
+		ret = mt6761_wifi_hif_write(p->hif, PDMA_DUMMY, 0x13);
+	if (ret) {
+		enable_irq(p->hif->irq);
 		goto fail;
-	ret = mt6761_wifi_hif_write(p->hif, PDMA_DUMMY, 0x13);
-	if (ret)
-		goto fail;
+	}
 	p->running = true;
 	return 0;
 fail:

@@ -159,6 +159,7 @@ static inline bool mt6761_ap_extra_ies(const struct mt6761_ap_beacon *b,
 		case 107: /* Interworking */
 		case 108: /* Advertisement Protocol */
 		case 111: /* Roaming Consortium */
+		case 127: /* Extended Capabilities, set with interworking */
 		case 221: /* Vendor specific */
 			break;
 		default:

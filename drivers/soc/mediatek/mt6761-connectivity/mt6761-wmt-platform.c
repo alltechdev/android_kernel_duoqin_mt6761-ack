@@ -175,6 +175,12 @@ struct f21_conn {
 	u8 scan_channels;
 	bool servicing;
 	bool n9_stopping;
+	/* Command ring and sleep marker as found before the N9 power command. */
+	struct {
+		u32 cpu;
+		u32 dma;
+		u32 marker;
+	} n9_ring;
 	struct mutex bt_rx;
 	struct mt6761_bt_client bt;
 	bool gps_cleanup;
@@ -1177,6 +1183,47 @@ static int f21_own(struct f21_conn *c, bool driver)
 	return -ETIMEDOUT;
 }
 
+/* Command ring 15 at PDMA 0x4300, gen4m os/linux/hif/common/hal_pdma.c.
+ * asicCheckDummyReg reads the marker after driver own. 0x0f means that
+ * CONSYS slept and reset it, 0x13 is the value written at PDMA start.
+ */
+#define F21_N9_CMD_CPU		0x43f8
+#define F21_N9_CMD_DMA		0x43fc
+#define F21_N9_MARKER		0x40a8
+
+/* Diagnostic read. The power command repeats the ownership check and
+ * reports its own error. Do not let a failed read latch the HIF fault.
+ */
+static u32 f21_n9_peek(struct f21_conn *c, u32 reg)
+{
+	struct mt6761_wifi_hif *h = c->hif;
+	bool fault = h->fault;
+	u32 word;
+
+	if (mt6761_wifi_hif_read(h, reg, &word))
+		word = U32_MAX;
+	h->fault = fault;
+	return word;
+}
+
+/* Firmware owns the bus here. Only SW_SYNC0 and the descriptors in RAM
+ * may be read. Do not wake N9 for the registers: that could change the
+ * shutdown under investigation.
+ */
+static void f21_n9_report(struct f21_conn *c)
+{
+	const struct mt6761_wifi_ring *r = &c->pdma.rings[MT6761_TX_CMD];
+	u16 done = r->consumer;
+
+	/* PDMA sets bit 31 after it has fetched a command. */
+	while (done != r->producer && (le32_to_cpu(READ_ONCE(r->desc[done].ctrl)) & BIT(31)))
+		done = (done + 1) % 256;
+	dev_err(c->hif->dev,
+		"WLAN stop timeout: ready=%08x cmd queued=%u fetched=%u, before cpu=%08x dma=%08x marker=%08x\n",
+		readl(c->hif->power->misc_on + 0x140), r->producer, done,
+		c->n9_ring.cpu, c->n9_ring.dma, c->n9_ring.marker);
+}
+
 /*
  * gen4m os/linux/hif/common/hal_pdma.c: halHifPowerOffWifi.
  * The service worker also needs c->lock. Drain an outstanding interrupt
@@ -1198,14 +1245,20 @@ static int f21_n9_stop(struct f21_conn *c)
 			if (ret)
 				goto unsent;
 		}
+		c->n9_ring.marker = f21_n9_peek(c, F21_N9_MARKER);
+		c->n9_ring.cpu = f21_n9_peek(c, F21_N9_CMD_CPU);
+		c->n9_ring.dma = f21_n9_peek(c, F21_N9_CMD_DMA);
 		ret = mt6761_wifi_power_off(p, &c->sequence);
 		if (ret)
 			goto unsent;
 	}
 
 	ret = f21_own(c, false);
-	if (!ret)
+	if (!ret) {
 		ret = mt6761_wifi_wait_off(c->hif);
+		if (ret == -ETIMEDOUT)
+			f21_n9_report(c);
+	}
 	if (!ret)
 		ret = f21_own(c, true);
 	if (!ret)

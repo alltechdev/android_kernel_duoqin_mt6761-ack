@@ -174,6 +174,7 @@ struct f21_conn {
 	u8 scan_id;
 	u8 scan_channels;
 	bool servicing;
+	bool n9_stopping;
 	struct mutex bt_rx;
 	struct mt6761_bt_client bt;
 	bool gps_cleanup;
@@ -1005,6 +1006,13 @@ static void f21_rx(void *data, bool event, const void *frame, size_t len)
 	int result;
 
 	/*
+	 * The final IRQ drain retires descriptors after role teardown.
+	 * Do not restart a scan, deliver data or queue new commands.
+	 */
+	if (c->n9_stopping)
+		return;
+
+	/*
 	 * Both RX rings can carry descriptors. Consume borrowed frames before
 	 * PDMA reposts the buffer. Never log addresses or network names.
 	 */
@@ -1150,6 +1158,13 @@ static int f21_own(struct f21_conn *c, bool driver)
 		ret = mt6761_wifi_hif_own(c->hif, driver);
 		if (ret != -EAGAIN)
 			return ret;
+		/* A power command completion can hold off firmware ownership. */
+		if (!driver && c->n9_stopping && c->hif->driver_owned &&
+		    atomic_xchg(&c->pending, 0)) {
+			ret = mt6761_wifi_pdma_service(&c->pdma);
+			if (ret)
+				return ret;
+		}
 		if (time_after_eq(jiffies, deadline))
 			break;
 		usleep_range(1000, 1500);
@@ -1160,6 +1175,45 @@ static int f21_own(struct f21_conn *c, bool driver)
 	dev_err_ratelimited(c->hif->dev, "WLAN %s ownership timed out, pending %d\n",
 			    driver ? "driver" : "firmware", atomic_read(&c->pending));
 	return -ETIMEDOUT;
+}
+
+/*
+ * gen4m os/linux/hif/common/hal_pdma.c: halHifPowerOffWifi.
+ * The service worker also needs c->lock. Drain an outstanding interrupt
+ * here and keep the DMA pool pinned until both ready bits have cleared.
+ */
+static int f21_n9_stop(struct f21_conn *c)
+{
+	struct mt6761_wifi_pdma *p = &c->pdma;
+	int i, ret;
+
+	lockdep_assert_held(&c->lock);
+	if (!c->n9_stopping) {
+		ret = f21_own(c, true);
+		if (ret || !p->running || !p->caps.valid)
+			return ret;
+		c->n9_stopping = true;
+		for (i = 0; i < 5 && atomic_xchg(&c->pending, 0); i++) {
+			ret = mt6761_wifi_pdma_service(p);
+			if (ret)
+				goto unsent;
+		}
+		ret = mt6761_wifi_power_off(p, &c->sequence);
+		if (ret)
+			goto unsent;
+	}
+
+	ret = f21_own(c, false);
+	if (!ret)
+		ret = mt6761_wifi_wait_off(c->hif);
+	if (!ret)
+		ret = f21_own(c, true);
+	if (!ret)
+		c->n9_stopping = false;
+	return ret;
+unsent:
+	c->n9_stopping = false;
+	return ret;
 }
 
 static int f21_axi(void *data, bool on)
@@ -1173,9 +1227,11 @@ static int f21_axi(void *data, bool on)
 	if (!c->hif->power)
 		return c->pdma.armed ? -EBUSY : 0;
 	if (c->pdma.armed) {
-		ret = f21_own(c, true);
-		if (ret)
+		ret = f21_n9_stop(c);
+		if (ret) {
+			dev_err(c->hif->dev, "WLAN firmware stop failed: %d\n", ret);
 			return ret;
+		}
 		ret = mt6761_wifi_pdma_stop(&c->pdma);
 		if (ret)
 			return ret;

@@ -18,6 +18,10 @@ int mt6761_wifi_scheduler(struct mt6761_wifi_pdma *p);
 int mt6761_wifi_fwdl(struct mt6761_wifi_pdma *p, struct mt6761_wmt_wifi *wifi,
 		      u8 *sequence, bool delay_cal);
 
+/* Request WLAN-only shutdown, then wait with ownership returned to firmware. */
+int mt6761_wifi_power_off(struct mt6761_wifi_pdma *p, u8 *seq);
+int mt6761_wifi_wait_off(struct mt6761_wifi_hif *h);
+
 int mt6761_wifi_nvram(struct mt6761_wifi_pdma *p, u8 *seq, const u8 *record, size_t len);
 
 /* Ordered 2.4 GHz entries from the current cfg80211 regulatory domain. */

@@ -1552,6 +1552,44 @@ static int n9_ready(struct mt6761_wifi_hif *h, bool *ready)
 	return 0;
 }
 
+/*
+ * gen4m wlanSendNicPowerCtrlCmd and halHifPowerOffWifi. Mode 1 has
+ * no command response. SW_SYNC0, not TX completion, confirms shutdown.
+ */
+int mt6761_wifi_power_off(struct mt6761_wifi_pdma *p, u8 *seq)
+{
+	u8 cmd[N9_HEADER + 4] = {};
+	int ret;
+
+	if (!p->running || !p->caps.valid)
+		return -EHOSTDOWN;
+	n9_header(cmd, sizeof(cmd), 0x04, true, *seq + 1);
+	cmd[N9_HEADER] = 1;
+	ret = mt6761_wifi_pdma_command(p, false, cmd, sizeof(cmd));
+	if (!ret)
+		*seq = cmd[39];
+	return ret;
+}
+
+int mt6761_wifi_wait_off(struct mt6761_wifi_hif *h)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(1000);
+	u32 word;
+
+	/* Only the shared, always-on window is accessible under FW own. */
+	if (!h->power || !h->power->misc_on || !h->power->ready || h->driver_owned)
+		return -EACCES;
+	do {
+		word = readl(h->power->misc_on + 0x140);
+		if (word == 0xdeadfeed || word == U32_MAX)
+			return -EIO;
+		if (!(word & N9_READY))
+			return 0;
+		usleep_range(5000, 5500);
+	} while (time_before(jiffies, end));
+	return -ETIMEDOUT;
+}
+
 static int n9_bypass(struct mt6761_wifi_hif *h, bool on)
 {
 	u32 word;
@@ -1605,6 +1643,7 @@ int mt6761_wifi_fwdl(struct mt6761_wifi_pdma *p, struct mt6761_wmt_wifi *wifi,
 {
 	struct mt6761_wifi_hif *h = p->hif;
 	struct mt6761_wifi_pdma_ops ops;
+	bool ready;
 	const struct firmware *fw;
 	struct n9_transfer x = { .pdma = p, .seq = sequence, .owner = p->ops, .ctx = p->ctx };
 	int ret;
@@ -1625,6 +1664,12 @@ int mt6761_wifi_fwdl(struct mt6761_wifi_pdma *p, struct mt6761_wmt_wifi *wifi,
 	}
 
 	/* Load and validate the image before taking the shared IRQ offline. */
+	/* Do not arm a fresh DMA ring under an already running N9. */
+	ret = n9_ready(h, &ready);
+	if (ret || ready) {
+		ret = ret ?: -EALREADY;
+		goto free_packet;
+	}
 	ret = mt6761_wifi_pdma_start_polling(p);
 	if (ret)
 		goto free_packet;

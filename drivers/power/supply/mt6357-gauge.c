@@ -47,7 +47,8 @@ struct mt6357_gauge {
 };
 
 static int mt6357_temperature(struct mt6357_gauge *gauge, int *temp);
-static int mt6357_gauge_capacity(struct mt6357_gauge *gauge, int *percent);
+static int mt6357_collect_capacity(struct mt6357_gauge *gauge, int *percent,
+				   int *poll_status, bool retry);
 
 /*
  * Like the F21 4.19 fg_update_sw_iavg() in mtk_battery_daemon.c, use
@@ -259,16 +260,8 @@ static int mt6357_gauge_get(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		/* Refresh all three estimates under the same lock. CAR stays relative. */
-		ret = mt6357_gauge_capacity(gauge, &val->intval);
-		/*
-		 * At startup Android has no cached level. A transient I/O
-		 * failure can be reported as 0% even if the next read works.
-		 * Try one fresh acquisition. Never retry a valid zero, a busy
-		 * latch or invalid sensor data, and propagate a second error.
-		 */
-		if (prop == POWER_SUPPLY_PROP_CAPACITY &&
-		    (ret == -EIO || ret == -ETIMEDOUT))
-			ret = mt6357_gauge_capacity(gauge, &val->intval);
+		ret = mt6357_collect_capacity(gauge, &val->intval,
+					       NULL, prop == POWER_SUPPLY_PROP_CAPACITY);
 		if (ret)
 			return ret;
 		if (prop == POWER_SUPPLY_PROP_CHARGE_NOW)
@@ -326,7 +319,8 @@ static int mt6357_initial_percent(struct mt6357_gauge *gauge, int temp)
 	return lowest;
 }
 
-static int mt6357_gauge_capacity(struct mt6357_gauge *gauge, int *percent)
+static int mt6357_gauge_capacity(struct mt6357_gauge *gauge, int *percent,
+				 int *poll_status)
 {
 	union power_supply_propval status;
 	int temp, counter, code, ret, seed;
@@ -338,7 +332,13 @@ static int mt6357_gauge_capacity(struct mt6357_gauge *gauge, int *percent)
 	ret = mt6357_snapshot(gauge->map, true, &counter, &code);
 	if (ret)
 		return ret;
-	full = !mt6357_status(&status) && status.intval == POWER_SUPPLY_STATUS_FULL;
+	ret = mt6357_status(&status);
+	/* The charger may register during the first poll. */
+	if (poll_status && ret)
+		ret = mt6357_status(&status);
+	if (poll_status && !ret)
+		*poll_status = status.intval;
+	full = !ret && status.intval == POWER_SUPPLY_STATUS_FULL;
 	seed = gauge->boot_capacity;
 	if (!full && !gauge->charge.full_uah)
 		seed = mt6357_initial_percent(gauge, temp);
@@ -351,21 +351,46 @@ static int mt6357_gauge_capacity(struct mt6357_gauge *gauge, int *percent)
 	return 0;
 }
 
+/* Caller holds gauge->lock. Keep the status local to this acquisition. */
+static int mt6357_collect_capacity(struct mt6357_gauge *gauge, int *percent,
+				   int *poll_status, bool retry)
+{
+	int ret;
+
+	ret = mt6357_gauge_capacity(gauge, percent, poll_status);
+	/*
+	 * At startup Android has no cached level. A transient I/O
+	 * failure can be reported as 0% even if the next read works.
+	 * Try one fresh acquisition. Never retry a valid zero, a busy
+	 * latch or invalid sensor data, and propagate a second error.
+	 */
+	if (retry && (ret == -EIO || ret == -ETIMEDOUT))
+		ret = mt6357_gauge_capacity(gauge, percent, poll_status);
+	return ret;
+}
+
 /* Refresh CAR even if userspace is idle. Do not wake a suspended phone. */
 static void mt6357_poll(struct work_struct *work)
 {
 	struct mt6357_gauge *gauge = container_of(to_delayed_work(work),
 						 struct mt6357_gauge, poll);
 	union power_supply_propval val;
+	int status = -1, capacity, ret;
 	bool changed = false;
 
-	if (!mt6357_status(&val) && val.intval != gauge->last_status) {
-		gauge->last_status = val.intval;
+	/* Use the same charger sample for the full reference and notification. */
+	scoped_guard(mutex, &gauge->lock) {
+		ret = mt6357_collect_capacity(gauge, &capacity, &status, true);
+	}
+	/* A failed temperature or CAR read must not suppress status changes. */
+	if (ret && status < 0 && !mt6357_status(&val))
+		status = val.intval;
+	if (status >= 0 && status != gauge->last_status) {
+		gauge->last_status = status;
 		changed = true;
 	}
-	if (!power_supply_get_property(gauge->psy, POWER_SUPPLY_PROP_CAPACITY, &val) &&
-	    val.intval != gauge->last_capacity) {
-		gauge->last_capacity = val.intval;
+	if (!ret && capacity != gauge->last_capacity) {
+		gauge->last_capacity = capacity;
 		changed = true;
 	}
 	if (changed)

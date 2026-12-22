@@ -9,6 +9,7 @@
 #include <linux/mfd/mt6397/core.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/nvmem-provider.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
@@ -244,6 +245,76 @@ static const struct rtc_class_ops mtk_rtc_ops = {
 	.set_alarm  = mtk_rtc_set_alarm,
 };
 
+/*
+ * On the MT6357 the high bytes of the alarm hour and month registers keep
+ * fuel gauge data while the RTC runs. Byte 0 of the nvmem device is the hour
+ * register, byte 1 the month register, as in the vendor driver. The alarm
+ * functions rewrite both registers, so use their lock and one write trigger.
+ * The cells come from an nvmem-layout node.
+ */
+static const u32 mtk_rtc_fg_regs[] = { RTC_AL_HOU, RTC_AL_MTH };
+
+static int mtk_rtc_fg_read(void *priv, unsigned int offset, void *val, size_t bytes)
+{
+	struct mt6397_rtc *rtc = priv;
+	u8 *buf = val;
+	u32 data;
+	int ret;
+
+	if (offset + bytes > ARRAY_SIZE(mtk_rtc_fg_regs))
+		return -EINVAL;
+
+	guard(mutex)(&rtc->lock);
+	for (; bytes; bytes--) {
+		ret = regmap_read(rtc->regmap,
+				  rtc->addr_base + mtk_rtc_fg_regs[offset++], &data);
+		if (ret)
+			return ret;
+		*buf++ = data >> 8;
+	}
+	return 0;
+}
+
+static int mtk_rtc_fg_write(void *priv, unsigned int offset, void *val, size_t bytes)
+{
+	struct mt6397_rtc *rtc = priv;
+	u8 *buf = val;
+	int ret;
+
+	if (offset + bytes > ARRAY_SIZE(mtk_rtc_fg_regs))
+		return -EINVAL;
+
+	guard(mutex)(&rtc->lock);
+	for (; bytes; bytes--) {
+		ret = regmap_update_bits(rtc->regmap,
+					 rtc->addr_base + mtk_rtc_fg_regs[offset++],
+					 0xff00, *buf++ << 8);
+		if (ret)
+			return ret;
+	}
+	return mtk_rtc_write_trigger(rtc);
+}
+
+static int mtk_rtc_fg_register(struct device *dev, struct mt6397_rtc *rtc)
+{
+	struct nvmem_config config = {
+		.dev = dev,
+		.name = "mt6357-rtc-fg",
+		.id = NVMEM_DEVID_NONE,
+		.owner = THIS_MODULE,
+		.type = NVMEM_TYPE_BATTERY_BACKED,
+		.root_only = true,
+		.reg_read = mtk_rtc_fg_read,
+		.reg_write = mtk_rtc_fg_write,
+		.size = ARRAY_SIZE(mtk_rtc_fg_regs),
+		.word_size = 1,
+		.stride = 1,
+		.priv = rtc,
+	};
+
+	return PTR_ERR_OR_ZERO(devm_nvmem_register(dev, &config));
+}
+
 static int mtk_rtc_probe(struct platform_device *pdev)
 {
 	struct resource *res;
@@ -306,7 +377,17 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 		rtc->rtc_dev->set_start_time = true;
 	}
 
-	return devm_rtc_register_device(rtc->rtc_dev);
+	ret = devm_rtc_register_device(rtc->rtc_dev);
+	if (ret)
+		return ret;
+
+	/* The clock and the alarm work without them. */
+	if (rtc->data->fg_cells) {
+		ret = mtk_rtc_fg_register(&pdev->dev, rtc);
+		if (ret)
+			dev_warn(&pdev->dev, "no fuel gauge cells: %d\n", ret);
+	}
+	return 0;
 }
 
 #ifdef CONFIG_PM_SLEEP
@@ -334,6 +415,11 @@ static int mt6397_rtc_resume(struct device *dev)
 static SIMPLE_DEV_PM_OPS(mt6397_pm_ops, mt6397_rtc_suspend,
 			mt6397_rtc_resume);
 
+static const struct mtk_rtc_data mt6357_rtc_data = {
+	.wrtgr = RTC_WRTGR_MT6358,
+	.fg_cells = true,
+};
+
 static const struct mtk_rtc_data mt6358_rtc_data = {
 	.wrtgr = RTC_WRTGR_MT6358,
 };
@@ -344,7 +430,7 @@ static const struct mtk_rtc_data mt6397_rtc_data = {
 
 static const struct of_device_id mt6397_rtc_of_match[] = {
 	{ .compatible = "mediatek,mt6323-rtc", .data = &mt6397_rtc_data },
-	{ .compatible = "mediatek,mt6357-rtc", .data = &mt6358_rtc_data },
+	{ .compatible = "mediatek,mt6357-rtc", .data = &mt6357_rtc_data },
 	{ .compatible = "mediatek,mt6358-rtc", .data = &mt6358_rtc_data },
 	{ .compatible = "mediatek,mt6397-rtc", .data = &mt6397_rtc_data },
 	{ }

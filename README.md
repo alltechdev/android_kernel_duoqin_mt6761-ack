@@ -8,9 +8,9 @@ runs on both the 3/32 and 4/64.
 
 - Display, touch, keypad, USB, eMMC and battery reporting
 - 2.4 GHz Wi-Fi on both models
-- LTE data, IMS registration and local hotspot on the 3/32
+- LTE data and local hotspot on both models
+- Two-way calls on the 4/64 with a test build
 
-The modem voice path is still in development.
 See the [device tree](https://github.com/alltechdev/android_device_duoqin_f21pro#works)
 for hardware status by model.
 

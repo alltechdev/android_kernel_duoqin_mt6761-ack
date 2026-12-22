@@ -904,10 +904,9 @@ static void f21_rx_ethernet(struct f21_conn *c, const u8 *frame, size_t bytes)
 	}
 	skb_put_data(skb, msdu.ethernet, msdu.length);
 	skb->protocol = eth_type_trans(skb, dev);
-	if (netif_rx(skb) == NET_RX_DROP) {
-		dev->stats.rx_dropped++;
+	/* The network core accounts for backlog drops in dev_get_stats(). */
+	if (netif_rx(skb) == NET_RX_DROP)
 		return;
-	}
 	/* Only what comes from outside may hold the phone awake, never our own commands. */
 	pm_wakeup_event(c->hif->dev, F21_AWAKE_MS);
 	/* The transport mutex keeps the validated peer alive through delivery. */

@@ -30,6 +30,21 @@
 
 			rtc {
 				compatible = "mediatek,mt6357-rtc";
+
+				/* Fuel gauge bytes, kept while the RTC runs */
+				nvmem-layout {
+					compatible = "fixed-layout";
+					#address-cells = <1>;
+					#size-cells = <1>;
+
+					mt6357_fg_init: fg-init@0 {
+						reg = <0 1>;
+					};
+
+					mt6357_fg_soc: fg-soc@1 {
+						reg = <1 1>;
+					};
+				};
 			};
 
 			regulators {

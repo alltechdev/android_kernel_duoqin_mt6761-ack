@@ -46,7 +46,8 @@ struct mt6357_gauge {
 	struct iio_channel *vbif;
 };
 
-static int mt6357_temperature(struct mt6357_gauge *gauge, int *temp);
+static int mt6357_temperature(struct mt6357_gauge *gauge, int *temp,
+			      int *counter, int *code);
 static int mt6357_collect_capacity(struct mt6357_gauge *gauge, int *percent,
 				   int *poll_status, bool retry);
 
@@ -170,10 +171,15 @@ static int mt6357_release(struct regmap *map)
 	return ret ?: err;
 }
 
-static int mt6357_snapshot(struct regmap *map, bool counter, int *value,
+/*
+ * Capacity needs both the current for the thermistor and the two CAR
+ * words. Read them under one PRE, releasing before the VBIF conversion.
+ * Publish only after all requested registers and the release succeed.
+ */
+static int mt6357_snapshot(struct regmap *map, int *ua, int *counter,
 			   int *signed_car)
 {
-	unsigned int status, raw, high = 0;
+	unsigned int status, raw = 0, low = 0, high = 0;
 	int ret, release;
 
 	ret = regmap_read(map, MT6357_FGADC_CON1, &status);
@@ -186,9 +192,10 @@ static int mt6357_snapshot(struct regmap *map, bool counter, int *value,
 	if (!ret)
 		ret = regmap_read_poll_timeout(map, MT6357_FGADC_CON1, status,
 					       status & FG_LATCHED, 50, 20000);
-	if (!ret)
-		ret = regmap_read(map, counter ? MT6357_FGADC_CAR_CON0 :
-				  MT6357_FGADC_CUR_CON0, &raw);
+	if (!ret && ua)
+		ret = regmap_read(map, MT6357_FGADC_CUR_CON0, &raw);
+	if (!ret && counter)
+		ret = regmap_read(map, MT6357_FGADC_CAR_CON0, &low);
 	if (!ret && counter)
 		ret = regmap_read(map, MT6357_FGADC_CAR_CON1, &high);
 
@@ -203,20 +210,23 @@ static int mt6357_snapshot(struct regmap *map, bool counter, int *value,
 	if (ret || release)
 		return ret ?: release;
 
-	if (signed_car) {
-		int code = ((high & 0x7fff) << 5) | (raw >> 11);
+	if (counter && signed_car) {
+		int code = ((high & 0x7fff) << 5) | (low >> 11);
 
 		if (high & BIT(15))
 			code -= 0xfffff;
 		*signed_car = code == 0xfffff || code == -0xfffff ? INT_MIN : code;
 	}
-	*value = counter ? mt6357_counter_uah(raw, high) : mt6357_current_ua(raw);
+	if (counter)
+		*counter = mt6357_counter_uah(low, high);
+	if (ua)
+		*ua = mt6357_current_ua(raw);
 	return 0;
 }
 
 static int mt6357_read_current(struct regmap *map, int *ua)
 {
-	return mt6357_snapshot(map, false, ua, NULL);
+	return mt6357_snapshot(map, ua, NULL, NULL);
 }
 
 static int mt6357_gauge_get(struct power_supply *psy,
@@ -237,7 +247,7 @@ static int mt6357_gauge_get(struct power_supply *psy,
 		val->intval = gauge->resistance_uohm;
 		return 0;
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
-		return mt6357_snapshot(gauge->map, true, &val->intval, NULL);
+		return mt6357_snapshot(gauge->map, NULL, &val->intval, NULL);
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		return mt6357_read_current(gauge->map, &val->intval);
 	case POWER_SUPPLY_PROP_CURRENT_AVG:
@@ -255,7 +265,7 @@ static int mt6357_gauge_get(struct power_supply *psy,
 		val->intval = mv * 1000;
 		return 0;
 	case POWER_SUPPLY_PROP_TEMP:
-		return mt6357_temperature(gauge, &val->intval);
+		return mt6357_temperature(gauge, &val->intval, NULL, NULL);
 	case POWER_SUPPLY_PROP_CAPACITY:
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
@@ -274,14 +284,15 @@ static int mt6357_gauge_get(struct power_supply *psy,
 	}
 }
 
-static int mt6357_temperature(struct mt6357_gauge *gauge, int *temp)
+static int mt6357_temperature(struct mt6357_gauge *gauge, int *temp,
+			      int *counter, int *code)
 {
 	int mv, ua, vbif_mv, ret;
 
 	ret = iio_read_channel_processed(gauge->thermistor, &mv);
 	if (ret < 0)
 		return ret;
-	ret = mt6357_read_current(gauge->map, &ua);
+	ret = mt6357_snapshot(gauge->map, &ua, counter, code);
 	if (ret)
 		return ret;
 	ret = iio_read_channel_processed(gauge->vbif, &vbif_mv);
@@ -326,10 +337,7 @@ static int mt6357_gauge_capacity(struct mt6357_gauge *gauge, int *percent,
 	int temp, counter, code, ret, seed;
 	bool full;
 
-	ret = mt6357_temperature(gauge, &temp);
-	if (ret)
-		return ret;
-	ret = mt6357_snapshot(gauge->map, true, &counter, &code);
+	ret = mt6357_temperature(gauge, &temp, &counter, &code);
 	if (ret)
 		return ret;
 	ret = mt6357_status(&status);

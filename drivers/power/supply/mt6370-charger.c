@@ -857,6 +857,14 @@ static int mt6370_chg_get_status(struct mt6370_priv *priv,
 		val->intval = POWER_SUPPLY_STATUS_CHARGING;
 		return ret;
 	case MT6370_CHG_STAT_DONE:
+		/* Detach can publish while the status register is read. */
+		if (priv->mt6371 && priv->bc12_source) {
+			guard(mutex)(&priv->attach_lock);
+			if (!priv->attach || priv->stopping) {
+				val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+				return 0;
+			}
+		}
 		val->intval = POWER_SUPPLY_STATUS_FULL;
 		return ret;
 	default:

@@ -331,7 +331,7 @@ static int mt6357_initial_percent(struct mt6357_gauge *gauge, int temp)
 }
 
 static int mt6357_gauge_capacity(struct mt6357_gauge *gauge, int *percent,
-				 int *poll_status)
+				 int *poll_status, bool *retry_profile)
 {
 	union power_supply_propval status;
 	int temp, counter, code, ret, seed;
@@ -348,8 +348,13 @@ static int mt6357_gauge_capacity(struct mt6357_gauge *gauge, int *percent,
 		*poll_status = status.intval;
 	full = !ret && status.intval == POWER_SUPPLY_STATUS_FULL;
 	seed = gauge->boot_capacity;
-	if (!full && !gauge->charge.full_uah)
+	if (!full && !gauge->charge.full_uah) {
 		seed = mt6357_initial_percent(gauge, temp);
+		/* Probe errors are cached. Only a fresh sample can recover. */
+		if (retry_profile && (gauge->boot_capacity >= 0 ||
+				      gauge->boot_capacity == -ENODATA))
+			*retry_profile = seed == -EIO || seed == -ETIMEDOUT;
+	}
 	ret = mt6357_capacity(&gauge->charge, seed, counter, temp,
 			       gauge->resistance_uohm / 1000, full);
 	if (ret < 0)
@@ -363,17 +368,24 @@ static int mt6357_gauge_capacity(struct mt6357_gauge *gauge, int *percent,
 static int mt6357_collect_capacity(struct mt6357_gauge *gauge, int *percent,
 				   int *poll_status, bool retry)
 {
+	bool retry_profile = false;
 	int ret;
 
-	ret = mt6357_gauge_capacity(gauge, percent, poll_status);
+	ret = mt6357_gauge_capacity(gauge, percent, poll_status,
+				    retry ? &retry_profile : NULL);
 	/*
 	 * At startup Android has no cached level. A transient I/O
 	 * failure can be reported as 0% even if the next read works.
 	 * Try one fresh acquisition. Never retry a valid zero, a busy
-	 * latch or invalid sensor data, and propagate a second error.
+	 * latch or invalid sensor data. Failed profile reads must keep
+	 * returning -ENODATA so a missing level cannot abort a uevent.
 	 */
-	if (retry && (ret == -EIO || ret == -ETIMEDOUT))
-		ret = mt6357_gauge_capacity(gauge, percent, poll_status);
+	if (retry && (retry_profile || ret == -EIO || ret == -ETIMEDOUT)) {
+		int next = mt6357_gauge_capacity(gauge, percent, poll_status, NULL);
+
+		if (!retry_profile || !next)
+			ret = next;
+	}
 	return ret;
 }
 

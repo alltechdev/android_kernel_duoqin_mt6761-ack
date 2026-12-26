@@ -815,10 +815,12 @@ static void mt6370_chg_pwr_rdy_check(struct mt6370_priv *priv)
 }
 
 static int mt6370_chg_get_online(struct mt6370_priv *priv,
-				 union power_supply_propval *val)
+				 union power_supply_propval *val, unsigned int *generation)
 {
 	mutex_lock(&priv->attach_lock);
 	val->intval = !!priv->attach;
+	if (generation)
+		*generation = priv->attach_generation;
 	mutex_unlock(&priv->attach_lock);
 
 
@@ -829,11 +831,11 @@ static int mt6370_chg_get_status(struct mt6370_priv *priv,
 				 union power_supply_propval *val)
 {
 	int ret;
-	unsigned int chg_stat;
+	unsigned int chg_stat, generation;
 	union power_supply_propval online;
 
 	/* A consumer can query status before registration returns priv->psy. */
-	ret = mt6370_chg_get_online(priv, &online);
+	ret = mt6370_chg_get_online(priv, &online, &generation);
 	if (ret) {
 		dev_err(priv->dev, "Failed to get online status\n");
 		return ret;
@@ -857,10 +859,14 @@ static int mt6370_chg_get_status(struct mt6370_priv *priv,
 		val->intval = POWER_SUPPLY_STATUS_CHARGING;
 		return ret;
 	case MT6370_CHG_STAT_DONE:
-		/* Detach can publish while the status register is read. */
 		if (priv->mt6371 && priv->bc12_source) {
 			guard(mutex)(&priv->attach_lock);
-			if (!priv->attach || priv->stopping) {
+			/*
+			 * Repeated ONLINE is a no-op. A new generation means
+			 * we crossed a detach, so report that point in time.
+			 */
+			if (!priv->attach || priv->stopping ||
+			    generation != priv->attach_generation) {
 				val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 				return 0;
 			}
@@ -939,7 +945,7 @@ static int mt6370_chg_get_property(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
-		return mt6370_chg_get_online(priv, val);
+		return mt6370_chg_get_online(priv, val, NULL);
 	case POWER_SUPPLY_PROP_STATUS:
 		return mt6370_chg_get_status(priv, val);
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:

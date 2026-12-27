@@ -883,19 +883,16 @@ static int mt6370_chg_get_charge_type(struct mt6370_priv *priv,
 				      union power_supply_propval *val)
 {
 	int type, ret;
-	unsigned int chg_stat, vbat_lvl;
+	unsigned int status;
 
-	ret = mt6370_chg_field_get(priv, F_CHG_STAT, &chg_stat);
+	/* Sample the phase and battery voltage flag from the same CHG_STAT byte. */
+	ret = regmap_read(priv->regmap, MT6370_REG_CHG_STAT, &status);
 	if (ret)
 		return ret;
 
-	ret = mt6370_chg_field_get(priv, F_VBAT_LVL, &vbat_lvl);
-	if (ret)
-		return ret;
-
-	switch (chg_stat) {
+	switch (FIELD_GET(GENMASK(7, 6), status)) {
 	case MT6370_CHG_STAT_CHARGE_IN_PROGRESS:
-		if (vbat_lvl)
+		if (status & BIT(5))
 			type = POWER_SUPPLY_CHARGE_TYPE_FAST;
 		else
 			type = POWER_SUPPLY_CHARGE_TYPE_TRICKLE;

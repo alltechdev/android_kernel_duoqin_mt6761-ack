@@ -56,13 +56,8 @@ static int f21_ir_set_power(struct spidev_data *data, bool on)
 	if (!ir || ir->powered == on)
 		return 0;
 	if (on) {
-		/*
-		 * Stock requests 2.8 V here. The live vcn33_wifi constraints
-		 * reject that request. Keep the 3.3 V probe vote in that case.
-		 */
-		ret = regulator_set_voltage(ir->supply, 2800000, 2800000);
-		if (ret == -EINVAL)
-			ret = regulator_set_voltage(ir->supply, 3300000, 3300000);
+		/* VCN33_WIFI starts at 3.3 V. Restore the probe vote. */
+		ret = regulator_set_voltage(ir->supply, 3300000, 3300000);
 		if (!ret)
 			ret = regulator_enable(ir->supply);
 	} else {

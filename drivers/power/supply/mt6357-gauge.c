@@ -308,7 +308,14 @@ static int mt6357_initial_percent(struct mt6357_gauge *gauge, int temp)
 	int lowest = 100;
 	int mv, ua, ret, i;
 
-	/* Keep a reported zero unless both retained fields are blank. */
+	/*
+	 * A failed RTC read is cached for the whole boot. Use the same
+	 * profile as for an invalid handoff once live reads work again.
+	 * Keep the original error in sysfs and preserve an explicit zero
+	 * unless both retained fields are blank.
+	 */
+	if (seed == -EIO || seed == -ETIMEDOUT)
+		seed = -ENODATA;
 	if (seed != -ENODATA && (seed != 0 || gauge->boot_soc != 0))
 		return seed;
 
@@ -350,9 +357,8 @@ static int mt6357_gauge_capacity(struct mt6357_gauge *gauge, int *percent,
 	seed = gauge->boot_capacity;
 	if (!full && !gauge->charge.full_uah) {
 		seed = mt6357_initial_percent(gauge, temp);
-		/* Probe errors are cached. Only a fresh sample can recover. */
-		if (retry_profile && (gauge->boot_capacity >= 0 ||
-				      gauge->boot_capacity == -ENODATA))
+		/* Only a fresh profile read can now return these errors. */
+		if (retry_profile)
 			*retry_profile = seed == -EIO || seed == -ETIMEDOUT;
 	}
 	ret = mt6357_capacity(&gauge->charge, seed, counter, temp,

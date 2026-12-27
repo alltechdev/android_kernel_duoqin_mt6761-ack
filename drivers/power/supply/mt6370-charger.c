@@ -850,6 +850,21 @@ static int mt6370_chg_get_status(struct mt6370_priv *priv,
 	if (ret)
 		return ret;
 
+	if (priv->mt6371 && priv->bc12_source) {
+		guard(mutex)(&priv->attach_lock);
+		/*
+		 * A detach may have completed during the register read.
+		 * After a reconnect, reject DONE from the old generation
+		 * as before, without overriding a new charging indication.
+		 */
+		if (!priv->attach || priv->stopping ||
+		    (chg_stat == MT6370_CHG_STAT_DONE &&
+		     generation != priv->attach_generation)) {
+			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+			return 0;
+		}
+	}
+
 	switch (chg_stat) {
 	case MT6370_CHG_STAT_READY:
 	case MT6370_CHG_STAT_FAULT:
@@ -859,18 +874,6 @@ static int mt6370_chg_get_status(struct mt6370_priv *priv,
 		val->intval = POWER_SUPPLY_STATUS_CHARGING;
 		return ret;
 	case MT6370_CHG_STAT_DONE:
-		if (priv->mt6371 && priv->bc12_source) {
-			guard(mutex)(&priv->attach_lock);
-			/*
-			 * Repeated ONLINE is a no-op. A new generation means
-			 * we crossed a detach, so report that point in time.
-			 */
-			if (!priv->attach || priv->stopping ||
-			    generation != priv->attach_generation) {
-				val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
-				return 0;
-			}
-		}
 		val->intval = POWER_SUPPLY_STATUS_FULL;
 		return ret;
 	default:

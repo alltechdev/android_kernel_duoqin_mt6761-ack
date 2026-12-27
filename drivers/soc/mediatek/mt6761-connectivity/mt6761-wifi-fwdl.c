@@ -1579,15 +1579,17 @@ int mt6761_wifi_wait_off(struct mt6761_wifi_hif *h)
 	/* Only the shared, always-on window is accessible under FW own. */
 	if (!h->power || !h->power->misc_on || !h->power->ready || h->driver_owned)
 		return -EACCES;
-	do {
+	for (;;) {
 		word = readl(h->power->misc_on + 0x140);
 		if (word == 0xdeadfeed || word == U32_MAX)
 			return -EIO;
 		if (!(word & N9_READY))
 			return 0;
+		/* Sample SW_SYNC0 on the final wake, as in wlanCheckWifiFunc. */
+		if (time_after_eq(jiffies, end))
+			return -ETIMEDOUT;
 		usleep_range(5000, 5500);
-	} while (time_before(jiffies, end));
-	return -ETIMEDOUT;
+	}
 }
 
 static int n9_bypass(struct mt6761_wifi_hif *h, bool on)

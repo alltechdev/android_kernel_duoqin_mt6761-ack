@@ -173,10 +173,12 @@ static int amp_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *k, int 
 	int ret;
 
 	mutex_lock(&amp->lock);
+	/*
+	 * DAPM keeps the widget powered after a failed POST_PMU. A later
+	 * mixer write must still be able to retry the requested profile.
+	 */
 	amp->powered = SND_SOC_DAPM_EVENT_ON(event);
 	ret = sync_path(amp);
-	if (ret)
-		amp->powered = false;
 	mutex_unlock(&amp->lock);
 	return ret;
 }
@@ -210,10 +212,18 @@ static int switch_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *value)
 	mutex_lock(&amp->lock);
 	old = *state;
 	*state = requested;
-	/* The BSP samples the receiver selector when enabling the speaker. */
-	if (!receiver && (requested != old || amp->fault))
+	/*
+	 * Sample the receiver selector on every external amp enable. The
+	 * selector can change while the enable control stays on. apply_mode()
+	 * already skips an unchanged, healthy profile.
+	 */
+	if (!receiver)
 		ret = sync_path(amp);
-	if (ret)
+	/*
+	 * Keep a failed stop pending so the next power event retries Off
+	 * instead of restarting the old route without an enable request.
+	 */
+	if (ret && requested)
 		*state = old;
 	mutex_unlock(&amp->lock);
 	return ret ?: (requested != old);

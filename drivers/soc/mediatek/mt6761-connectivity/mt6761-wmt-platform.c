@@ -1125,6 +1125,22 @@ static const struct mt6761_wifi_pdma_ops f21_pdma_ops = {
 	.recovery = f21_recovery,
 };
 
+static int f21_service_pending(struct f21_conn *c)
+{
+	int ret;
+
+	lockdep_assert_held(&c->lock);
+	ret = mt6761_wifi_pdma_service(&c->pdma);
+	/*
+	 * PDMA clears running on errors after acknowledging the interrupt.
+	 * If the status read or write failed first, the level IRQ is still
+	 * masked. Preserve its notification for the next shutdown drain.
+	 */
+	if (ret && c->pdma.running && atomic_read(&c->pdma.masked))
+		atomic_set(&c->pending, 1);
+	return ret;
+}
+
 static bool f21_defer_handoff(struct f21_conn *c, bool driver)
 {
 	if (driver || !c->servicing || c->shutdown)
@@ -1166,7 +1182,7 @@ static int f21_own(struct f21_conn *c, bool driver)
 		/* A power command completion can hold off firmware ownership. */
 		if (!driver && c->n9_stopping && c->hif->driver_owned &&
 		    atomic_xchg(&c->pending, 0)) {
-			ret = mt6761_wifi_pdma_service(&c->pdma);
+			ret = f21_service_pending(c);
 			if (ret)
 				return ret;
 		}
@@ -1240,7 +1256,7 @@ static int f21_n9_stop(struct f21_conn *c)
 			return ret;
 		c->n9_stopping = true;
 		for (i = 0; i < 5 && atomic_xchg(&c->pending, 0); i++) {
-			ret = mt6761_wifi_pdma_service(p);
+			ret = f21_service_pending(c);
 			if (ret)
 				goto unsent;
 		}
@@ -1415,7 +1431,7 @@ static void f21_service(struct work_struct *work)
 			 */
 			atomic_set(&c->pending, 1);
 		} else {
-			ret = mt6761_wifi_pdma_service(&c->pdma);
+			ret = f21_service_pending(c);
 		}
 		if (!ret && (c->join_fault || c->sap.peer_fault))
 			ret = -EIO;

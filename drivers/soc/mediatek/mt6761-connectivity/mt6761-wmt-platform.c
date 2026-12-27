@@ -1407,8 +1407,16 @@ static void f21_service(struct work_struct *work)
 	 */
 	while (atomic_xchg(&c->pending, 0)) {
 		ret = f21_own(c, true);
-		if (!ret)
+		if (ret) {
+			/*
+			 * The level IRQ remains masked. No PDMA status has
+			 * been acknowledged. Keep the notification for the
+			 * stop path if it can reclaim driver ownership.
+			 */
+			atomic_set(&c->pending, 1);
+		} else {
 			ret = mt6761_wifi_pdma_service(&c->pdma);
+		}
 		if (!ret && (c->join_fault || c->sap.peer_fault))
 			ret = -EIO;
 		if (!ret)

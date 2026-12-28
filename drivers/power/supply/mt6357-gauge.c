@@ -239,6 +239,12 @@ static int mt6357_gauge_get(struct power_supply *psy,
 	if (prop == POWER_SUPPLY_PROP_STATUS)
 		return mt6357_status(val);
 
+	/* Match the F21 stock driver's built-in battery type. */
+	if (prop == POWER_SUPPLY_PROP_TECHNOLOGY) {
+		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
+		return 0;
+	}
+
 	guard(mutex)(&gauge->lock);
 	switch (prop) {
 	case POWER_SUPPLY_PROP_INTERNAL_RESISTANCE:
@@ -435,6 +441,7 @@ static const enum power_supply_property mt6357_gauge_props[] = {
 	POWER_SUPPLY_PROP_CURRENT_AVG,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_TECHNOLOGY,
 };
 
 static const struct power_supply_desc mt6357_gauge_desc = {

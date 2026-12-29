@@ -876,6 +876,7 @@ static void f21_rx_ethernet(struct f21_conn *c, const u8 *frame, size_t bytes)
 	struct mt6761_ap_peer *peer = NULL;
 	struct mt6761_wifi_msdu msdu;
 	struct sk_buff *skb;
+	bool multicast;
 	int ret;
 
 	if (!netif_carrier_ok(dev))
@@ -904,6 +905,7 @@ static void f21_rx_ethernet(struct f21_conn *c, const u8 *frame, size_t bytes)
 	}
 	skb_put_data(skb, msdu.ethernet, msdu.length);
 	skb->protocol = eth_type_trans(skb, dev);
+	multicast = skb->pkt_type == PACKET_MULTICAST;
 	/* The network core accounts for backlog drops in dev_get_stats(). */
 	if (netif_rx(skb) == NET_RX_DROP)
 		return;
@@ -919,6 +921,8 @@ static void f21_rx_ethernet(struct f21_conn *c, const u8 *frame, size_t bytes)
 		j->rx_bytes += msdu.length;
 		j->rx_rate = msdu.legacy_rate;
 	}
+	if (multicast)
+		dev->stats.multicast++;
 	dev->stats.rx_packets++;
 	dev->stats.rx_bytes += msdu.length;
 }
